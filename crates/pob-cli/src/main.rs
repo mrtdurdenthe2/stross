@@ -1,0 +1,163 @@
+#![deny(clippy::all)]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use pob_oracle::{OraclePool, reference_builds};
+use serde_json::json;
+
+const POB_REPO: &str = "https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2.git";
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "pob-cli",
+    about = "poe2-forge Path of Building oracle and build tooling"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: CommandKind,
+}
+
+#[derive(Debug, Subcommand)]
+enum CommandKind {
+    /// Clone or update the vendored PathOfBuilding-PoE2 checkout.
+    Sync {
+        #[arg(long, default_value = "vendor/PathOfBuilding-PoE2")]
+        pob_dir: PathBuf,
+    },
+    /// Evaluate the five Phase 0 reference share codes through Headless PoB2.
+    OracleTest {
+        #[arg(long, default_value = "vendor/PathOfBuilding-PoE2")]
+        pob_dir: PathBuf,
+        #[arg(long, default_value_t = 2)]
+        workers: usize,
+    },
+    /// Compile a PoB2 build into the native IR (Phase 1).
+    CompileIr,
+    /// Verify native calculations against the oracle (Phase 2).
+    Verify,
+    /// Run the optimizer (Phase 3).
+    Optimize,
+    /// Audit a build for common problems.
+    Audit,
+    /// Export a build back to Path of Building.
+    ExportPob,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        CommandKind::Sync { pob_dir } => sync(&pob_dir),
+        CommandKind::OracleTest { pob_dir, workers } => oracle_test(&pob_dir, workers),
+        CommandKind::CompileIr => stub("compile-ir", "Phase 1 IR compilation"),
+        CommandKind::Verify => stub("verify", "Phase 2 oracle verification"),
+        CommandKind::Optimize => stub("optimize", "Phase 3 optimization"),
+        CommandKind::Audit => stub("audit", "build auditing"),
+        CommandKind::ExportPob => stub("export-pob", "PoB2 export"),
+    }
+}
+
+fn run_git(args: &[&str], dir: Option<&Path>) -> Result<()> {
+    let mut command = Command::new("git");
+    if let Some(dir) = dir {
+        command.arg("-C").arg(dir);
+    }
+    command.args(args);
+    let status = command
+        .status()
+        .with_context(|| format!("failed to run git {}", args.join(" ")))?;
+    if !status.success() {
+        bail!("git {} failed with status {status}", args.join(" "));
+    }
+    Ok(())
+}
+
+fn sync(pob_dir: &Path) -> Result<()> {
+    if pob_dir.join(".git").is_dir() {
+        println!("Updating {}...", pob_dir.display());
+        run_git(&["pull", "--ff-only"], Some(pob_dir))?;
+    } else if pob_dir.exists() {
+        bail!(
+            "{} exists but is not a git checkout; move it aside or pass a different --pob-dir",
+            pob_dir.display()
+        );
+    } else {
+        println!("Cloning PathOfBuilding-PoE2 into {}...", pob_dir.display());
+        let dir = pob_dir.to_string_lossy();
+        run_git(&["clone", "--depth", "1", POB_REPO, dir.as_ref()], None)?;
+    }
+    println!("PathOfBuilding-PoE2 is ready at {}", pob_dir.display());
+    Ok(())
+}
+
+fn oracle_test(pob_dir: &Path, workers: usize) -> Result<()> {
+    let references = reference_builds();
+    let codes: Vec<String> = references
+        .iter()
+        .map(|reference| reference.share_code.clone())
+        .collect();
+
+    let pool = OraclePool::new(Some(pob_dir), workers).with_context(|| {
+        format!(
+            "failed to start Headless PoB2 from {} (is luajit installed and the checkout synced?)",
+            pob_dir.display()
+        )
+    })?;
+
+    let results = pool.eval_batch_share_codes(&codes);
+
+    let mut all_ok = true;
+    let builds: Vec<_> = references
+        .iter()
+        .zip(results)
+        .map(|(reference, result)| {
+            let base = json!({
+                "name": reference.name,
+                "description": reference.description,
+                "level": reference.level,
+                "class": reference.class_name,
+                "ascendancy": reference.ascendancy_name,
+                "share_code": reference.share_code,
+            });
+            match result {
+                Ok(output) => {
+                    let mut value = base;
+                    if let Some(object) = value.as_object_mut() {
+                        object.insert("ok".to_string(), json!(true));
+                        object.insert("metrics".to_string(), json!(output));
+                    }
+                    value
+                }
+                Err(error) => {
+                    all_ok = false;
+                    let mut value = base;
+                    if let Some(object) = value.as_object_mut() {
+                        object.insert("ok".to_string(), json!(false));
+                        object.insert("error".to_string(), json!(error.to_string()));
+                    }
+                    value
+                }
+            }
+        })
+        .collect();
+
+    let report = json!({
+        "pob_dir": pob_dir,
+        "workers": pool.len(),
+        "all_ok": all_ok,
+        "builds": builds,
+    });
+    println!("{}", serde_json::to_string_pretty(&report)?);
+
+    if !all_ok {
+        bail!("one or more reference builds failed to evaluate");
+    }
+    Ok(())
+}
+
+fn stub(name: &str, description: &str) -> Result<()> {
+    println!("`{name}` is not implemented yet ({description}).");
+    Ok(())
+}

@@ -1,0 +1,15 @@
+[package]
+name = "pob-ir"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rkyv.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+bitflags.workspace = true
+rustc-hash.workspace = true
+
+[lints]
+workspace = true

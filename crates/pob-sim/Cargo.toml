@@ -1,0 +1,16 @@
+[package]
+name = "pob-sim"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+pob-ir.workspace = true
+pob-calc.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+smallvec.workspace = true
+
+[lints]
+workspace = true

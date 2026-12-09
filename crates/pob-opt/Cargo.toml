@@ -1,0 +1,20 @@
+[package]
+name = "pob-opt"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+pob-ir.workspace = true
+pob-calc.workspace = true
+pob-sim.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true
+
+[lints]
+workspace = true

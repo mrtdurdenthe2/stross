@@ -1,0 +1,22 @@
+[package]
+name = "pob-oracle"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+pob-ir.workspace = true
+pob-calc.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+flate2.workspace = true
+base64.workspace = true
+quick-xml.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+rayon.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

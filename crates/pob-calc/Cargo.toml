@@ -1,0 +1,23 @@
+[package]
+name = "pob-calc"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+pob-ir.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+smallvec.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+
+[[bench]]
+name = "moddb_eval"
+path = "../../benches/moddb_eval.rs"
+harness = false
+
+[lints]
+workspace = true

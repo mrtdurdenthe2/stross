@@ -1,0 +1,20 @@
+[package]
+name = "pob-cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+pob-ir.workspace = true
+pob-calc.workspace = true
+pob-sim.workspace = true
+pob-oracle.workspace = true
+pob-opt.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+
+[lints]
+workspace = true

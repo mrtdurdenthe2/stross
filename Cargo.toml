@@ -1,0 +1,55 @@
+[workspace]
+resolver = "3"
+members = [
+    "tools/ir-compiler",
+    "crates/pob-ir",
+    "crates/pob-calc",
+    "crates/pob-sim",
+    "crates/pob-oracle",
+    "crates/pob-opt",
+    "crates/pob-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["stross contributors"]
+
+[workspace.dependencies]
+pob-ir = { path = "crates/pob-ir" }
+pob-calc = { path = "crates/pob-calc" }
+pob-sim = { path = "crates/pob-sim" }
+pob-oracle = { path = "crates/pob-oracle" }
+pob-opt = { path = "crates/pob-opt" }
+
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rkyv = { version = "0.8", features = ["bytecheck"] }
+flate2 = "1"
+base64 = "0.22"
+quick-xml = "0.37"
+clap = { version = "4", features = ["derive"] }
+rand = "0.8"
+rand_chacha = "0.3"
+rayon = "1.10"
+bitflags = "2"
+criterion = "0.5"
+smallvec = "1"
+rustc-hash = "2"
+tempfile = "3"
+
+[workspace.lints.clippy]
+all = "deny"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3
+
+[profile.bench]
+lto = "fat"
+codegen-units = 1
+opt-level = 3

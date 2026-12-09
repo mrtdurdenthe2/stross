@@ -1,0 +1,7 @@
+/target
+/vendor/
+/data/ir.rkyv
+/data/unparsed_report.json
+*.swp
+*.swo
+.DS_Store
