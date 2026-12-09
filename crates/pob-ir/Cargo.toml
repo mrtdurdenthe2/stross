@@ -10,6 +10,8 @@ serde_json.workspace = true
 thiserror.workspace = true
 bitflags.workspace = true
 rustc-hash.workspace = true
+anyhow.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

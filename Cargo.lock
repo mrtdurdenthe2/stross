@@ -616,11 +616,13 @@ dependencies = [
 name = "pob-ir"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "bitflags",
  "rkyv",
  "rustc-hash",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
 ]
 

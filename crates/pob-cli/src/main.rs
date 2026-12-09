@@ -5,6 +5,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use pob_ir::compiler::{CompileOptions, run as run_ir_compiler};
 use pob_oracle::{OraclePool, reference_builds};
 use serde_json::json;
 
@@ -35,7 +36,20 @@ enum CommandKind {
         workers: usize,
     },
     /// Compile a PoB2 build into the native IR (Phase 1).
-    CompileIr,
+    CompileIr {
+        #[arg(long, default_value = "vendor/PathOfBuilding-PoE2")]
+        pob_dir: PathBuf,
+        #[arg(long, default_value = "data/ir.rkyv")]
+        out_ir: PathBuf,
+        #[arg(long, default_value = "crates/pob-ir/src/stat_ids.rs")]
+        out_stat_ids: PathBuf,
+        #[arg(long, default_value = "data/unparsed_report.json")]
+        out_unparsed: PathBuf,
+        #[arg(long)]
+        raw_json: Option<PathBuf>,
+        #[arg(long)]
+        skip_lua: bool,
+    },
     /// Verify native calculations against the oracle (Phase 2).
     Verify,
     /// Run the optimizer (Phase 3).
@@ -51,7 +65,21 @@ fn main() -> Result<()> {
     match cli.command {
         CommandKind::Sync { pob_dir } => sync(&pob_dir),
         CommandKind::OracleTest { pob_dir, workers } => oracle_test(&pob_dir, workers),
-        CommandKind::CompileIr => stub("compile-ir", "Phase 1 IR compilation"),
+        CommandKind::CompileIr {
+            pob_dir,
+            out_ir,
+            out_stat_ids,
+            out_unparsed,
+            raw_json,
+            skip_lua,
+        } => compile_ir(
+            pob_dir,
+            out_ir,
+            out_stat_ids,
+            out_unparsed,
+            raw_json,
+            skip_lua,
+        ),
         CommandKind::Verify => stub("verify", "Phase 2 oracle verification"),
         CommandKind::Optimize => stub("optimize", "Phase 3 optimization"),
         CommandKind::Audit => stub("audit", "build auditing"),
@@ -154,6 +182,28 @@ fn oracle_test(pob_dir: &Path, workers: usize) -> Result<()> {
     if !all_ok {
         bail!("one or more reference builds failed to evaluate");
     }
+    Ok(())
+}
+
+fn compile_ir(
+    pob_dir: PathBuf,
+    out_ir: PathBuf,
+    out_stat_ids: PathBuf,
+    out_unparsed: PathBuf,
+    raw_json: Option<PathBuf>,
+    skip_lua: bool,
+) -> Result<()> {
+    let options = CompileOptions {
+        pob_dir,
+        out_ir,
+        out_stat_ids,
+        out_unparsed,
+        raw_json,
+        skip_lua,
+        ..CompileOptions::default()
+    };
+    let report = run_ir_compiler(&options)?;
+    report.print();
     Ok(())
 }
 

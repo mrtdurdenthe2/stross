@@ -1,0 +1,1438 @@
+//! The compiled IR schema and the raw JSON schema emitted by the Lua extractor.
+
+use std::collections::BTreeSet;
+
+use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
+
+use crate::graph::{AscendancyInfo, ClassInfo, PassiveGraph, PassiveNode, PassiveNodeType};
+use crate::mod_types::{CompiledMod, ModType, Tag};
+use crate::stat_ids;
+
+/// The complete compiled game IR.
+#[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct GameIr {
+    /// Path of Building data version, for example `0_5`.
+    pub pob_version: String,
+    /// Stat names indexed by [`crate::stat_ids::StatId`].
+    pub stat_names: Vec<String>,
+    /// Interned strings used by [`Tag`].
+    pub tag_strings: Vec<String>,
+    /// Flat modifier arena.
+    pub mods: Vec<CompiledMod>,
+    /// Flat tag arena.
+    pub tags: Vec<Tag>,
+    /// Passive tree.
+    pub passive_graph: PassiveGraph,
+    /// Active and support skills.
+    pub skills: Vec<SkillIr>,
+    /// Item bases.
+    pub bases: Vec<BaseItemIr>,
+    /// Unique items.
+    pub uniques: Vec<UniqueItemIr>,
+    /// Item affixes.
+    pub affixes: Vec<AffixIr>,
+    /// Runes and soul cores.
+    pub runes: Vec<RuneIr>,
+}
+
+/// A skill gem and its stat sets.
+#[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct SkillIr {
+    /// Internal skill id.
+    pub id: String,
+    /// Gem id.
+    pub gem_id: String,
+    /// Display name.
+    pub name: String,
+    /// Whether this is a support gem.
+    pub is_support: bool,
+    /// Support tier.
+    pub support_tier: u16,
+    /// Whether this is a lineage support.
+    pub is_lineage: bool,
+    /// Skill tags.
+    pub tags: Vec<String>,
+    /// PoB2 skill type ids.
+    pub skill_types: Vec<u16>,
+    /// Requiring weapon types.
+    pub weapon_types: Vec<String>,
+    /// Start index in `GameIr::mods`.
+    pub mod_offset: u32,
+    /// Number of mods in `GameIr::mods`.
+    pub mod_len: u16,
+    /// Stat sets.
+    pub stat_sets: Vec<StatSetIr>,
+}
+
+/// One stat set of a skill.
+#[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct StatSetIr {
+    /// Stat set label.
+    pub label: String,
+    /// Base effect effectiveness.
+    pub base_effectiveness: f32,
+    /// Base critical strike chance.
+    pub crit_chance: f32,
+    /// Base cast time.
+    pub cast_time: f32,
+    /// Attack speed multiplier.
+    pub attack_speed_multiplier: f32,
+    /// Damage effectiveness.
+    pub damage_effectiveness: f32,
+    /// Cooldown in seconds.
+    pub cooldown: f32,
+    /// Base mana cost.
+    pub mana_cost: f32,
+    /// Base spirit cost.
+    pub spirit_cost: f32,
+    /// Start index in `GameIr::mods`.
+    pub mod_offset: u32,
+    /// Number of mods in `GameIr::mods`.
+    pub mod_len: u16,
+    /// Per-level data.
+    pub levels: Vec<SkillLevelIr>,
+}
+
+/// One level of a skill stat set.
+#[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct SkillLevelIr {
+    /// Gem level.
+    pub level: u16,
+    /// Required character level.
+    pub req_level: u16,
+    /// Damage multiplier.
+    pub damage_multiplier: f32,
+    /// Mana cost at this level.
+    pub mana_cost: f32,
+    /// Critical strike chance at this level.
+    pub crit_chance: f32,
+    /// Minimum physical damage.
+    pub flat_phys_min: f32,
+    /// Maximum physical damage.
+    pub flat_phys_max: f32,
+    /// Minimum chaos damage.
+    pub flat_chaos_min: f32,
+    /// Maximum chaos damage.
+    pub flat_chaos_max: f32,
+    /// Minimum fire damage.
+    pub flat_fire_min: f32,
+    /// Maximum fire damage.
+    pub flat_fire_max: f32,
+    /// Minimum cold damage.
+    pub flat_cold_min: f32,
+    /// Maximum cold damage.
+    pub flat_cold_max: f32,
+    /// Minimum lightning damage.
+    pub flat_lightning_min: f32,
+    /// Maximum lightning damage.
+    pub flat_lightning_max: f32,
+    /// Start index in `GameIr::mods`.
+    pub mod_offset: u32,
+    /// Number of mods in `GameIr::mods`.
+    pub mod_len: u16,
+}
+
+/// An item base.
+#[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct BaseItemIr {
+    /// Display name.
+    pub name: String,
+    /// Item class, for example `Quarterstaff`.
+    pub item_type: String,
+    /// Base subtype.
+    pub sub_type: String,
+    /// Required level.
+    pub req_level: u16,
+    /// Required strength.
+    pub req_str: u16,
+    /// Required dexterity.
+    pub req_dex: u16,
+    /// Required intelligence.
+    pub req_int: u16,
+    /// Minimum physical damage.
+    pub phys_min: f32,
+    /// Maximum physical damage.
+    pub phys_max: f32,
+    /// Base critical strike chance.
+    pub crit_base: f32,
+    /// Base attacks per second.
+    pub aps_base: f32,
+    /// Weapon range.
+    pub range: f32,
+    /// Base armour.
+    pub armour: f32,
+    /// Base evasion.
+    pub evasion: f32,
+    /// Base energy shield.
+    pub energy_shield: f32,
+    /// Base block chance.
+    pub block_chance: f32,
+    /// Base spirit.
+    pub spirit: f32,
+    /// Start index in `GameIr::mods`.
+    pub implicit_mod_offset: u32,
+    /// Number of implicit mods in `GameIr::mods`.
+    pub implicit_mod_len: u16,
+}
+
+/// A unique item.
+#[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct UniqueItemIr {
+    /// Unique name.
+    pub name: String,
+    /// Base item name.
+    pub base_name: String,
+    /// Item class.
+    pub item_type: String,
+    /// Start index in `GameIr::mods`.
+    pub mod_offset: u32,
+    /// Number of mods in `GameIr::mods`.
+    pub mod_len: u16,
+}
+
+/// An item affix.
+#[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct AffixIr {
+    /// Affix id.
+    pub id: String,
+    /// `Prefix`, `Suffix`, `Corrupted`, or `Other`.
+    pub affix_type: String,
+    /// Affix group used for exclusivity.
+    pub group: String,
+    /// Item level requirement.
+    pub level: u16,
+    /// Weight keys.
+    pub weight_keys: Vec<String>,
+    /// Start index in `GameIr::mods`.
+    pub mod_offset: u32,
+    /// Number of mods in `GameIr::mods`.
+    pub mod_len: u16,
+}
+
+/// A rune or soul core.
+#[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct RuneIr {
+    /// Rune name.
+    pub name: String,
+    /// Slot type.
+    pub slot_type: String,
+    /// Start index in `GameIr::mods`.
+    pub mod_offset: u32,
+    /// Number of mods in `GameIr::mods`.
+    pub mod_len: u16,
+}
+
+/// Counts produced while compiling a [`RawIrDump`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct CompileStats {
+    /// Number of classes.
+    pub classes: usize,
+    /// Number of ascendancies.
+    pub ascendancies: usize,
+    /// Number of passive nodes.
+    pub nodes: usize,
+    /// Number of passive graph edges (directed).
+    pub edges: usize,
+    /// Number of skills.
+    pub skills: usize,
+    /// Number of item bases.
+    pub bases: usize,
+    /// Number of uniques.
+    pub uniques: usize,
+    /// Number of affixes.
+    pub affixes: usize,
+    /// Number of runes.
+    pub runes: usize,
+    /// Number of compiled mods.
+    pub mods: usize,
+    /// Number of compiled tags.
+    pub tags: usize,
+    /// Number of stat ids (including `Unknown`).
+    pub stat_ids: usize,
+    /// Number of interned tag strings.
+    pub tag_strings: usize,
+    /// Number of raw unparsed entries.
+    pub unparsed: usize,
+}
+
+impl GameIr {
+    /// Compile a raw dump into a [`GameIr`].
+    #[must_use]
+    pub fn compile(raw: &RawIrDump) -> Self {
+        Self::compile_with_stats(raw).0
+    }
+
+    /// Compile a raw dump and return the counts used for reporting.
+    #[must_use]
+    pub fn compile_with_stats(raw: &RawIrDump) -> (Self, CompileStats) {
+        let stat_names = collect_stat_names(raw);
+        let stat_lookup = build_stat_lookup(&stat_names);
+        let tag_strings = collect_tag_strings(raw);
+        let tag_lookup = build_tag_lookup(&tag_strings);
+
+        let mut mods = Vec::new();
+        let mut tags = Vec::new();
+
+        let passive_graph =
+            compile_passive_graph(raw, &stat_lookup, &tag_lookup, &mut mods, &mut tags);
+        let skills = compile_skills(raw, &stat_lookup, &tag_lookup, &mut mods, &mut tags);
+        let bases = compile_bases(raw, &stat_lookup, &tag_lookup, &mut mods, &mut tags);
+        let uniques = compile_uniques(raw, &stat_lookup, &tag_lookup, &mut mods, &mut tags);
+        let affixes = compile_affixes(raw, &stat_lookup, &tag_lookup, &mut mods, &mut tags);
+        let runes = compile_runes(raw, &stat_lookup, &tag_lookup, &mut mods, &mut tags);
+
+        let stats = CompileStats {
+            classes: passive_graph.classes.len(),
+            ascendancies: passive_graph
+                .classes
+                .iter()
+                .map(|class| class.ascendancies.len())
+                .sum(),
+            nodes: passive_graph.nodes.len(),
+            edges: passive_graph.adjacency.len(),
+            skills: skills.len(),
+            bases: bases.len(),
+            uniques: uniques.len(),
+            affixes: affixes.len(),
+            runes: runes.len(),
+            mods: mods.len(),
+            tags: tags.len(),
+            stat_ids: stat_names.len(),
+            tag_strings: tag_strings.len(),
+            unparsed: raw.unparsed.len(),
+        };
+
+        let ir = Self {
+            pob_version: raw.pob_version.clone(),
+            stat_names,
+            tag_strings,
+            mods,
+            tags,
+            passive_graph,
+            skills,
+            bases,
+            uniques,
+            affixes,
+            runes,
+        };
+        (ir, stats)
+    }
+
+    /// Look up a stat id by its exact name.
+    #[must_use]
+    pub fn stat_id_of(&self, name: &str) -> Option<u16> {
+        self.stat_names
+            .iter()
+            .position(|candidate| candidate == name)
+            .and_then(|index| u16::try_from(index).ok())
+    }
+
+    /// Return a stat name, falling back to `Unknown` for invalid ids.
+    #[must_use]
+    pub fn stat_name(&self, stat: u16) -> &str {
+        self.stat_names
+            .get(stat as usize)
+            .map_or("Unknown", String::as_str)
+    }
+
+    /// Return a compiled mod's tag slice.
+    #[must_use]
+    pub fn tags_for<'a>(&'a self, compiled: &CompiledMod) -> &'a [Tag] {
+        compiled.tags(&self.tags)
+    }
+}
+
+fn collect_stat_names(raw: &RawIrDump) -> Vec<String> {
+    let baseline = stat_ids::baseline_stat_names();
+    let baseline_set: FxHashSet<&str> = baseline.iter().copied().collect();
+    let mut discovered = BTreeSet::new();
+
+    visit_mods(raw, &mut |raw_mod| {
+        if !raw_mod.name.is_empty() && raw_mod.name != "Unknown" {
+            discovered.insert(raw_mod.name.clone());
+        }
+    });
+    visit_tags(raw, &mut |tag| {
+        if matches!(tag.tag_type.as_str(), "StatThreshold" | "PerStat")
+            && !tag.var.is_empty()
+            && tag.var != "Unknown"
+        {
+            discovered.insert(tag.var.clone());
+        }
+    });
+
+    let mut names = Vec::with_capacity(
+        1 + baseline.len()
+            + discovered
+                .iter()
+                .filter(|name| !baseline_set.contains(name.as_str()))
+                .count(),
+    );
+    names.push("Unknown".to_string());
+    names.extend(baseline.iter().map(|name| (*name).to_string()));
+    names.extend(
+        discovered
+            .into_iter()
+            .filter(|name| !baseline_set.contains(name.as_str())),
+    );
+    names
+}
+
+fn collect_tag_strings(raw: &RawIrDump) -> Vec<String> {
+    let mut interned = BTreeSet::new();
+    visit_tags(raw, &mut |tag| match tag.tag_type.as_str() {
+        "Condition" => {
+            interned.insert(tag.var.clone());
+        }
+        "ActorCondition" => {
+            interned.insert(tag.actor.clone());
+            interned.insert(tag.var.clone());
+        }
+        "Multiplier" => {
+            interned.insert(tag.var.clone());
+        }
+        "GlobalEffect" => {
+            interned.insert(tag.effect_type.clone());
+        }
+        "Unsupported" => {
+            interned.insert(tag.var.clone());
+        }
+        other => {
+            if !other.is_empty() {
+                interned.insert(other.to_string());
+            }
+        }
+    });
+    interned.into_iter().collect()
+}
+
+fn build_stat_lookup(stat_names: &[String]) -> FxHashMap<String, u16> {
+    stat_names
+        .iter()
+        .enumerate()
+        .filter_map(|(index, name)| u16::try_from(index).ok().map(|id| (name.clone(), id)))
+        .collect()
+}
+
+fn build_tag_lookup(tag_strings: &[String]) -> FxHashMap<String, u32> {
+    tag_strings
+        .iter()
+        .enumerate()
+        .filter_map(|(index, value)| u32::try_from(index).ok().map(|id| (value.clone(), id)))
+        .collect()
+}
+
+fn stat_id(lookup: &FxHashMap<String, u16>, name: &str) -> u16 {
+    lookup
+        .get(name)
+        .copied()
+        .unwrap_or_else(|| stat_ids::StatId::Unknown.as_u16())
+}
+
+fn tag_id(lookup: &FxHashMap<String, u32>, value: &str) -> u32 {
+    lookup.get(value).copied().unwrap_or(0)
+}
+
+fn sanitize_float(value: f32) -> f32 {
+    if value.is_finite() { value } else { 0.0 }
+}
+
+fn compile_mods(
+    raw_mods: &[RawMod],
+    stat_lookup: &FxHashMap<String, u16>,
+    tag_lookup: &FxHashMap<String, u32>,
+    mods: &mut Vec<CompiledMod>,
+    tags: &mut Vec<Tag>,
+) -> (u32, u16) {
+    let offset = u32::try_from(mods.len()).unwrap_or(u32::MAX);
+    for raw_mod in raw_mods {
+        let tag_start = tags.len();
+        for raw_tag in &raw_mod.tags {
+            tags.push(compile_tag(raw_tag, stat_lookup, tag_lookup));
+        }
+        let tag_len = u16::try_from(tags.len().saturating_sub(tag_start)).unwrap_or(u16::MAX);
+        let tag_offset = u32::try_from(tag_start).unwrap_or(u32::MAX);
+        mods.push(CompiledMod {
+            stat: stat_id(stat_lookup, &raw_mod.name),
+            mod_type: ModType::from_pob_str(&raw_mod.mod_type).unwrap_or_default(),
+            value: sanitize_float(raw_mod.value),
+            flags: raw_mod.flags,
+            keyword_flags: raw_mod.keyword_flags,
+            tag_offset,
+            tag_len,
+        });
+    }
+    let len = u16::try_from(mods.len().saturating_sub(offset as usize)).unwrap_or(u16::MAX);
+    (offset, len)
+}
+
+fn compile_tag(
+    raw_tag: &RawTag,
+    stat_lookup: &FxHashMap<String, u16>,
+    tag_lookup: &FxHashMap<String, u32>,
+) -> Tag {
+    match raw_tag.tag_type.as_str() {
+        "Condition" => Tag::Condition {
+            var_id: tag_id(tag_lookup, &raw_tag.var),
+            neg: raw_tag.neg,
+        },
+        "ActorCondition" => Tag::ActorCondition {
+            actor_id: tag_id(tag_lookup, &raw_tag.actor),
+            var_id: tag_id(tag_lookup, &raw_tag.var),
+            neg: raw_tag.neg,
+        },
+        "SkillType" => Tag::SkillType {
+            skill_type: raw_tag.skill_type,
+            neg: raw_tag.neg,
+        },
+        "ModFlagOr" => Tag::ModFlagOr {
+            flags: raw_tag.flags,
+        },
+        "StatThreshold" => Tag::StatThreshold {
+            stat: stat_id(stat_lookup, &raw_tag.var),
+            threshold: sanitize_float(raw_tag.threshold),
+            neg: raw_tag.neg,
+        },
+        "PerStat" => Tag::PerStat {
+            stat: stat_id(stat_lookup, &raw_tag.var),
+            div: sanitize_float(raw_tag.div),
+            limit: sanitize_float(raw_tag.limit),
+        },
+        "Multiplier" => Tag::Multiplier {
+            var_id: tag_id(tag_lookup, &raw_tag.var),
+            div: sanitize_float(raw_tag.div),
+            limit: sanitize_float(raw_tag.limit),
+        },
+        "WeaponSet" => Tag::WeaponSet {
+            set: raw_tag.weapon_set,
+        },
+        "GlobalEffect" => Tag::GlobalEffect {
+            effect_type_id: tag_id(tag_lookup, &raw_tag.effect_type),
+        },
+        "Unsupported" => Tag::Unsupported {
+            kind_id: tag_id(tag_lookup, &raw_tag.var),
+        },
+        other => Tag::Unsupported {
+            kind_id: tag_id(tag_lookup, other),
+        },
+    }
+}
+
+fn compile_passive_graph(
+    raw: &RawIrDump,
+    stat_lookup: &FxHashMap<String, u16>,
+    tag_lookup: &FxHashMap<String, u32>,
+    mods: &mut Vec<CompiledMod>,
+    tags: &mut Vec<Tag>,
+) -> PassiveGraph {
+    let valid_ids: FxHashSet<u32> = raw.nodes.iter().map(|node| node.id).collect();
+    let mut ascendancy_lookup: FxHashMap<&str, u16> = FxHashMap::default();
+    for class in &raw.classes {
+        for ascendancy in &class.ascendancies {
+            let Ok(ascend_id) = u16::try_from(ascendancy.ascend_id) else {
+                continue;
+            };
+            ascendancy_lookup
+                .entry(ascendancy.name.as_str())
+                .or_insert(ascend_id);
+        }
+    }
+
+    let classes: Vec<ClassInfo> = raw
+        .classes
+        .iter()
+        .map(|class| ClassInfo {
+            class_id: class.class_id,
+            name: class.name.clone(),
+            base_str: class.base_str,
+            base_dex: class.base_dex,
+            base_int: class.base_int,
+            start_node_id: class.start_node_id,
+            ascendancies: class
+                .ascendancies
+                .iter()
+                .map(|ascendancy| AscendancyInfo {
+                    ascend_id: u16::try_from(ascendancy.ascend_id).unwrap_or(0),
+                    class_id: class.class_id,
+                    name: ascendancy.name.clone(),
+                    start_node_id: ascendancy.start_node_id,
+                })
+                .collect(),
+        })
+        .collect();
+
+    let mut nodes = Vec::with_capacity(raw.nodes.len());
+    let mut adjacency = Vec::new();
+    for raw_node in &raw.nodes {
+        let mut neighbours: Vec<u32> = raw_node
+            .neighbors
+            .iter()
+            .copied()
+            .filter(|node_id| *node_id != raw_node.id && valid_ids.contains(node_id))
+            .collect();
+        neighbours.sort_unstable();
+        neighbours.dedup();
+
+        let adj_offset = u32::try_from(adjacency.len()).unwrap_or(u32::MAX);
+        let adj_len = u16::try_from(neighbours.len()).unwrap_or(u16::MAX);
+        adjacency.extend_from_slice(&neighbours);
+        let (mod_offset, mod_len) =
+            compile_mods(&raw_node.mods, stat_lookup, tag_lookup, mods, tags);
+
+        nodes.push(PassiveNode {
+            id: raw_node.id,
+            name: raw_node.name.clone(),
+            node_type: PassiveNodeType::from_raw_str(&raw_node.node_type),
+            ascendancy_id: raw_node
+                .ascendancy_name
+                .as_deref()
+                .and_then(|name| ascendancy_lookup.get(name).copied()),
+            is_attribute_node: raw_node.is_attribute_node,
+            mod_offset,
+            mod_len,
+            adj_offset,
+            adj_len,
+        });
+    }
+
+    let mut dense_index: Vec<(u32, u32)> = nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(index, node)| {
+            u32::try_from(index)
+                .ok()
+                .map(|dense_index| (node.id, dense_index))
+        })
+        .collect();
+    dense_index.sort_unstable_by_key(|entry| entry.0);
+
+    PassiveGraph {
+        nodes,
+        adjacency,
+        dense_index,
+        classes,
+    }
+}
+
+fn compile_skills(
+    raw: &RawIrDump,
+    stat_lookup: &FxHashMap<String, u16>,
+    tag_lookup: &FxHashMap<String, u32>,
+    mods: &mut Vec<CompiledMod>,
+    tags: &mut Vec<Tag>,
+) -> Vec<SkillIr> {
+    raw.skills
+        .iter()
+        .map(|skill| {
+            let (mod_offset, mod_len) =
+                compile_mods(&skill.mods, stat_lookup, tag_lookup, mods, tags);
+            let stat_sets = skill
+                .stat_sets
+                .iter()
+                .map(|stat_set| {
+                    let (set_mod_offset, set_mod_len) =
+                        compile_mods(&stat_set.mods, stat_lookup, tag_lookup, mods, tags);
+                    let levels = stat_set
+                        .levels
+                        .iter()
+                        .map(|level| {
+                            let (level_mod_offset, level_mod_len) =
+                                compile_mods(&level.mods, stat_lookup, tag_lookup, mods, tags);
+                            SkillLevelIr {
+                                level: level.level,
+                                req_level: level.req_level,
+                                damage_multiplier: sanitize_float(level.damage_multiplier),
+                                mana_cost: sanitize_float(level.mana_cost),
+                                crit_chance: sanitize_float(level.crit_chance),
+                                flat_phys_min: sanitize_float(level.flat_phys_min),
+                                flat_phys_max: sanitize_float(level.flat_phys_max),
+                                flat_chaos_min: sanitize_float(level.flat_chaos_min),
+                                flat_chaos_max: sanitize_float(level.flat_chaos_max),
+                                flat_fire_min: sanitize_float(level.flat_fire_min),
+                                flat_fire_max: sanitize_float(level.flat_fire_max),
+                                flat_cold_min: sanitize_float(level.flat_cold_min),
+                                flat_cold_max: sanitize_float(level.flat_cold_max),
+                                flat_lightning_min: sanitize_float(level.flat_lightning_min),
+                                flat_lightning_max: sanitize_float(level.flat_lightning_max),
+                                mod_offset: level_mod_offset,
+                                mod_len: level_mod_len,
+                            }
+                        })
+                        .collect();
+                    StatSetIr {
+                        label: stat_set.label.clone(),
+                        base_effectiveness: sanitize_float(stat_set.base_effectiveness),
+                        crit_chance: sanitize_float(stat_set.crit_chance),
+                        cast_time: sanitize_float(stat_set.cast_time),
+                        attack_speed_multiplier: sanitize_float(stat_set.attack_speed_multiplier),
+                        damage_effectiveness: sanitize_float(stat_set.damage_effectiveness),
+                        cooldown: sanitize_float(stat_set.cooldown),
+                        mana_cost: sanitize_float(stat_set.mana_cost),
+                        spirit_cost: sanitize_float(stat_set.spirit_cost),
+                        mod_offset: set_mod_offset,
+                        mod_len: set_mod_len,
+                        levels,
+                    }
+                })
+                .collect();
+            SkillIr {
+                id: skill.id.clone(),
+                gem_id: skill.gem_id.clone(),
+                name: skill.name.clone(),
+                is_support: skill.is_support,
+                support_tier: skill.support_tier,
+                is_lineage: skill.is_lineage,
+                tags: skill.tags.clone(),
+                skill_types: skill.skill_types.clone(),
+                weapon_types: skill.weapon_types.clone(),
+                mod_offset,
+                mod_len,
+                stat_sets,
+            }
+        })
+        .collect()
+}
+
+fn compile_bases(
+    raw: &RawIrDump,
+    stat_lookup: &FxHashMap<String, u16>,
+    tag_lookup: &FxHashMap<String, u32>,
+    mods: &mut Vec<CompiledMod>,
+    tags: &mut Vec<Tag>,
+) -> Vec<BaseItemIr> {
+    raw.bases
+        .iter()
+        .map(|base| {
+            let (implicit_mod_offset, implicit_mod_len) =
+                compile_mods(&base.implicit_mods, stat_lookup, tag_lookup, mods, tags);
+            BaseItemIr {
+                name: base.name.clone(),
+                item_type: base.item_type.clone(),
+                sub_type: base.sub_type.clone(),
+                req_level: base.req_level,
+                req_str: base.req_str,
+                req_dex: base.req_dex,
+                req_int: base.req_int,
+                phys_min: sanitize_float(base.phys_min),
+                phys_max: sanitize_float(base.phys_max),
+                crit_base: sanitize_float(base.crit_base),
+                aps_base: sanitize_float(base.aps_base),
+                range: sanitize_float(base.range),
+                armour: sanitize_float(base.armour),
+                evasion: sanitize_float(base.evasion),
+                energy_shield: sanitize_float(base.energy_shield),
+                block_chance: sanitize_float(base.block_chance),
+                spirit: sanitize_float(base.spirit),
+                implicit_mod_offset,
+                implicit_mod_len,
+            }
+        })
+        .collect()
+}
+
+fn compile_uniques(
+    raw: &RawIrDump,
+    stat_lookup: &FxHashMap<String, u16>,
+    tag_lookup: &FxHashMap<String, u32>,
+    mods: &mut Vec<CompiledMod>,
+    tags: &mut Vec<Tag>,
+) -> Vec<UniqueItemIr> {
+    raw.uniques
+        .iter()
+        .map(|unique| {
+            let (mod_offset, mod_len) =
+                compile_mods(&unique.mods, stat_lookup, tag_lookup, mods, tags);
+            UniqueItemIr {
+                name: unique.name.clone(),
+                base_name: unique.base_name.clone(),
+                item_type: unique.item_type.clone(),
+                mod_offset,
+                mod_len,
+            }
+        })
+        .collect()
+}
+
+fn compile_affixes(
+    raw: &RawIrDump,
+    stat_lookup: &FxHashMap<String, u16>,
+    tag_lookup: &FxHashMap<String, u32>,
+    mods: &mut Vec<CompiledMod>,
+    tags: &mut Vec<Tag>,
+) -> Vec<AffixIr> {
+    raw.affixes
+        .iter()
+        .map(|affix| {
+            let (mod_offset, mod_len) =
+                compile_mods(&affix.mods, stat_lookup, tag_lookup, mods, tags);
+            AffixIr {
+                id: affix.id.clone(),
+                affix_type: affix.affix_type.clone(),
+                group: affix.group.clone(),
+                level: affix.level,
+                weight_keys: affix.weight_keys.clone(),
+                mod_offset,
+                mod_len,
+            }
+        })
+        .collect()
+}
+
+fn compile_runes(
+    raw: &RawIrDump,
+    stat_lookup: &FxHashMap<String, u16>,
+    tag_lookup: &FxHashMap<String, u32>,
+    mods: &mut Vec<CompiledMod>,
+    tags: &mut Vec<Tag>,
+) -> Vec<RuneIr> {
+    raw.runes
+        .iter()
+        .map(|rune| {
+            let (mod_offset, mod_len) =
+                compile_mods(&rune.mods, stat_lookup, tag_lookup, mods, tags);
+            RuneIr {
+                name: rune.name.clone(),
+                slot_type: rune.slot_type.clone(),
+                mod_offset,
+                mod_len,
+            }
+        })
+        .collect()
+}
+
+fn visit_mods(raw: &RawIrDump, visitor: &mut impl FnMut(&RawMod)) {
+    for node in &raw.nodes {
+        for raw_mod in &node.mods {
+            visitor(raw_mod);
+        }
+    }
+    for skill in &raw.skills {
+        for raw_mod in &skill.mods {
+            visitor(raw_mod);
+        }
+        for stat_set in &skill.stat_sets {
+            for raw_mod in &stat_set.mods {
+                visitor(raw_mod);
+            }
+            for level in &stat_set.levels {
+                for raw_mod in &level.mods {
+                    visitor(raw_mod);
+                }
+            }
+        }
+    }
+    for base in &raw.bases {
+        for raw_mod in &base.implicit_mods {
+            visitor(raw_mod);
+        }
+    }
+    for unique in &raw.uniques {
+        for raw_mod in &unique.mods {
+            visitor(raw_mod);
+        }
+    }
+    for affix in &raw.affixes {
+        for raw_mod in &affix.mods {
+            visitor(raw_mod);
+        }
+    }
+    for rune in &raw.runes {
+        for raw_mod in &rune.mods {
+            visitor(raw_mod);
+        }
+    }
+}
+
+fn visit_tags(raw: &RawIrDump, visitor: &mut impl FnMut(&RawTag)) {
+    visit_mods(raw, &mut |raw_mod| {
+        for raw_tag in &raw_mod.tags {
+            visitor(raw_tag);
+        }
+    });
+}
+
+/// Root object emitted by `extract_ir.lua`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RawIrDump {
+    /// Path of Building data version.
+    pub pob_version: String,
+    /// Classes and ascendancies.
+    pub classes: Vec<RawClass>,
+    /// Passive tree nodes.
+    pub nodes: Vec<RawNode>,
+    /// Skills.
+    pub skills: Vec<RawSkill>,
+    /// Item bases.
+    pub bases: Vec<RawBase>,
+    /// Unique items.
+    pub uniques: Vec<RawUnique>,
+    /// Item affixes.
+    pub affixes: Vec<RawAffix>,
+    /// Runes and soul cores.
+    pub runes: Vec<RawRune>,
+    /// Lines or tags the extractor could not represent.
+    pub unparsed: Vec<RawUnparsed>,
+}
+
+/// A raw class entry.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RawClass {
+    /// PoB2 class id.
+    pub class_id: u32,
+    /// Display name.
+    pub name: String,
+    /// Base strength.
+    pub base_str: u16,
+    /// Base dexterity.
+    pub base_dex: u16,
+    /// Base intelligence.
+    pub base_int: u16,
+    /// Class start node id.
+    pub start_node_id: u32,
+    /// Ascendancies.
+    pub ascendancies: Vec<RawAscendancy>,
+}
+
+/// A raw ascendancy entry.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RawAscendancy {
+    /// PoB2 ascendancy id.
+    pub ascend_id: u32,
+    /// Display name.
+    pub name: String,
+    /// Ascendancy start node id.
+    pub start_node_id: u32,
+}
+
+/// A raw passive node.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RawNode {
+    /// PoB2 node id.
+    pub id: u32,
+    /// Display name.
+    pub name: String,
+    /// `Small`, `Notable`, `Keystone`, `JewelSocket`, `ClassStart`,
+    /// `Ascendancy`, `AscendancyStart`, or `Mastery`.
+    pub node_type: String,
+    /// Owning ascendancy, if any.
+    pub ascendancy_name: Option<String>,
+    /// Whether this is an attribute node.
+    pub is_attribute_node: bool,
+    /// Symmetric neighbour ids.
+    pub neighbors: Vec<u32>,
+    /// Parsed mods.
+    pub mods: Vec<RawMod>,
+}
+
+/// A raw skill entry.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RawSkill {
+    /// Internal id.
+    pub id: String,
+    /// Gem id.
+    pub gem_id: String,
+    /// Display name.
+    pub name: String,
+    /// Whether this is a support gem.
+    pub is_support: bool,
+    /// Support tier.
+    pub support_tier: u16,
+    /// Whether this is a lineage support.
+    pub is_lineage: bool,
+    /// Skill tags.
+    pub tags: Vec<String>,
+    /// PoB2 skill type ids.
+    pub skill_types: Vec<u16>,
+    /// Required weapon types.
+    pub weapon_types: Vec<String>,
+    /// Stat sets.
+    pub stat_sets: Vec<RawStatSet>,
+    /// Skill mods.
+    pub mods: Vec<RawMod>,
+}
+
+/// A raw skill stat set.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RawStatSet {
+    /// Label.
+    pub label: String,
+    /// Base effect effectiveness.
+    pub base_effectiveness: f32,
+    /// Critical strike chance.
+    pub crit_chance: f32,
+    /// Cast time.
+    pub cast_time: f32,
+    /// Attack speed multiplier.
+    pub attack_speed_multiplier: f32,
+    /// Damage effectiveness.
+    pub damage_effectiveness: f32,
+    /// Cooldown.
+    pub cooldown: f32,
+    /// Mana cost.
+    pub mana_cost: f32,
+    /// Spirit cost.
+    pub spirit_cost: f32,
+    /// Per-level rows.
+    pub levels: Vec<RawSkillLevel>,
+    /// Stat set mods.
+    pub mods: Vec<RawMod>,
+}
+
+/// A raw skill level row.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RawSkillLevel {
+    /// Gem level.
+    pub level: u16,
+    /// Required character level.
+    pub req_level: u16,
+    /// Damage multiplier.
+    pub damage_multiplier: f32,
+    /// Mana cost.
+    pub mana_cost: f32,
+    /// Critical strike chance.
+    pub crit_chance: f32,
+    /// Minimum physical damage.
+    pub flat_phys_min: f32,
+    /// Maximum physical damage.
+    pub flat_phys_max: f32,
+    /// Minimum chaos damage.
+    pub flat_chaos_min: f32,
+    /// Maximum chaos damage.
+    pub flat_chaos_max: f32,
+    /// Minimum fire damage.
+    pub flat_fire_min: f32,
+    /// Maximum fire damage.
+    pub flat_fire_max: f32,
+    /// Minimum cold damage.
+    pub flat_cold_min: f32,
+    /// Maximum cold damage.
+    pub flat_cold_max: f32,
+    /// Minimum lightning damage.
+    pub flat_lightning_min: f32,
+    /// Maximum lightning damage.
+    pub flat_lightning_max: f32,
+    /// Level mods.
+    pub mods: Vec<RawMod>,
+}
+
+/// A raw item base.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RawBase {
+    /// Display name.
+    pub name: String,
+    /// Item class.
+    pub item_type: String,
+    /// Subtype.
+    pub sub_type: String,
+    /// Required level.
+    pub req_level: u16,
+    /// Required strength.
+    pub req_str: u16,
+    /// Required dexterity.
+    pub req_dex: u16,
+    /// Required intelligence.
+    pub req_int: u16,
+    /// Minimum physical damage.
+    pub phys_min: f32,
+    /// Maximum physical damage.
+    pub phys_max: f32,
+    /// Base critical strike chance.
+    pub crit_base: f32,
+    /// Base attacks per second.
+    pub aps_base: f32,
+    /// Weapon range.
+    pub range: f32,
+    /// Base armour.
+    pub armour: f32,
+    /// Base evasion.
+    pub evasion: f32,
+    /// Base energy shield.
+    pub energy_shield: f32,
+    /// Base block chance.
+    pub block_chance: f32,
+    /// Base spirit.
+    pub spirit: f32,
+    /// Implicit mods.
+    pub implicit_mods: Vec<RawMod>,
+}
+
+/// A raw unique item.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RawUnique {
+    /// Unique name.
+    pub name: String,
+    /// Base item name.
+    pub base_name: String,
+    /// Item class.
+    pub item_type: String,
+    /// Mods.
+    pub mods: Vec<RawMod>,
+}
+
+/// A raw affix.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RawAffix {
+    /// Affix id.
+    pub id: String,
+    /// `Prefix`, `Suffix`, `Corrupted`, or `Other`.
+    pub affix_type: String,
+    /// Affix group.
+    pub group: String,
+    /// Item level.
+    pub level: u16,
+    /// Weight keys.
+    pub weight_keys: Vec<String>,
+    /// Mods.
+    pub mods: Vec<RawMod>,
+}
+
+/// A raw rune or soul core.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RawRune {
+    /// Name.
+    pub name: String,
+    /// Slot type.
+    pub slot_type: String,
+    /// Mods.
+    pub mods: Vec<RawMod>,
+}
+
+/// A raw parsed modifier.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RawMod {
+    /// PoB2 stat name.
+    pub name: String,
+    /// `BASE`, `INC`, `MORE`, `OVERRIDE`, `FLAG`, `LIST`, `MAX`, or `MIN`.
+    pub mod_type: String,
+    /// Numeric value.
+    pub value: f32,
+    /// Required mod flags.
+    pub flags: u64,
+    /// Keyword flags.
+    pub keyword_flags: u64,
+    /// Tags.
+    pub tags: Vec<RawTag>,
+}
+
+/// A raw tag on a modifier.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RawTag {
+    /// Tag kind.
+    pub tag_type: String,
+    /// Primary interned string (usually a condition or stat name).
+    pub var: String,
+    /// Whether the condition is negated.
+    pub neg: bool,
+    /// Divisor.
+    pub div: f32,
+    /// Limit.
+    pub limit: f32,
+    /// Threshold.
+    pub threshold: f32,
+    /// Flag mask for `ModFlagOr`.
+    pub flags: u64,
+    /// Skill type id.
+    pub skill_type: u16,
+    /// Weapon set number.
+    pub weapon_set: u8,
+    /// Actor name for actor conditions.
+    pub actor: String,
+    /// Effect type for global effects.
+    pub effect_type: String,
+}
+
+/// A raw unparsed line or tag.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RawUnparsed {
+    /// Source category, for example `node`, `base`, or `skill`.
+    pub source_kind: String,
+    /// Source identifier.
+    pub source_id: String,
+    /// Original line.
+    pub line: String,
+    /// Why it could not be represented.
+    pub reason: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GameIr, RawIrDump};
+    use crate::graph::PassiveNodeType;
+    use crate::mod_types::{ModType, Tag};
+    use crate::stat_ids::StatId;
+
+    const SYNTHETIC_JSON: &str = r#"
+    {
+      "pob_version": "0_5",
+      "classes": [
+        {
+          "class_id": 2,
+          "name": "Ranger",
+          "base_str": 7,
+          "base_dex": 15,
+          "base_int": 7,
+          "start_node_id": 1,
+          "ascendancies": [
+            {"ascend_id": 3, "name": "Deadeye", "start_node_id": 2}
+          ]
+        }
+      ],
+      "nodes": [
+        {
+          "id": 1,
+          "name": "Ranger Start",
+          "node_type": "ClassStart",
+          "ascendancy_name": null,
+          "is_attribute_node": false,
+          "neighbors": [10],
+          "mods": []
+        },
+        {
+          "id": 2,
+          "name": "Deadeye Start",
+          "node_type": "AscendancyStart",
+          "ascendancy_name": "Deadeye",
+          "is_attribute_node": false,
+          "neighbors": [10],
+          "mods": []
+        },
+        {
+          "id": 10,
+          "name": "Custom Notable",
+          "node_type": "Notable",
+          "ascendancy_name": null,
+          "is_attribute_node": false,
+          "neighbors": [1, 2, 11],
+          "mods": [
+            {
+              "name": "ZzzSyntheticStat",
+              "mod_type": "INC",
+              "value": 25.0,
+              "flags": 1,
+              "keyword_flags": 16,
+              "tags": [
+                {"tag_type": "Condition", "var": "enemy_near", "neg": false},
+                {"tag_type": "StatThreshold", "var": "Life", "threshold": 500.0}
+              ]
+            }
+          ]
+        },
+        {
+          "id": 11,
+          "name": "Disconnected Jewel",
+          "node_type": "JewelSocket",
+          "is_attribute_node": false,
+          "neighbors": [],
+          "mods": []
+        }
+      ],
+      "skills": [
+        {
+          "id": "IceStrike",
+          "gem_id": "Metadata/Items/Gems/SkillGemIceStrike",
+          "name": "Ice Strike",
+          "is_support": false,
+          "support_tier": 0,
+          "is_lineage": false,
+          "tags": ["Attack", "Melee"],
+          "skill_types": [1, 20],
+          "weapon_types": ["Quarterstaff"],
+          "stat_sets": [
+            {
+              "label": "Ice Strike",
+              "base_effectiveness": 1.0,
+              "crit_chance": 8.0,
+              "cast_time": 0.8,
+              "attack_speed_multiplier": 1.0,
+              "damage_effectiveness": 1.0,
+              "cooldown": 0.0,
+              "mana_cost": 6.0,
+              "spirit_cost": 0.0,
+              "levels": [
+                {
+                  "level": 1,
+                  "req_level": 1,
+                  "damage_multiplier": 1.0,
+                  "mana_cost": 6.0,
+                  "crit_chance": 8.0,
+                  "flat_phys_min": 1.0,
+                  "flat_phys_max": 3.0,
+                  "flat_chaos_min": 0.0,
+                  "flat_chaos_max": 0.0,
+                  "flat_fire_min": 0.0,
+                  "flat_fire_max": 0.0,
+                  "flat_cold_min": 4.0,
+                  "flat_cold_max": 7.0,
+                  "flat_lightning_min": 0.0,
+                  "flat_lightning_max": 0.0,
+                  "mods": []
+                }
+              ],
+              "mods": []
+            }
+          ],
+          "mods": []
+        }
+      ],
+      "bases": [
+        {
+          "name": "Sturdy Quarterstaff",
+          "item_type": "Quarterstaff",
+          "sub_type": "Quarterstaff",
+          "req_level": 12,
+          "req_str": 0,
+          "req_dex": 30,
+          "req_int": 0,
+          "phys_min": 10.0,
+          "phys_max": 20.0,
+          "crit_base": 5.0,
+          "aps_base": 1.5,
+          "range": 1.3,
+          "armour": 0.0,
+          "evasion": 0.0,
+          "energy_shield": 0.0,
+          "block_chance": 0.0,
+          "spirit": 0.0,
+          "implicit_mods": [
+            {"name": "FireResist", "mod_type": "BASE", "value": 10.0, "flags": 0, "keyword_flags": 0, "tags": []}
+          ]
+        }
+      ],
+      "uniques": [
+        {
+          "name": "Test Unique",
+          "base_name": "Sturdy Quarterstaff",
+          "item_type": "Quarterstaff",
+          "mods": [
+            {"name": "AttackSpeed", "mod_type": "INC", "value": 10.0, "flags": 0, "keyword_flags": 0, "tags": []}
+          ]
+        }
+      ],
+      "affixes": [
+        {
+          "id": "TestPrefix1",
+          "affix_type": "Prefix",
+          "group": "Test",
+          "level": 10,
+          "weight_keys": ["weapon"],
+          "mods": [
+            {"name": "PhysicalDamage", "mod_type": "INC", "value": 20.0, "flags": 0, "keyword_flags": 0, "tags": []}
+          ]
+        }
+      ],
+      "runes": [
+        {
+          "name": "Test Rune",
+          "slot_type": "SoulCore",
+          "mods": [
+            {"name": "Life", "mod_type": "BASE", "value": 15.0, "flags": 0, "keyword_flags": 0, "tags": []}
+          ]
+        }
+      ],
+      "unparsed": [
+        {"source_kind": "node", "source_id": "10", "line": "unsupported line", "reason": "parse_failed"}
+      ]
+    }
+    "#;
+
+    #[test]
+    fn compiles_synthetic_raw_dump() {
+        let raw: RawIrDump = serde_json::from_str(SYNTHETIC_JSON).expect("synthetic JSON parses");
+        let (ir, stats) = GameIr::compile_with_stats(&raw);
+
+        assert_eq!(ir.pob_version, "0_5");
+        assert_eq!(stats.classes, 1);
+        assert_eq!(stats.ascendancies, 1);
+        assert_eq!(stats.nodes, 4);
+        assert_eq!(stats.skills, 1);
+        assert_eq!(stats.bases, 1);
+        assert_eq!(stats.uniques, 1);
+        assert_eq!(stats.affixes, 1);
+        assert_eq!(stats.runes, 1);
+        assert_eq!(stats.unparsed, 1);
+        assert_eq!(stats.mods, 5);
+        assert_eq!(stats.tags, 2);
+
+        assert_eq!(ir.stat_names.first().map(String::as_str), Some("Unknown"));
+        assert_eq!(ir.stat_id_of("Life"), Some(StatId::Life.as_u16()));
+        let custom = ir
+            .stat_id_of("ZzzSyntheticStat")
+            .expect("custom stat is discovered");
+        assert_eq!(ir.stat_name(custom), "ZzzSyntheticStat");
+
+        let node = ir.passive_graph.node(10).expect("node exists");
+        assert_eq!(node.node_type, PassiveNodeType::Notable);
+        assert_eq!(ir.passive_graph.neighbours(10), &[1, 2, 11]);
+        assert_eq!(
+            ir.passive_graph.node(2).and_then(|node| node.ascendancy_id),
+            Some(3)
+        );
+        assert_eq!(ir.passive_graph.shortest_path(1, 11), Some(vec![1, 10, 11]));
+        assert!(!ir.passive_graph.is_connected(1, &[11]));
+
+        let compiled = ir.mods[node.mod_offset as usize];
+        assert_eq!(ir.stat_name(compiled.stat), "ZzzSyntheticStat");
+        assert_eq!(compiled.mod_type, ModType::Inc);
+        assert_eq!(compiled.value, 25.0);
+        assert_eq!(compiled.flags, 1);
+        assert_eq!(compiled.keyword_flags, 16);
+
+        let tags = ir.tags_for(&compiled);
+        assert_eq!(tags.len(), 2);
+        assert!(matches!(tags[0], Tag::Condition { neg: false, .. }));
+        assert!(matches!(
+            tags[1],
+            Tag::StatThreshold {
+                stat,
+                threshold: 500.0,
+                neg: false
+            } if stat == StatId::Life.as_u16()
+        ));
+        assert!(ir.tag_strings.iter().any(|value| value == "enemy_near"));
+    }
+
+    #[test]
+    fn raw_defaults_are_resilient() {
+        let raw: RawIrDump = serde_json::from_str("{}").expect("empty object parses");
+        let ir = GameIr::compile(&raw);
+        assert_eq!(
+            ir.stat_names.len(),
+            1 + crate::stat_ids::baseline_stat_names().len()
+        );
+        assert!(ir.stat_names.iter().any(|name| name == "Life"));
+        assert!(ir.passive_graph.nodes.is_empty());
+        assert!(ir.mods.is_empty());
+    }
+
+    #[test]
+    fn non_finite_values_are_sanitized() {
+        let mut raw = RawIrDump::default();
+        raw.runes.push(super::RawRune {
+            name: String::from("odd"),
+            slot_type: String::new(),
+            mods: vec![super::RawMod {
+                name: String::from("Life"),
+                mod_type: String::from("BASE"),
+                value: f32::NAN,
+                ..super::RawMod::default()
+            }],
+        });
+        let ir = GameIr::compile(&raw);
+        assert_eq!(ir.mods[0].value, 0.0);
+    }
+}
