@@ -1,0 +1,290 @@
+//! Owned calculator input model.
+
+use crate::weapon::{DualWieldMode, EquipmentSet};
+
+/// Enemy configuration defaults mirroring PoB2's level 82 boss baseline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EnemyConfig {
+    /// Enemy level.
+    pub enemy_level: u32,
+    /// Enemy armour.
+    pub enemy_armour: f32,
+    /// Enemy evasion.
+    pub enemy_evasion: f32,
+    /// Enemy accuracy (PoB2 `monsterAccuracyTable[82]`).
+    pub enemy_accuracy: f32,
+    /// Enemy fire resistance.
+    pub enemy_fire_res: f32,
+    /// Enemy cold resistance.
+    pub enemy_cold_res: f32,
+    /// Enemy lightning resistance.
+    pub enemy_lightning_res: f32,
+    /// Enemy chaos resistance.
+    pub enemy_chaos_res: f32,
+    /// Enemy physical damage per hit.
+    pub enemy_phys_dmg: f32,
+    /// Enemy elemental damage per element.
+    pub enemy_ele_dmg: f32,
+    /// Enemy chaos damage per hit.
+    pub enemy_chaos_dmg: f32,
+    /// Distance to enemy in game units (10 units = 1 metre).
+    pub enemy_distance: f32,
+    /// Enemy critical strike chance.
+    pub enemy_crit_chance: f32,
+    /// Enemy critical strike damage bonus.
+    pub enemy_crit_dmg: f32,
+}
+
+impl Default for EnemyConfig {
+    fn default() -> Self {
+        Self {
+            enemy_level: 82,
+            enemy_armour: 8063.0,
+            enemy_evasion: 1175.0,
+            enemy_accuracy: 2114.0,
+            enemy_fire_res: 50.0,
+            enemy_cold_res: 50.0,
+            enemy_lightning_res: 50.0,
+            enemy_chaos_res: 0.0,
+            enemy_phys_dmg: 965.0,
+            enemy_ele_dmg: 965.0,
+            enemy_chaos_dmg: 386.0,
+            enemy_distance: 20.0,
+            enemy_crit_chance: 5.0,
+            enemy_crit_dmg: 30.0,
+        }
+    }
+}
+
+/// One support gem socketed into the main skill.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SupportGemInput {
+    /// Skill or gem id looked up in the IR.
+    pub skill_id: String,
+    /// Gem level.
+    pub level: u16,
+    /// Gem quality.
+    pub quality: u8,
+}
+
+impl SupportGemInput {
+    /// Construct a support gem input.
+    #[must_use]
+    pub fn new(skill_id: impl Into<String>, level: u16) -> Self {
+        Self {
+            skill_id: skill_id.into(),
+            level,
+            quality: 0,
+        }
+    }
+}
+
+/// The active main skill.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ActiveSkillInput {
+    /// Skill id or display name looked up in the IR.
+    pub skill_id: String,
+    /// Gem level.
+    pub level: u16,
+    /// Gem quality.
+    pub quality: u8,
+    /// Stat-set index.
+    pub stat_set_idx: usize,
+    /// Dual-wield strike mode.
+    pub dual_wield_mode: DualWieldMode,
+    /// Enabled supports.
+    pub supports: Vec<SupportGemInput>,
+}
+
+impl ActiveSkillInput {
+    /// Construct a main skill input.
+    #[must_use]
+    pub fn new(skill_id: impl Into<String>, level: u16) -> Self {
+        Self {
+            skill_id: skill_id.into(),
+            level,
+            quality: 0,
+            stat_set_idx: 0,
+            dual_wield_mode: DualWieldMode::Alternating,
+            supports: Vec::new(),
+        }
+    }
+
+    /// Add a support gem.
+    #[must_use]
+    pub fn with_support(mut self, support: SupportGemInput) -> Self {
+        self.supports.push(support);
+        self
+    }
+}
+
+/// Campaign quest rewards applied to the character.
+///
+/// PoB2 enables every fixed campaign reward by default. Optional side-quest
+/// choices default to "Nothing" in PoB2 as well, so they are not modelled here
+/// until the calculator can represent that choice explicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuestRewards {
+    /// Apply the fixed stat rewards from completing the campaign.
+    pub campaign: bool,
+}
+
+impl QuestRewards {
+    /// Apply the fixed campaign rewards (PoB2's default).
+    #[must_use]
+    pub const fn campaign() -> Self {
+        Self { campaign: true }
+    }
+
+    /// Apply no quest rewards.
+    #[must_use]
+    pub const fn none() -> Self {
+        Self { campaign: false }
+    }
+}
+
+impl Default for QuestRewards {
+    fn default() -> Self {
+        Self::campaign()
+    }
+}
+
+/// Conditions explicitly earned by the equipped build.
+///
+/// The calculator never enables a condition that was not requested here or
+/// produced by an equipped skill/passive/unique. This prevents the optimizer
+/// from inventing buffs to inflate DPS.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EarnedConditions {
+    /// Condition names, matched against the IR's interned tag strings.
+    pub conditions: Vec<String>,
+}
+
+impl EarnedConditions {
+    /// Construct an empty set.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add a condition.
+    pub fn insert(&mut self, condition: impl Into<String>) {
+        self.conditions.push(condition.into());
+    }
+
+    /// Add a condition and return `self`.
+    #[must_use]
+    pub fn with(mut self, condition: impl Into<String>) -> Self {
+        self.insert(condition);
+        self
+    }
+
+    /// Whether a condition was requested.
+    #[must_use]
+    pub fn contains(&self, condition: &str) -> bool {
+        self.conditions
+            .iter()
+            .any(|candidate| candidate == condition)
+    }
+}
+
+/// Complete calculator input.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CalcBuildInput {
+    /// Character level (1-100).
+    pub level: u32,
+    /// PoB2 class id.
+    pub class_id: u32,
+    /// PoB2 ascendancy id.
+    pub ascendancy_id: u32,
+    /// Passive nodes shared by both weapon sets.
+    pub shared_nodes: Vec<u32>,
+    /// Passive nodes only active with weapon set 1.
+    pub weapon_set1_nodes: Vec<u32>,
+    /// Passive nodes only active with weapon set 2.
+    pub weapon_set2_nodes: Vec<u32>,
+    /// Active weapon set (1 or 2).
+    pub active_weapon_set: u8,
+    /// Equipped items.
+    pub items: EquipmentSet,
+    /// Main skill.
+    pub main_skill: ActiveSkillInput,
+    /// Enemy configuration.
+    pub enemy_config: EnemyConfig,
+    /// Campaign quest rewards.
+    pub quest_rewards: QuestRewards,
+    /// Explicitly earned conditions.
+    pub earned_conditions: EarnedConditions,
+}
+
+impl CalcBuildInput {
+    /// Construct a minimal input with PoB2's default enemy configuration.
+    #[must_use]
+    pub fn new(level: u32, class_id: u32) -> Self {
+        Self {
+            level,
+            class_id,
+            enemy_config: EnemyConfig::default(),
+            active_weapon_set: 1,
+            ..Self::default()
+        }
+    }
+
+    /// Return the clamped character level.
+    #[must_use]
+    pub fn effective_level(&self) -> u32 {
+        self.level.clamp(1, 100)
+    }
+
+    /// Return the active weapon set as 1 or 2.
+    #[must_use]
+    pub fn effective_weapon_set(&self) -> u8 {
+        if self.active_weapon_set == 2 { 2 } else { 1 }
+    }
+
+    /// Return the passive node ids active for a weapon set.
+    #[must_use]
+    pub fn nodes_for_set(&self, set: u8) -> Vec<u32> {
+        let mut nodes = self.shared_nodes.clone();
+        if set == 2 {
+            nodes.extend_from_slice(&self.weapon_set2_nodes);
+        } else {
+            nodes.extend_from_slice(&self.weapon_set1_nodes);
+        }
+        nodes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CalcBuildInput, EarnedConditions, EnemyConfig};
+
+    #[test]
+    fn enemy_defaults_match_the_level_82_baseline() {
+        let enemy = EnemyConfig::default();
+        assert_eq!(enemy.enemy_level, 82);
+        assert_eq!(enemy.enemy_armour, 8063.0);
+        assert_eq!(enemy.enemy_evasion, 1175.0);
+        assert_eq!(enemy.enemy_fire_res, 50.0);
+        assert_eq!(enemy.enemy_distance, 20.0);
+    }
+
+    #[test]
+    fn conditions_are_opt_in() {
+        let conditions = EarnedConditions::new();
+        assert!(!conditions.contains("LowLife"));
+        let conditions = conditions.with("LowLife");
+        assert!(conditions.contains("LowLife"));
+    }
+
+    #[test]
+    fn weapon_sets_select_their_nodes() {
+        let mut input = CalcBuildInput::new(90, 10);
+        input.shared_nodes = vec![1, 2];
+        input.weapon_set1_nodes = vec![10];
+        input.weapon_set2_nodes = vec![20, 21];
+        assert_eq!(input.nodes_for_set(1), vec![1, 2, 10]);
+        assert_eq!(input.nodes_for_set(2), vec![1, 2, 20, 21]);
+        assert_eq!(input.effective_weapon_set(), 1);
+    }
+}
