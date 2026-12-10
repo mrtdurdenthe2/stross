@@ -298,6 +298,12 @@ pub fn shadow_niche_grid(ir: &GameIr) -> Vec<NicheKey> {
             ],
             OffenseAxis::Trap,
         ),
+        // Spell archetype: wand/focus or staff affinity, mana sustain and
+        // spell supports.
+        (
+            &["OrbOfStormsPlayer", "Orb of Storms"],
+            OffenseAxis::HitCrit,
+        ),
     ];
 
     let mut resolved_skills: Vec<(String, OffenseAxis)> = Vec::new();

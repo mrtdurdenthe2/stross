@@ -352,7 +352,7 @@ impl ModDbArrays {
     #[must_use]
     pub fn stat_total(&self, index: u16, pools: &ResourcePools) -> f64 {
         match StatId::from_u16(index) {
-            StatId::Life if pools.life > 0.0 => pools.life,
+            StatId::Life | StatId::LifeUnreserved if pools.life > 0.0 => pools.life,
             StatId::Mana if pools.mana > 0.0 => pools.mana,
             StatId::EnergyShield if pools.energy_shield > 0.0 => pools.energy_shield,
             _ => self.total_index(index as usize),

@@ -4663,7 +4663,11 @@ fn compute_crit(snapshot: &CalcSnapshot, arrays: &ModDbArrays, hit_chance: f64) 
             multiplier: 1.0,
         };
     }
-    let base_crit = if snapshot.skill.base_crit > 0.0 {
+    // `CritChanceBase` OVERRIDE (e.g. Blood Mage's Sunder the Flesh) replaces
+    // the skill/weapon base before increased modifiers apply.
+    let base_crit = if let Some(override_value) = arrays.override_value(StatId::CritChanceBase) {
+        override_value
+    } else if snapshot.skill.base_crit > 0.0 {
         snapshot.skill.base_crit
     } else if snapshot.skill.is_attack {
         let weapon =
