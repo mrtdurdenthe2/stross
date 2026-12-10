@@ -5,6 +5,8 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use pob_cli::audit::{AuditOptions, run_audit};
+use pob_cli::export::export_candidate_to_pob;
 use pob_ir::compiler::{CompileOptions, run as run_ir_compiler};
 use pob_oracle::{OraclePool, reference_builds};
 use serde_json::json;
@@ -95,10 +97,63 @@ enum CommandKind {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Audit a build for common problems.
-    Audit,
-    /// Export a build back to Path of Building.
-    ExportPob,
+    /// Run Phase 5 verification, zero-drift export, blind sanity, and adversarial audit.
+    Audit {
+        /// Compiled IR archive.
+        #[arg(long, default_value = "data/ir.rkyv")]
+        ir: PathBuf,
+        /// Vendored PathOfBuilding-PoE2 checkout.
+        #[arg(long, default_value = "vendor/PathOfBuilding-PoE2")]
+        pob_dir: PathBuf,
+        /// Deterministic master seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Number of optimizer worker threads (clamped to 1..=6).
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+        /// Number of Headless PoB2 workers (clamped to 1..=4).
+        #[arg(long, default_value_t = 4)]
+        workers: usize,
+        /// Number of top winners to audit.
+        #[arg(long, default_value_t = 10)]
+        top_k: usize,
+        /// Maximum allowed relative drift per metric.
+        #[arg(long, default_value_t = 0.0001)]
+        max_drift: f64,
+        /// Enable the modular Day-0 1.0.0 Shadow mechanics overlay for the primary sweep.
+        #[arg(long)]
+        shadow_overlay: bool,
+        /// Optional output JSON file path (prints to stdout when omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Export an optimized build back to Path of Building 2 share code.
+    ExportPob {
+        /// Compiled IR archive.
+        #[arg(long, default_value = "data/ir.rkyv")]
+        ir: PathBuf,
+        /// Deterministic master seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Number of optimizer worker threads (clamped to 1..=6).
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+        /// Progression stage to export (`late`, `mid`, or `early`).
+        #[arg(long, default_value = "late")]
+        stage: String,
+        /// 1-based rank among winners matching the requested stage.
+        #[arg(long, default_value_t = 1)]
+        rank: usize,
+        /// Print only the raw PoB2 share code instead of JSON metadata.
+        #[arg(long)]
+        raw: bool,
+        /// Enable the modular Day-0 1.0.0 Shadow mechanics overlay.
+        #[arg(long)]
+        shadow_overlay: bool,
+        /// Optional output file path (prints to stdout when omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -146,8 +201,46 @@ fn main() -> Result<()> {
             shadow_overlay,
             out.as_deref(),
         ),
-        CommandKind::Audit => stub("audit", "build auditing"),
-        CommandKind::ExportPob => stub("export-pob", "PoB2 export"),
+        CommandKind::Audit {
+            ir,
+            pob_dir,
+            seed,
+            threads,
+            workers,
+            top_k,
+            max_drift,
+            shadow_overlay,
+            out,
+        } => audit(
+            &ir,
+            &pob_dir,
+            seed,
+            threads,
+            workers,
+            top_k,
+            max_drift,
+            shadow_overlay,
+            out.as_deref(),
+        ),
+        CommandKind::ExportPob {
+            ir,
+            seed,
+            threads,
+            stage,
+            rank,
+            raw,
+            shadow_overlay,
+            out,
+        } => export_pob(
+            &ir,
+            seed,
+            threads,
+            &stage,
+            rank,
+            raw,
+            shadow_overlay,
+            out.as_deref(),
+        ),
     }
 }
 
@@ -353,7 +446,139 @@ fn compile_ir(
     Ok(())
 }
 
-fn stub(name: &str, description: &str) -> Result<()> {
-    println!("`{name}` is not implemented yet ({description}).");
+#[allow(clippy::too_many_arguments)]
+fn audit(
+    ir_path: &Path,
+    pob_dir: &Path,
+    seed: u64,
+    threads: usize,
+    workers: usize,
+    top_k: usize,
+    max_drift: f64,
+    shadow_overlay: bool,
+    out_path: Option<&Path>,
+) -> Result<()> {
+    let options = AuditOptions {
+        ir_path: ir_path.to_path_buf(),
+        pob_dir: pob_dir.to_path_buf(),
+        seed,
+        threads: threads.clamp(1, 6),
+        workers: workers.clamp(1, 4),
+        top_k: top_k.max(1),
+        max_drift,
+        shadow_overlay,
+    };
+    let report = run_audit(&options)?;
+    let rendered = serde_json::to_string_pretty(&report)?;
+    if let Some(path) = out_path {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, &rendered)
+            .with_context(|| format!("failed to write audit output to {}", path.display()))?;
+    }
+    println!("{rendered}");
+    if !report.all_passed {
+        bail!(
+            "Gate 5 audit failed (zero_drift={}, blind_sanity={}, adversarial={})",
+            report.zero_drift_export.passed,
+            report.blind_historical_sanity.passed,
+            report.adversarial_perturbations.passed,
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_pob(
+    ir_path: &Path,
+    seed: u64,
+    threads: usize,
+    stage_str: &str,
+    rank: usize,
+    raw: bool,
+    shadow_overlay_enabled: bool,
+    out_path: Option<&Path>,
+) -> Result<()> {
+    let stage = match stage_str.to_ascii_lowercase().as_str() {
+        "early" => pob_opt::ProgressionStage::Early,
+        "mid" => pob_opt::ProgressionStage::Mid,
+        "late" => pob_opt::ProgressionStage::Late,
+        other => bail!("invalid --stage `{other}`; expected `early`, `mid`, or `late`"),
+    };
+    let ir = pob_ir::deserialize_ir(ir_path)
+        .with_context(|| format!("failed to load IR from {}", ir_path.display()))?;
+    let config = pob_opt::OptimizerConfig {
+        seed,
+        threads: threads.clamp(1, 6),
+        shadow_overlay: pob_sim::ShadowOverlayConfig {
+            enabled: shadow_overlay_enabled,
+            ..Default::default()
+        },
+        ..pob_opt::OptimizerConfig::default()
+    };
+    let result = pob_opt::optimize_shadow_builds(&ir, &config);
+
+    let mut pool: Vec<pob_opt::EvaluatedCandidate> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for cand in result
+        .pareto_frontier
+        .iter()
+        .chain(result.map_elites.iter().map(|c| &c.winner))
+    {
+        if cand.candidate.stage == stage && seen.insert(cand.candidate.id.clone()) {
+            pool.push(cand.clone());
+        }
+    }
+    pool.sort_by(|a, b| {
+        b.eval
+            .feasible
+            .cmp(&a.eval.feasible)
+            .then_with(|| {
+                b.eval
+                    .pareto_objectives[0]
+                    .partial_cmp(&a.eval.pareto_objectives[0])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| {
+                b.eval
+                    .scalar_score
+                    .partial_cmp(&a.eval.scalar_score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.candidate.id.cmp(&b.candidate.id))
+    });
+
+    let selected = if pool.is_empty() {
+        match stage {
+            pob_opt::ProgressionStage::Early => &result.progression_plan.early,
+            pob_opt::ProgressionStage::Mid => &result.progression_plan.mid,
+            pob_opt::ProgressionStage::Late => &result.progression_plan.late,
+        }
+    } else {
+        let idx = rank.saturating_sub(1).min(pool.len() - 1);
+        &pool[idx]
+    };
+
+    let exported = export_candidate_to_pob(&ir, &selected.candidate, None)?;
+    let output_text = if raw {
+        exported.share_code.clone()
+    } else {
+        let meta = exported.metadata(&ir);
+        serde_json::to_string_pretty(&meta)?
+    };
+
+    if let Some(path) = out_path {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, &output_text)
+            .with_context(|| format!("failed to write export output to {}", path.display()))?;
+    }
+    println!("{output_text}");
     Ok(())
 }

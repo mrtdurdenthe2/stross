@@ -572,6 +572,11 @@ fn generate_build(ir: &GameIr, index: usize, seed: u64, rng: &mut ChaCha8Rng) ->
         main_socket_group: 1,
         use_second_weapon_set: use_second_set,
         passive_nodes: nodes.clone(),
+        weapon_set1_nodes: Vec::new(),
+        weapon_set2_nodes: Vec::new(),
+        attribute_str_nodes: Vec::new(),
+        attribute_dex_nodes: Vec::new(),
+        attribute_int_nodes: Vec::new(),
         items,
         skill_groups: vec![SkillGroupSpec {
             label: skill_name(ir, skill_id),

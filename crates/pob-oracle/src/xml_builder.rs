@@ -35,6 +35,16 @@ pub struct BuildSpec {
     pub use_second_weapon_set: bool,
     #[serde(default)]
     pub passive_nodes: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weapon_set1_nodes: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weapon_set2_nodes: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attribute_str_nodes: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attribute_dex_nodes: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attribute_int_nodes: Vec<u64>,
     #[serde(default)]
     pub items: Vec<ItemSpec>,
     #[serde(default)]
@@ -211,15 +221,63 @@ pub fn generate_pob2_xml(spec: &BuildSpec) -> String {
         .map(u64::to_string)
         .collect::<Vec<_>>()
         .join(",");
+    let join_nodes = |nodes: &[u64]| -> String {
+        let mut seen = std::collections::HashSet::new();
+        nodes
+            .iter()
+            .filter(|node| seen.insert(**node))
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let has_spec_children = !spec.weapon_set1_nodes.is_empty()
+        || !spec.weapon_set2_nodes.is_empty()
+        || !spec.attribute_str_nodes.is_empty()
+        || !spec.attribute_dex_nodes.is_empty()
+        || !spec.attribute_int_nodes.is_empty();
     xml.push_str("  <Tree activeSpec=\"1\">\n");
-    let _ = writeln!(
+    let _ = write!(
         xml,
-        "    <Spec treeVersion=\"{}\" classId=\"{}\" ascendClassId=\"{}\" nodes=\"{}\"/>",
+        "    <Spec treeVersion=\"{}\" classId=\"{}\" ascendClassId=\"{}\" nodes=\"{}\"",
         escape_attr(&spec.tree_version),
         spec.class_id,
         spec.ascend_class_id,
         node_list
     );
+    if !has_spec_children {
+        xml.push_str("/>\n");
+    } else {
+        xml.push_str(">\n");
+        if !spec.weapon_set1_nodes.is_empty() {
+            let _ = writeln!(
+                xml,
+                "      <WeaponSet1 nodes=\"{}\"/>",
+                join_nodes(&spec.weapon_set1_nodes)
+            );
+        }
+        if !spec.weapon_set2_nodes.is_empty() {
+            let _ = writeln!(
+                xml,
+                "      <WeaponSet2 nodes=\"{}\"/>",
+                join_nodes(&spec.weapon_set2_nodes)
+            );
+        }
+        if !spec.attribute_str_nodes.is_empty()
+            || !spec.attribute_dex_nodes.is_empty()
+            || !spec.attribute_int_nodes.is_empty()
+        {
+            xml.push_str("      <Overrides>\n");
+            let _ = writeln!(
+                xml,
+                "        <AttributeOverride strNodes=\"{}\" dexNodes=\"{}\" intNodes=\"{}\"/>",
+                join_nodes(&spec.attribute_str_nodes),
+                join_nodes(&spec.attribute_dex_nodes),
+                join_nodes(&spec.attribute_int_nodes),
+            );
+            xml.push_str("      </Overrides>\n");
+        }
+        xml.push_str("    </Spec>\n");
+    }
     xml.push_str("  </Tree>\n");
 
     xml.push_str("  <Skills activeSkillSet=\"1\">\n");
@@ -235,16 +293,22 @@ pub fn generate_pob2_xml(spec: &BuildSpec) -> String {
         }
         xml.push_str(">\n");
         for gem in &group.gems {
-            let _ = writeln!(
+            let _ = write!(
                 xml,
-                "        <Gem nameSpec=\"{}\" skillId=\"{}\" gemId=\"{}\" variantId=\"{}\" level=\"{}\" quality=\"{}\" enabled=\"{}\"/>",
+                "        <Gem nameSpec=\"{}\" skillId=\"{}\"",
                 escape_attr(&gem.name_spec),
                 escape_attr(&gem.skill_id),
-                escape_attr(&gem.gem_id),
-                escape_attr(&gem.variant_id),
-                gem.level,
-                gem.quality,
-                gem.enabled
+            );
+            if !gem.gem_id.is_empty() {
+                let _ = write!(xml, " gemId=\"{}\"", escape_attr(&gem.gem_id));
+            }
+            if !gem.variant_id.is_empty() {
+                let _ = write!(xml, " variantId=\"{}\"", escape_attr(&gem.variant_id));
+            }
+            let _ = writeln!(
+                xml,
+                " level=\"{}\" quality=\"{}\" enabled=\"{}\"/>",
+                gem.level, gem.quality, gem.enabled
             );
         }
         xml.push_str("      </Skill>\n");
@@ -348,6 +412,11 @@ pub fn parse_pob2_xml(xml: &str) -> Result<BuildSpec> {
         main_socket_group: default_main_socket_group(),
         use_second_weapon_set: false,
         passive_nodes: Vec::new(),
+        weapon_set1_nodes: Vec::new(),
+        weapon_set2_nodes: Vec::new(),
+        attribute_str_nodes: Vec::new(),
+        attribute_dex_nodes: Vec::new(),
+        attribute_int_nodes: Vec::new(),
         items: Vec::new(),
         skill_groups: Vec::new(),
         config: Vec::new(),
@@ -400,6 +469,37 @@ pub fn parse_pob2_xml(xml: &str) -> Result<BuildSpec> {
                             .filter_map(|node| node.parse::<u64>().ok())
                             .collect();
                     }
+                }
+                b"WeaponSet1" => {
+                    if let Some(nodes) = attr_value(&element, b"nodes") {
+                        spec.weapon_set1_nodes = nodes
+                            .split([',', ' ', '\n', '\r', '\t'])
+                            .filter(|node| !node.is_empty())
+                            .filter_map(|node| node.parse::<u64>().ok())
+                            .collect();
+                    }
+                }
+                b"WeaponSet2" => {
+                    if let Some(nodes) = attr_value(&element, b"nodes") {
+                        spec.weapon_set2_nodes = nodes
+                            .split([',', ' ', '\n', '\r', '\t'])
+                            .filter(|node| !node.is_empty())
+                            .filter_map(|node| node.parse::<u64>().ok())
+                            .collect();
+                    }
+                }
+                b"AttributeOverride" => {
+                    let parse_attr = |attr_name: &[u8]| -> Vec<u64> {
+                        attr_value(&element, attr_name)
+                            .unwrap_or_default()
+                            .split([',', ' ', '\n', '\r', '\t'])
+                            .filter(|node| !node.is_empty())
+                            .filter_map(|node| node.parse::<u64>().ok())
+                            .collect()
+                    };
+                    spec.attribute_str_nodes = parse_attr(b"strNodes");
+                    spec.attribute_dex_nodes = parse_attr(b"dexNodes");
+                    spec.attribute_int_nodes = parse_attr(b"intNodes");
                 }
                 b"Skill" => {
                     current_skill = Some(SkillGroupSpec {
@@ -616,6 +716,11 @@ fn base_spec(
         main_socket_group: 1,
         use_second_weapon_set: false,
         passive_nodes,
+        weapon_set1_nodes: Vec::new(),
+        weapon_set2_nodes: Vec::new(),
+        attribute_str_nodes: Vec::new(),
+        attribute_dex_nodes: Vec::new(),
+        attribute_int_nodes: Vec::new(),
         items,
         skill_groups,
         config,
@@ -1783,6 +1888,11 @@ mod tests {
             main_socket_group: 1,
             use_second_weapon_set: false,
             passive_nodes: Vec::new(),
+            weapon_set1_nodes: Vec::new(),
+            weapon_set2_nodes: Vec::new(),
+            attribute_str_nodes: Vec::new(),
+            attribute_dex_nodes: Vec::new(),
+            attribute_int_nodes: Vec::new(),
             items: Vec::new(),
             skill_groups: Vec::new(),
             config: Vec::new(),
