@@ -1187,6 +1187,7 @@ mod tests {
             affixes: Vec::new(),
             runes: Vec::new(),
             mod_templates: vec![],
+            granted_skills: vec![],
             ailment_thresholds: vec![],
             patch_constants: Default::default(),
         }
@@ -1449,6 +1450,7 @@ mod tests {
             affixes: Vec::new(),
             runes: Vec::new(),
             mod_templates: vec![],
+            granted_skills: vec![],
             ailment_thresholds: vec![],
             patch_constants: Default::default(),
         };
@@ -1643,6 +1645,7 @@ mod tests {
             affixes: Vec::new(),
             runes: Vec::new(),
             mod_templates: vec![],
+            granted_skills: vec![],
             ailment_thresholds: vec![],
             patch_constants: Default::default(),
         };

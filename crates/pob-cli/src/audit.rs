@@ -100,6 +100,8 @@ pub struct AuditOptions {
     pub top_k: usize,
     pub max_drift: f64,
     pub shadow_overlay: bool,
+    /// One Top-K winner per main skill family instead of the raw ranking.
+    pub diverse: bool,
 }
 
 impl Default for AuditOptions {
@@ -113,6 +115,7 @@ impl Default for AuditOptions {
             top_k: 10,
             max_drift: 0.0001,
             shadow_overlay: false,
+            diverse: false,
         }
     }
 }
@@ -249,6 +252,7 @@ pub struct AuditReport {
 pub fn select_top_k_winners(
     result: &pob_opt::OptimizationResult,
     k: usize,
+    diverse: bool,
 ) -> Vec<EvaluatedCandidate> {
     let mut pool: Vec<EvaluatedCandidate> = Vec::new();
     let mut seen = BTreeSet::new();
@@ -281,6 +285,15 @@ pub fn select_top_k_winners(
             })
             .then_with(|| a.candidate.id.cmp(&b.candidate.id))
     });
+    // MAP-Elites keeps one winner per (class, ascendancy, offence, defence,
+    // stage) cell, so one skill family can fill most cells. The Top-K display
+    // keeps the best-ranked variant per main skill: the archive and the
+    // progression plan already carry the stage/ascendancy variants, and a
+    // Late winner outranks its Mid duplicate in this ordering.
+    if diverse {
+        let mut seen_skills = BTreeSet::new();
+        pool.retain(|candidate| seen_skills.insert(candidate.candidate.main_skill_id.clone()));
+    }
     pool.truncate(k.max(1));
     pool
 }
@@ -306,7 +319,7 @@ pub fn run_audit(options: &AuditOptions) -> Result<AuditReport> {
         ..OptimizerConfig::default()
     };
     let primary_opt = optimize_shadow_builds(&ir, &primary_cfg);
-    let top_winners = select_top_k_winners(&primary_opt, top_k);
+    let top_winners = select_top_k_winners(&primary_opt, top_k, options.diverse);
 
     // Suite (A): Zero-Drift Export Check against live Headless PoB2.
     let zero_drift_export = run_zero_drift_export(

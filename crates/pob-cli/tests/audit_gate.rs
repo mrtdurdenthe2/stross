@@ -27,6 +27,7 @@ fn gate5_audit_suite_passes() {
         top_k: 10,
         max_drift: 0.0001,
         shadow_overlay: false,
+        diverse: false,
     };
 
     let report = run_audit(&options).expect("Gate 5 audit completes cleanly");

@@ -45,6 +45,35 @@ pub struct GameIr {
     /// IR-compile time so the exporter can render any mod from the IR
     /// generically instead of hand-coded per-stat arms.
     pub mod_templates: Vec<ModTemplateIr>,
+    /// Skills granted by allocated passive/ascendancy nodes.
+    pub granted_skills: Vec<GrantedSkillIr>,
+}
+
+/// A skill granted by a passive or ascendancy node (`ExtraSkill` LIST mod).
+#[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct GrantedSkillIr {
+    /// Passive node that grants the skill.
+    pub node_id: u32,
+    /// Granted skill id.
+    pub skill_id: String,
+    /// Granted gem level.
+    pub level: u8,
+}
+
+/// A raw granted-skill entry emitted by the extractor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RawGrantedSkill {
+    /// Passive node that grants the skill.
+    pub node_id: u32,
+    /// Granted skill id.
+    pub skill_id: String,
+    /// Granted gem level.
+    #[serde(default = "one_level")]
+    pub level: u8,
+}
+
+fn one_level() -> u8 {
+    1
 }
 
 /// Patch-volatile constants that must come from the compiled IR rather than
@@ -827,6 +856,15 @@ impl GameIr {
         let runes = compile_runes(raw, &stat_lookup, &tag_lookup, &mut mods, &mut tags);
 
         let mod_templates = compile_mod_templates(raw, &stat_lookup, &tag_lookup);
+        let granted_skills: Vec<GrantedSkillIr> = raw
+            .granted_skills
+            .iter()
+            .map(|granted| GrantedSkillIr {
+                node_id: granted.node_id,
+                skill_id: granted.skill_id.clone(),
+                level: granted.level,
+            })
+            .collect();
 
         let stats = CompileStats {
             classes: passive_graph.classes.len(),
@@ -865,6 +903,7 @@ impl GameIr {
             patch_constants: PatchConstantsIr::from_raw(&raw.patch_constants),
             ailment_thresholds: raw.ailment_thresholds.clone(),
             mod_templates,
+            granted_skills,
         };
         (ir, stats)
     }
@@ -1765,6 +1804,9 @@ pub struct RawIrDump {
     /// Verified mod text templates harvested by the extractor.
     #[serde(default)]
     pub mod_templates: Vec<RawModTemplate>,
+    /// Skills granted by passive or ascendancy nodes.
+    #[serde(default)]
+    pub granted_skills: Vec<RawGrantedSkill>,
     /// Lines or tags the extractor could not represent.
     pub unparsed: Vec<RawUnparsed>,
 }

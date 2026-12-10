@@ -381,6 +381,33 @@ fn parse_hand_mod_line(ir: &GameIr, line: &str) -> Option<Vec<CompiledMod>> {
     if line.starts_with('+') && line.contains("% to ") {
         let (v, rest) = leading_number(&line[1..])?;
         let target = rest.trim().strip_prefix("% to ")?.trim();
+        // "+15% to Fire and Chaos Resistances": one line, several resistance mods.
+        if target.ends_with("Resistance") || target.ends_with("Resistances") {
+            let mut mods = Vec::new();
+            for part in target
+                .trim_end_matches("Resistances")
+                .trim_end_matches("Resistance")
+                .split(" and ")
+            {
+                let stat = match part.trim() {
+                    "Fire" => "FireResist",
+                    "Cold" => "ColdResist",
+                    "Lightning" => "LightningResist",
+                    "Chaos" => "ChaosResist",
+                    "Elemental" => "ElementalResist",
+                    _ => {
+                        mods.clear();
+                        break;
+                    }
+                };
+                if let Some(compiled) = cmod(ir, stat, ModType::Base, v, ModFlags::empty(), 0) {
+                    mods.push(compiled);
+                }
+            }
+            if !mods.is_empty() {
+                return Some(mods);
+            }
+        }
         let stat = match target {
             "Fire Resistance" => "FireResist",
             "Cold Resistance" => "ColdResist",
@@ -403,6 +430,32 @@ fn parse_hand_mod_line(ir: &GameIr, line: &str) -> Option<Vec<CompiledMod>> {
     if let Some(rest) = line.strip_prefix('+') {
         let (v, rest) = leading_number(rest)?;
         let target = rest.trim().strip_prefix("to ")?.trim();
+        // Attribute lines: "+12 to all Attributes" and paired forms.
+        let attribute = |name: &str| match name {
+            "Strength" => Some("Str"),
+            "Dexterity" => Some("Dex"),
+            "Intelligence" => Some("Int"),
+            _ => None,
+        };
+        if target == "all Attributes" {
+            let mods = ["Str", "Dex", "Int"]
+                .into_iter()
+                .filter_map(|stat| cmod(ir, stat, ModType::Base, v, ModFlags::empty(), 0))
+                .collect::<Vec<_>>();
+            if mods.len() == 3 {
+                return Some(mods);
+            }
+        } else if let Some((left, right)) = target.split_once(" and ")
+            && let (Some(a), Some(b)) = (attribute(left.trim()), attribute(right.trim()))
+        {
+            let mods = [a, b]
+                .into_iter()
+                .filter_map(|stat| cmod(ir, stat, ModType::Base, v, ModFlags::empty(), 0))
+                .collect::<Vec<_>>();
+            if mods.len() == 2 {
+                return Some(mods);
+            }
+        }
         let stat = match target {
             "maximum Life" => "Life",
             "maximum Mana" => "Mana",

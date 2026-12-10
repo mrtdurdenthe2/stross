@@ -1165,11 +1165,31 @@ for _, node_id in ipairs(node_ids) do
 	end
 end
 
+local granted_skills = {}
+local granted_seen = {}
 for ni, node_id in ipairs(node_ids) do
 	if ni > 1 then
 		emit(",")
 	end
 	local node = tree.nodes[node_id]
+	-- Items and ascendancy nodes grant skills through `ExtraSkill` LIST mods.
+	-- The generic mod encoding keeps only the numeric value, so record the
+	-- payload (skill id + level) separately for the calculator.
+	for _, mod in ipairs(node.modList or {}) do
+		if mod.name == "ExtraSkill" and mod.type == "LIST" and type(mod.value) == "table"
+			and type(mod.value.skillId) == "string" then
+			local level = tonumber(mod.value.level) or 1
+			local key = node_id .. "\0" .. mod.value.skillId .. "\0" .. level
+			if not granted_seen[key] then
+				granted_seen[key] = true
+				granted_skills[#granted_skills + 1] = {
+					node_id = node_id,
+					skill_id = mod.value.skillId,
+					level = level,
+				}
+			end
+		end
+	end
 	local neighbors = {}
 	for other_id in pairs(adjacency[node_id]) do
 		neighbors[#neighbors + 1] = other_id
@@ -1221,6 +1241,24 @@ for ni, node_id in ipairs(node_ids) do
 		.. ',"switch_options":[' .. table.concat(switch_parts, ",") .. "]"
 		.. ',"mods":' .. mods_array(mods) .. "}")
 	counts.nodes = counts.nodes + 1
+end
+table.sort(granted_skills, function(a, b)
+	if a.node_id ~= b.node_id then
+		return a.node_id < b.node_id
+	end
+	if a.skill_id ~= b.skill_id then
+		return a.skill_id < b.skill_id
+	end
+	return a.level < b.level
+end)
+emit("],\"granted_skills\":[")
+for gi, granted in ipairs(granted_skills) do
+	if gi > 1 then
+		emit(",")
+	end
+	emit('{"node_id":' .. jnum(granted.node_id)
+		.. ',"skill_id":' .. jstr(granted.skill_id)
+		.. ',"level":' .. jnum(granted.level) .. "}")
 end
 emit("],\"skills\":[")
 

@@ -330,6 +330,29 @@ impl ModDbArrays {
         self.total_index(stat.as_u16() as usize)
     }
 
+    /// PoB2 `GetStat` total: the dense total plus derived attribute bonuses.
+    ///
+    /// PoB resolves `PerStat`/`PercentStat` tags against the actor's final
+    /// output, so `Mana` already includes the Intelligence bonus and `Life`
+    /// the Strength bonus that are otherwise added later in the pool pass.
+    #[inline]
+    #[must_use]
+    pub fn stat_total(&self, index: u16) -> f64 {
+        let stat = StatId::from_u16(index);
+        let total = self.total_index(index as usize);
+        match stat {
+            StatId::Mana if !self.flag(StatId::NoIntBonusToMana) => {
+                total + lua_round(self.total(StatId::Int)).max(0.0) * 2.0
+            }
+            StatId::Life if self.flag(StatId::NoStrBonusToLife) => total,
+            StatId::Life if self.flag(StatId::HalvesLifeFromStrength) => {
+                total + lua_round(self.total(StatId::Str)).max(0.0)
+            }
+            StatId::Life => total + lua_round(self.total(StatId::Str)).max(0.0) * 2.0,
+            _ => total,
+        }
+    }
+
     /// PoB2-style total by dense index.
     #[inline]
     #[must_use]
@@ -905,7 +928,7 @@ impl DynamicMod {
             match *scale {
                 ScaleTag::None => {}
                 ScaleTag::PerStat { stat, div, limit } => {
-                    let base = arrays.total_index(stat as usize);
+                    let base = arrays.stat_total(stat);
                     let divisor = if div == 0.0 { 1.0 } else { div };
                     let mut mult = (base / divisor + 0.0001).floor();
                     if limit > 0.0 {
@@ -918,7 +941,7 @@ impl DynamicMod {
                         .iter()
                         .copied()
                         .filter(|&s| s != 0)
-                        .map(|s| arrays.total_index(s as usize))
+                        .map(|s| arrays.stat_total(s))
                         .sum();
                     let divisor = if div == 0.0 { 1.0 } else { div };
                     let mut mult = (base / divisor + 0.0001).floor();
@@ -933,7 +956,7 @@ impl DynamicMod {
                     limit,
                     floor,
                 } => {
-                    let base = arrays.total_index(stat as usize);
+                    let base = arrays.stat_total(stat);
                     let mut mult = base * (percent / 100.0);
                     if floor {
                         mult = mult.floor();

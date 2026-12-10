@@ -833,6 +833,7 @@ mod tests {
             affixes: vec![],
             runes: vec![],
             mod_templates: vec![],
+            granted_skills: vec![],
             ailment_thresholds: vec![],
             patch_constants: Default::default(),
         }

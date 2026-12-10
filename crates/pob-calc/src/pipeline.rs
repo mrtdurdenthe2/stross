@@ -15,7 +15,7 @@ use crate::crit::{
     bifurcated_crit_chance_with_cap, pob2_bifurcated_double_crit_fraction,
     pob2_inevitable_bonus_with_penalty,
 };
-use crate::input::{CalcBuildInput, EnemyConfig, FlaskKind, QuestRewards};
+use crate::input::{ActiveSkillInput, CalcBuildInput, EnemyConfig, FlaskKind, QuestRewards};
 use crate::legality::{
     ItemRequirement, KeystoneState, LegalityReport, LegalityViolation, validate_affix_counts,
     validate_attribute_requirements, validate_charms, validate_item_loadout, validate_skills,
@@ -67,6 +67,8 @@ const SERVER_TICK_RATE: f64 = 1.0 / 0.033;
 const UNARMED_ATTACK_RATE: f64 = 1.65;
 /// PoB2 `Data/Misc.lua` `unarmed_base_critical_strike_chance / 100`.
 const UNARMED_CRIT_CHANCE: f64 = 5.0;
+/// Natural maximum level of granted skill gems (PoB2 `naturalMaxLevel`).
+const GRANTED_SKILL_MAX_LEVEL: u16 = 20;
 
 /// Default maximum charge capacity in PoE 2 `Data/Misc.lua`.
 const BASE_MAX_CHARGES: f64 = 3.0;
@@ -343,6 +345,8 @@ pub struct CalcOutput {
     pub energy_shield: f64,
     /// Maximum spirit.
     pub spirit: f64,
+    /// Life lost per second from degen effects (e.g. Demon Form stacks).
+    pub life_degen: f64,
     /// Unreserved spirit.
     pub spirit_unreserved: f64,
     /// Strength.
@@ -553,6 +557,29 @@ impl CalcEngine {
             &skill_meta,
             &mut conditions,
         );
+        // Ascendancy/passive nodes grant active skills (`ExtraSkill` LIST
+        // mods). PoB2 adds them as skill groups; their buffs apply while the
+        // skill is active. The granted skill's own condition (e.g. DemonForm)
+        // is what its modifiers gate on.
+        let allocated_nodes = input.nodes_for_set(set);
+        let granted_skills: Vec<(&SkillIr, u8)> = ir
+            .granted_skills
+            .iter()
+            .filter(|granted| allocated_nodes.contains(&granted.node_id))
+            .filter_map(|granted| {
+                find_skill(ir, &granted.skill_id).map(|skill| (skill, granted.level))
+            })
+            .collect();
+        for (skill, _) in &granted_skills {
+            let compact = skill.name.replace(' ', "");
+            for name in [
+                compact.clone(),
+                format!("Condition:{compact}"),
+                format!("AffectedBy{compact}"),
+            ] {
+                conditions.set_name(ir, &name, true);
+            }
+        }
         // PoB2 auto-grants tree companion skills (Wild Protector) and defaults
         // "companion in your presence" on when a companion skill is available.
         let has_companion = {
@@ -708,6 +735,7 @@ impl CalcEngine {
         if let Some(stacks) = input.earned_conditions.wind_dancer_stacks {
             multipliers.set_name(ir, "WindDancerStacks", f64::from(stacks));
         }
+
         // `cfg.skillStats` fallback used by `StatThreshold` tags (e.g. Mana
         // Tempest's Empowered gate checks `ManaCost >= 1`).
         if skill_meta.mana_cost > 0.0 {
@@ -772,6 +800,20 @@ impl CalcEngine {
             &mut conditions,
             &enemy_conditions,
         );
+        // PoB2 config defaults for granted ascendancy skills: Demon Form is
+        // active with 10 Demonflame stacks and a maximum of 10
+        // (`ConfigOptions.lua` `demonFormStacks` placeholder,
+        // `CalcSetup.lua` DemonFlameMaximum). The maximum is a real stat so
+        // the multiplier sync picks it up from the mod database.
+        if granted_skills
+            .iter()
+            .any(|(skill, _)| skill.id == "DemonFormPlayer")
+        {
+            multipliers.set_name(ir, "DemonFlameStacks", 10.0);
+            if let Some(maximum) = StatId::from_name("Multiplier:DemonFlameMaximum") {
+                db.arrays.add_base(maximum, 10.0);
+            }
+        }
         let block_gear_spirit = db.flag(StatId::CannotGainSpiritFromEquipment);
         if !block_gear_spirit {
             db.arrays
@@ -792,7 +834,6 @@ impl CalcEngine {
         // optimizer's frozen-gear tree-SA contract for plain jewels). A jewel
         // socketed into a node that is not allocated grants nothing (PoB2
         // ignores it), so stale jewels left behind by tree changes are inert.
-        let allocated_nodes = input.nodes_for_set(set);
         for jewel in &input.jewels {
             if !allocated_nodes.contains(&jewel.node_id) {
                 continue;
@@ -870,11 +911,23 @@ impl CalcEngine {
                 db.arrays.raw_more(stat) / parent
             }
         });
+        let granted_aux: Vec<ActiveSkillInput> = granted_skills
+            .iter()
+            .map(|(skill, _)| {
+                // PoB2 resolves the granted level from character level and
+                // attributes (`getGrantedSkillLevel`) but never above the gem's
+                // natural maximum (`naturalMaxLevel`, 20 for these gems).
+                let requested = u16::try_from(level).unwrap_or(u16::MAX);
+                ActiveSkillInput::new(&skill.id, requested.min(GRANTED_SKILL_MAX_LEVEL))
+                    .with_source(GrantedSkillSource::AscendancyGranted)
+            })
+            .collect();
         let (auxiliary_spirit_reserved, enemy_debuffs, mana_remnants) = add_auxiliary_skills(
             ir,
             &db_before_skills,
             &mut db,
             input,
+            &granted_aux,
             &weapon_set,
             set,
             ctx,
@@ -1858,7 +1911,7 @@ fn apply_quality_stats_for_skill(
                     .or_else(|| q_stat.base_stat_values.last().copied())
                     .map(f64::from)
                     .unwrap_or(0.0);
-                let denom = 1.0 + b / 100.0;
+                let denom: f64 = 1.0 + b / 100.0;
                 if denom.abs() > f64::EPSILON {
                     let extra_more = ((1.0 + (b + delta) / 100.0) / denom - 1.0) * 100.0;
                     scaled.value = (f64::from(compiled.value) * extra_more) as f32;
@@ -2087,6 +2140,7 @@ fn add_auxiliary_skills(
     base_db: &ModDb,
     main_db: &mut ModDb,
     input: &CalcBuildInput,
+    granted_aux: &[ActiveSkillInput],
     weapon_set: &WeaponSetResolution,
     set: u8,
     main_ctx: EvalContext,
@@ -2096,7 +2150,7 @@ fn add_auxiliary_skills(
     let mut total_spirit_reserved = 0.0_f64;
     let mut debuffs = EnemyDebuffs::default();
     let mut mana_remnants: Option<ManaRemnants> = None;
-    if input.auxiliary_skills.is_empty() {
+    if input.auxiliary_skills.is_empty() && granted_aux.is_empty() {
         return (total_spirit_reserved, debuffs, mana_remnants);
     }
 
@@ -2112,11 +2166,11 @@ fn add_auxiliary_skills(
     let mut curses_applied = 0_usize;
     let mut marks_applied = 0_usize;
 
-    for aux in &input.auxiliary_skills {
+    for aux in input.auxiliary_skills.iter().chain(granted_aux) {
         let Some(skill) = find_skill(ir, &aux.skill_id) else {
             continue;
         };
-        let (eff_level, eff_quality) = resolve_effective_gem_level_and_quality(
+        let (eff_level, mut eff_quality) = resolve_effective_gem_level_and_quality(
             ir,
             base_db,
             main_ctx,
@@ -2124,6 +2178,11 @@ fn add_auxiliary_skills(
             enemy_conditions,
             aux,
         );
+        // Tree-granted skills are not socketed gems: PoB2 keeps their
+        // quality at zero regardless of gear gem-quality bonuses.
+        if matches!(aux.source, GrantedSkillSource::AscendancyGranted) {
+            eff_quality = 0;
+        }
         let aux_snap = resolve_skill(ir, aux, eff_level);
         let aux_ctx = build_context(&aux_snap, weapon_set, set);
         let mut aux_db = base_db.clone();
@@ -2213,7 +2272,7 @@ fn add_auxiliary_skills(
                                 .or_else(|| q_stat.base_stat_values.last().copied())
                                 .map(f64::from)
                                 .unwrap_or(0.0);
-                            let denom = 1.0 + b / 100.0;
+                            let denom: f64 = 1.0 + b / 100.0;
                             if denom.abs() > f64::EPSILON {
                                 let extra_more =
                                     ((1.0 + (b + delta) / 100.0) / denom - 1.0) * 100.0;
@@ -4435,6 +4494,7 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
         lightning_max_hit_continuous,
         chaos_max_hit_continuous,
         recovery_per_sec,
+        life_degen: arrays.base(StatId::LifeDegen),
         persistent_spirit_reserved_ws1: snapshot.persistent_spirit_ws1,
         persistent_spirit_reserved_ws2: snapshot.persistent_spirit_ws2,
         shared_spirit_budget,
@@ -5400,6 +5460,10 @@ fn compute_recovery_per_sec(
         snapshot.active_life_flask_recovery_per_sec
     };
 
+    // Degens (e.g. Demon Form stacks) consume recovery; they are not a free
+    // buff when ranking builds.
+    let life_degen = arrays.base(StatId::LifeDegen).max(0.0);
+
     life_regen
         + es_regen
         + ward_regen
@@ -5407,6 +5471,7 @@ fn compute_recovery_per_sec(
         + es_leech
         + recoup_per_sec
         + flask_life_recovery
+        - life_degen
 }
 
 /// Simulate PoB2's `reducePoolsByDamage` / `numberOfHitsToDie` for the simple
@@ -5539,6 +5604,7 @@ mod tests {
             affixes: Vec::new(),
             runes: Vec::new(),
             mod_templates: vec![],
+            granted_skills: vec![],
             ailment_thresholds: vec![],
             patch_constants: pob_ir::PatchConstantsIr::default(),
         }
