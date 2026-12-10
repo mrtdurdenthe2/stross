@@ -4116,7 +4116,12 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
                 + armour * arrays.base(StatId::ArmourGainAsDeflection) / 100.0)
                 * modifier
     };
-    let deflect = deflect_chance(deflect_rating, f64::from(enemy.enemy_accuracy));
+    let mut deflect = deflect_chance(deflect_rating, f64::from(enemy.enemy_accuracy));
+    // PoB2 `CalcDefence.lua`: lucky deflect inverts the miss chance.
+    if arrays.flag(StatId::DeflectIsLucky) {
+        let not_deflect = 1.0 - deflect / 100.0;
+        deflect = (1.0 - not_deflect * not_deflect) * 100.0;
+    }
     let deflect_effect =
         (DEFLECT_EFFECT_BASE + arrays.base(StatId::DeflectEffect)).clamp(0.0, 100.0);
 
@@ -4444,8 +4449,12 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
     } else {
         chaos_max_hit_continuous.round()
     };
-    let evade_chance = (100.0 - monster_hit_chance(evasion, f64::from(enemy.enemy_accuracy)))
+    let mut evade_chance = (100.0 - monster_hit_chance(evasion, f64::from(enemy.enemy_accuracy)))
         .clamp(0.0, EVADE_CHANCE_CAP);
+    // PoB2 `CalcDefence.lua`: unlucky evade squares the chance.
+    if arrays.flag(StatId::UnluckyEvade) {
+        evade_chance = evade_chance * evade_chance / 100.0;
+    }
     let (total_ehp, smooth_ehp, taken_hit_total) = compute_ehp_and_smooth(
         pools,
         applied_armour,

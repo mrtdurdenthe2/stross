@@ -129,9 +129,6 @@ enum CommandKind {
         /// Enable the modular Day-0 1.0.0 Shadow mechanics overlay for the primary sweep.
         #[arg(long)]
         shadow_overlay: bool,
-        /// Keep one Top-K winner per main skill family for a diverse audit.
-        #[arg(long)]
-        diverse: bool,
         /// Optional output JSON file path (prints to stdout when omitted).
         #[arg(long)]
         out: Option<PathBuf>,
@@ -246,7 +243,6 @@ fn main() -> Result<()> {
             top_k,
             max_drift,
             shadow_overlay,
-            diverse,
             out,
         } => audit(
             &ir,
@@ -257,7 +253,6 @@ fn main() -> Result<()> {
             top_k,
             max_drift,
             shadow_overlay,
-            diverse,
             out.as_deref(),
         ),
         CommandKind::AuditBuild {
@@ -516,7 +511,6 @@ fn audit(
     top_k: usize,
     max_drift: f64,
     shadow_overlay: bool,
-    diverse: bool,
     out_path: Option<&Path>,
 ) -> Result<()> {
     let options = AuditOptions {
@@ -528,7 +522,6 @@ fn audit(
         top_k: top_k.max(1),
         max_drift,
         shadow_overlay,
-        diverse,
     };
     let report = run_audit(&options)?;
     let rendered = serde_json::to_string_pretty(&report)?;

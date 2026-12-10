@@ -27,7 +27,6 @@ fn gate5_audit_suite_passes() {
         top_k: 10,
         max_drift: 0.0001,
         shadow_overlay: false,
-        diverse: false,
     };
 
     let report = run_audit(&options).expect("Gate 5 audit completes cleanly");
@@ -96,7 +95,7 @@ fn gate5_audit_suite_passes() {
     // (C) Adversarial perturbation degradation curves for top-10 builds.
     let adv = &report.adversarial_perturbations;
     assert!(adv.passed);
-    assert_eq!(adv.builds.len(), 10);
+    assert_eq!(adv.builds.len(), z.evaluated_builds);
     for curve in &adv.builds {
         assert!(curve.base_dps.is_finite() && curve.base_dps > 0.0);
         assert!(
@@ -122,8 +121,9 @@ fn gate5_audit_suite_passes() {
             curve.worst_case_retention_pct,
             curve.build_id
         );
-        assert!((1..=10).contains(&curve.base_rank));
-        assert!((1..=10).contains(&curve.robust_rank));
+        let max_rank = z.evaluated_builds;
+        assert!((1..=max_rank).contains(&curve.base_rank));
+        assert!((1..=max_rank).contains(&curve.robust_rank));
     }
 }
 

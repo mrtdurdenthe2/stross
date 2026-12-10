@@ -100,8 +100,6 @@ pub struct AuditOptions {
     pub top_k: usize,
     pub max_drift: f64,
     pub shadow_overlay: bool,
-    /// Keep one Top-K winner per main skill family instead of the raw ranking.
-    pub diverse: bool,
 }
 
 impl Default for AuditOptions {
@@ -115,7 +113,6 @@ impl Default for AuditOptions {
             top_k: 10,
             max_drift: 0.0001,
             shadow_overlay: false,
-            diverse: false,
         }
     }
 }
@@ -319,7 +316,18 @@ pub fn run_audit(options: &AuditOptions) -> Result<AuditReport> {
         ..OptimizerConfig::default()
     };
     let primary_opt = optimize_shadow_builds(&ir, &primary_cfg);
-    let top_winners = select_top_k_winners(&primary_opt, top_k, options.diverse);
+    // Gate 5 audits both the raw Top-K and the per-skill-family winners so
+    // single-skill clones cannot mask bugs in other archetypes.
+    let mut top_winners = select_top_k_winners(&primary_opt, top_k, false);
+    let mut seen_winners: BTreeSet<String> = top_winners
+        .iter()
+        .map(|winner| winner.candidate.id.clone())
+        .collect();
+    for winner in select_top_k_winners(&primary_opt, top_k, true) {
+        if seen_winners.insert(winner.candidate.id.clone()) {
+            top_winners.push(winner);
+        }
+    }
 
     // Suite (A): Zero-Drift Export Check against live Headless PoB2.
     let zero_drift_export = run_zero_drift_export(
