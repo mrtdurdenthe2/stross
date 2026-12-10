@@ -173,6 +173,7 @@ fn gate5_export_pob_cli_produces_valid_share_code() {
             c.name.as_str(),
             "enemyLevel"
                 | "enemyIsBoss"
+                | "enemyDistance"
                 | "usePowerCharges"
                 | "overridePowerCharges"
                 | "useFrenzyCharges"

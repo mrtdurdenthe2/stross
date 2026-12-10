@@ -37,6 +37,8 @@ pub struct EarnedSources {
     pub has_null_trap: bool,
     pub has_engulf_in_darkness: bool,
     pub has_assassins_mark: bool,
+    /// Sniper's Mark equipped (enemy takes extra critical damage; consumed on crit for a Frenzy Charge).
+    pub has_snipers_mark: bool,
     pub has_despair: bool,
     pub wither_stacks_per_hit: u32,
     pub max_wither_stacks: u32,
@@ -160,6 +162,9 @@ pub struct SkillActionSpec {
     pub post_mitigation_hit_damage: f64,
     pub hit_chance: f64,
     pub crit_chance: f64,
+    /// True when `crit_chance` already includes final adjustments (Bifurcated /
+    /// Inevitable) from `pob-calc`; the simulator must not re-apply them.
+    pub crit_chance_is_final: bool,
     pub crit_multiplier: f64,
     pub poison_chance: f64,
     pub poison_duration_s: f64,
@@ -188,6 +193,18 @@ impl SkillActionSpec {
     #[must_use]
     pub fn poison_source_hit(&self) -> f64 {
         self.pre_mitigation_phys_hit.max(0.0) + self.pre_mitigation_chaos_hit.max(0.0)
+    }
+
+    /// Post-mitigation hit damage when present (PoB-calced profiles), else the
+    /// total pre-mitigation hit (synthetic specs). Used for damage so calc-derived
+    /// builds are not re-mitigated against the simulator's divergent boss numbers.
+    #[must_use]
+    pub fn mitigated_base_hit(&self) -> f64 {
+        if self.post_mitigation_hit_damage > 0.0 {
+            self.post_mitigation_hit_damage.max(0.0)
+        } else {
+            self.total_pre_mitigation_hit()
+        }
     }
 
     /// Base hit damage used for sheet comparisons and fallback when pre-mitigation
@@ -223,6 +240,7 @@ impl Default for SkillActionSpec {
             post_mitigation_hit_damage: 100.0,
             hit_chance: 1.0,
             crit_chance: 0.10,
+            crit_chance_is_final: false,
             crit_multiplier: 2.0,
             poison_chance: 0.0,
             poison_duration_s: 4.0,

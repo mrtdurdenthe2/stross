@@ -535,6 +535,7 @@ fn generate_build(ir: &GameIr, index: usize, seed: u64, rng: &mut ChaCha8Rng) ->
         level: u32::from(gem_level),
         quality: 0,
         enabled: true,
+        skill_part: 0,
     };
     let support_gems: Vec<SkillGemSpec> = supports
         .iter()
@@ -551,6 +552,7 @@ fn generate_build(ir: &GameIr, index: usize, seed: u64, rng: &mut ChaCha8Rng) ->
             level: 20,
             quality: 0,
             enabled: true,
+            skill_part: 0,
         })
         .collect();
     let mut gems = vec![gem];

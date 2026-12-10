@@ -187,6 +187,7 @@ fn make_gem(
         level,
         quality,
         enabled: true,
+        skill_part: 0,
     }
 }
 

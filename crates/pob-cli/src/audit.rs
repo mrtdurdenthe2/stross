@@ -602,6 +602,12 @@ fn run_zero_drift_export(
                             && earned.wind_dancer_stacks.is_some()
                             && cfg.number == earned.wind_dancer_stacks.map(f64::from)
                     }
+                    "enemyDistance" => {
+                        cfg.number
+                            == Some(f64::from(
+                                exported.calc_input.enemy_config.enemy_distance,
+                            ))
+                    }
                     _ => false,
                 };
             if !allowed {
@@ -1064,21 +1070,18 @@ fn run_adversarial_perturbations(
     combined_cfg.shadow_overlay.shade_uptime_scale = 0.5;
     combined_cfg.shadow_overlay.darkness_uptime_scale = 0.5;
     combined_cfg.shadow_overlay.immobilise_enabled = false;
-    // Move the same 25% downtime through all phases of the four-second
-    // cycle so the stress test does not depend on a single timing alignment.
+    // One contiguous 3s boss phase (25% of the fight), swept across every
+    // start offset so cadence-aliased and cooldown-gated skills cannot dodge
+    // the downtime by phase luck.
     let downtime_dps = |profile: &SimBuildProfile, config: &SimConfig| {
         let mut config = config.clone();
-        (0..4)
-            .map(|phase| {
-                config.downtime_windows = (0..3)
-                    .map(|cycle| {
-                        let start_s = f64::from(4 * cycle + phase);
-                        DowntimeWindow {
-                            start_s,
-                            end_s: start_s + 1.0,
-                        }
-                    })
-                    .collect();
+        (0..10)
+            .map(|offset| {
+                let start_s = f64::from(offset);
+                config.downtime_windows = vec![DowntimeWindow {
+                    start_s,
+                    end_s: start_s + 3.0,
+                }];
                 simulate_boss(profile, &config).effective_dps
             })
             .fold(f64::INFINITY, f64::min)

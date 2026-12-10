@@ -55,6 +55,7 @@ fn shattering_concoction_flat_damage_is_not_counted_twice() {
                     level,
                     quality: 0,
                     enabled: true,
+                    skill_part: 0,
                 }],
             }],
             config: vec![
@@ -124,6 +125,7 @@ fn bow_damage_more_sources_are_rounded_separately() {
                             level: 20,
                             quality: 0,
                             enabled: true,
+                            skill_part: 0,
                         }];
                         if chaos_support {
                             gems.push(SkillGemSpec {
@@ -134,6 +136,7 @@ fn bow_damage_more_sources_are_rounded_separately() {
                                 level: 1,
                                 quality: 0,
                                 enabled: true,
+                                skill_part: 0,
                             });
                         }
                         if charged_support {
@@ -145,6 +148,7 @@ fn bow_damage_more_sources_are_rounded_separately() {
                                 level: 1,
                                 quality: 0,
                                 enabled: true,
+                                skill_part: 0,
                             });
                         }
                         let other_gems = [
@@ -183,6 +187,7 @@ fn bow_damage_more_sources_are_rounded_separately() {
                                         level: 1,
                                         quality: 0,
                                         enabled: true,
+                                        skill_part: 0,
                                     }),
                             );
                         }

@@ -92,6 +92,9 @@ pub struct SkillGemSpec {
     pub quality: u32,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// 1-based PoB skill part (`skillPart` attribute); 0 = unset/default part.
+    #[serde(default)]
+    pub skill_part: u32,
 }
 
 /// One configuration-tab input.
@@ -308,6 +311,9 @@ pub fn generate_pob2_xml(spec: &BuildSpec) -> String {
             if !gem.variant_id.is_empty() {
                 let _ = write!(xml, " variantId=\"{}\"", escape_attr(&gem.variant_id));
             }
+            if gem.skill_part > 0 {
+                let _ = write!(xml, " skillPart=\"{}\"", gem.skill_part);
+            }
             let _ = writeln!(
                 xml,
                 " level=\"{}\" quality=\"{}\" enabled=\"{}\"/>",
@@ -394,6 +400,7 @@ fn parse_gem(element: &quick_xml::events::BytesStart<'_>) -> Option<SkillGemSpec
         level: attr_u32(element, b"level").unwrap_or_else(default_gem_level),
         quality: attr_u32(element, b"quality").unwrap_or(0),
         enabled: attr_bool(element, b"enabled").unwrap_or(true),
+        skill_part: attr_u32(element, b"skillPart").unwrap_or(0),
     })
 }
 
@@ -681,6 +688,7 @@ fn make_gem(
         level,
         quality,
         enabled: true,
+        skill_part: 0,
     }
 }
 

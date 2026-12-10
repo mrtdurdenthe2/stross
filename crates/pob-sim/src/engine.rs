@@ -154,6 +154,7 @@ pub struct BossSimulator {
     report: SimReport,
     poison_stack_samples: f64,
     poison_stack_sample_count: u32,
+    expected_crits: f64,
     debuffs: Vec<String>,
 }
 
@@ -227,6 +228,7 @@ impl BossSimulator {
             report: SimReport::default(),
             poison_stack_samples: 0.0,
             poison_stack_sample_count: 0,
+            expected_crits: 0.0,
             debuffs: Vec::new(),
         }
     }
@@ -468,7 +470,10 @@ impl BossSimulator {
         }
 
         skill.produces.iter().any(|resource| {
-            if *resource == CombatResource::Mark && self.profile.earned_sources.has_assassins_mark {
+            if *resource == CombatResource::Mark
+                && (self.profile.earned_sources.has_assassins_mark
+                    || self.profile.earned_sources.has_snipers_mark)
+            {
                 return now_s + TIME_EPS >= self.mark_active_until_s;
             }
             if *resource == CombatResource::Combo || *resource == CombatResource::MetaEnergy {
@@ -587,10 +592,15 @@ impl BossSimulator {
             self.set_resource_active(*resource, now_s + RESOURCE_DURATION_S);
         }
         if produces.contains(&CombatResource::Mark)
-            && self.profile.earned_sources.has_assassins_mark
+            && (self.profile.earned_sources.has_assassins_mark
+                || self.profile.earned_sources.has_snipers_mark)
         {
             self.mark_active_until_s = now_s + RESOURCE_DURATION_S;
-            self.mark_debuff("Assassin's Mark");
+            self.mark_debuff(if self.profile.earned_sources.has_assassins_mark {
+                "Assassin's Mark"
+            } else {
+                "Sniper's Mark"
+            });
         }
         if self.is_despair_skill(&spec) && self.profile.earned_sources.has_despair {
             self.despair_active_until_s = now_s + RESOURCE_DURATION_S;
@@ -636,13 +646,17 @@ impl BossSimulator {
         }
 
         let mark_active = now_s < self.mark_active_until_s;
+        // Only Assassin's Mark grants player crit bonuses; Sniper's Mark instead
+        // makes the enemy take extra critical damage (already in PoB-calced hits).
+        let assassin_mark_active =
+            mark_active && self.profile.earned_sources.has_assassins_mark;
         let despair_active = now_s < self.despair_active_until_s;
-        let mark_crit_chance = if mark_active {
+        let mark_crit_chance = if assassin_mark_active {
             ASSASSINS_MARK_CRIT_CHANCE_BONUS
         } else {
             0.0
         };
-        let mark_crit_mult = if mark_active {
+        let mark_crit_mult = if assassin_mark_active {
             ASSASSINS_MARK_CRIT_MULT_BONUS
         } else {
             0.0
@@ -652,7 +666,7 @@ impl BossSimulator {
         let cw_crit_bonus = f64::from(cw_stacks) * CRITICAL_WEAKNESS_CRIT_PER_STACK;
         let base_crit_chance = (spec.crit_chance + mark_crit_chance).clamp(0.0, 1.0);
 
-        let base_hit_for_overlay = spec.effective_base_hit();
+        let base_hit_for_overlay = spec.mitigated_base_hit();
         let context = ShadowActionContext {
             time_s: now_s,
             base_hit_damage: base_hit_for_overlay,
@@ -663,17 +677,19 @@ impl BossSimulator {
         };
         let effects = self.action_effects(&context);
 
-        let bifurcated =
-            self.config.bifurcated_crit || self.profile.earned_sources.has_garukhans_resolve;
+        // Calc-derived crit chances already include Bifurcated/Inevitable
+        // adjustments; never re-apply them (that double-counted Garukhan builds).
+        let bifurcated = !spec.crit_chance_is_final
+            && (self.config.bifurcated_crit || self.profile.earned_sources.has_garukhans_resolve);
+        let inevitable = !spec.crit_chance_is_final && self.config.inevitable_crit;
         let pre_roll_crit = (base_crit_chance + effects.bonus_crit_chance).clamp(0.0, 1.0);
         let crit_chance =
-            (effective_crit_chance(pre_roll_crit, self.config.inevitable_crit, bifurcated)
-                + cw_crit_bonus)
+            (effective_crit_chance(pre_roll_crit, inevitable, bifurcated) + cw_crit_bonus)
                 .clamp(0.0, 1.0);
-        let crit = self.next_unit() < crit_chance;
-        if crit {
-            self.report.crits_landed = self.report.crits_landed.saturating_add(1);
-        }
+        // Analytical expected crit: no single-rollout coin flip, so slow skills
+        // cannot be farmed by lucky seeds.
+        let expected_crit_mult = 1.0 + crit_chance * (crit_multiplier - 1.0);
+        self.expected_crits += crit_chance;
 
         let shock_multiplier = if now_s < self.shock_until_s {
             1.0 + self.profile.earned_sources.shock_magnitude.max(0.0) / 100.0
@@ -692,10 +708,20 @@ impl BossSimulator {
         };
 
         let pre_total = spec.total_pre_mitigation_hit();
-        let (phys_pre, mut hit_damage) = if pre_total > 0.0 {
-            let phys = spec.pre_mitigation_phys_hit.max(0.0)
+        // Physical pre-mitigation hit feeds Bleed/Impale storage only; hit damage
+        // itself uses PoB-calced post-mitigation values when present so the
+        // simulator never re-mitigates against its own divergent boss numbers.
+        let phys_pre_aim = spec.pre_mitigation_phys_hit.max(0.0)
+            * overlay_multiplier
+            * blocked_multiplier;
+        let (phys_pre, mut hit_damage) = if spec.post_mitigation_hit_damage > 0.0 {
+            let mitigated = spec.post_mitigation_hit_damage.max(0.0)
                 * overlay_multiplier
-                * blocked_multiplier;
+                * blocked_multiplier
+                * shock_multiplier;
+            (phys_pre_aim, mitigated)
+        } else if pre_total > 0.0 {
+            let phys = phys_pre_aim;
             let chaos = spec.pre_mitigation_chaos_hit.max(0.0)
                 * overlay_multiplier
                 * blocked_multiplier;
@@ -714,16 +740,10 @@ impl BossSimulator {
                 (phys * (1.0 - phys_mit) + chaos * chaos_mult + ele * ele_mult) * shock_multiplier;
             (phys, mitigated)
         } else {
-            let mitigated = spec.post_mitigation_hit_damage.max(0.0)
-                * overlay_multiplier
-                * blocked_multiplier
-                * shock_multiplier;
-            (0.0, mitigated)
+            (phys_pre_aim, 0.0)
         };
 
-        if crit {
-            hit_damage *= crit_multiplier;
-        }
+        hit_damage *= expected_crit_mult;
 
         // Impale extraction happens on this hit, before the hit can add a new
         // stack. Stored damage never receives the crit multiplier again.
@@ -833,7 +853,7 @@ impl BossSimulator {
         if spec.poison_chance > 0.0
             && self.next_unit() < spec.poison_chance.clamp(0.0, 1.0)
         {
-            let crit_factor = if crit { crit_multiplier } else { 1.0 };
+            let crit_factor = expected_crit_mult;
             let chaos_multiplier = self.chaos_taken_multiplier(now_s, despair_active);
             let poison_source = spec.poison_source_hit() * overlay_multiplier;
             let poison_dps = poison_source
@@ -854,7 +874,7 @@ impl BossSimulator {
             && phys_pre > 0.0
             && self.next_unit() < spec.bleed_chance.clamp(0.0, 1.0)
         {
-            let crit_factor = if crit { crit_multiplier } else { 1.0 };
+            let crit_factor = expected_crit_mult;
             let bleed_dps = phys_pre
                 * BLEED_FRACTION_PER_S
                 * spec.poison_magnitude_mult.max(0.0)
@@ -1029,15 +1049,15 @@ impl BossSimulator {
 
     fn raw_sheet_dps(&self) -> f64 {
         let spec = &self.profile.main_skill;
-        let bifurcated =
-            self.config.bifurcated_crit || self.profile.earned_sources.has_garukhans_resolve;
+        let bifurcated = !spec.crit_chance_is_final
+            && (self.config.bifurcated_crit || self.profile.earned_sources.has_garukhans_resolve);
         let crit_chance = effective_crit_chance(
             spec.crit_chance.clamp(0.0, 1.0),
-            self.config.inevitable_crit,
+            !spec.crit_chance_is_final && self.config.inevitable_crit,
             bifurcated,
         );
         let crit_multiplier = 1.0 + crit_chance * (spec.crit_multiplier.max(1.0) - 1.0);
-        spec.effective_base_hit()
+        spec.mitigated_base_hit()
             * spec.hit_chance.clamp(0.0, 1.0)
             * f64::from(self.effective_overlap(spec))
             * crit_multiplier
@@ -1069,6 +1089,7 @@ impl BossSimulator {
             + self.report.impale_damage_total
             + self.report.overlay_bonus_damage_total;
         self.report.effective_dps = self.report.total_damage / divisor;
+        self.report.crits_landed = self.expected_crits.round().max(0.0) as u32;
         self.report.sheet_dps = self.raw_sheet_dps();
         self.report.cadence_efficiency = if self.report.sheet_dps > 0.0 {
             self.report.effective_dps / self.report.sheet_dps
@@ -1214,7 +1235,12 @@ pub fn profile_from_calc_output(
         is_trap,
         is_ambush_capable: is_melee,
         is_engulf_trigger,
-        attacks_per_second: output.speed.max(0.0),
+        attacks_per_second: if output.hit_speed > 0.0 {
+            output.hit_speed
+        } else {
+            output.speed
+        }
+        .max(0.0),
         mana_cost: output.mana_cost.max(0.0),
         cooldown_s: 0.0,
         setup_delay_s: if is_trap { 0.4 } else { 0.0 },
@@ -1225,6 +1251,7 @@ pub fn profile_from_calc_output(
         post_mitigation_hit_damage: post_mit_non_crit,
         hit_chance,
         crit_chance,
+        crit_chance_is_final: true,
         crit_multiplier,
         poison_chance,
         poison_duration_s: 2.0 * duration_mult,
@@ -1337,7 +1364,12 @@ impl SimBuildProfile {
                 .name
                 .to_ascii_lowercase()
                 .contains("engulf"),
-            attacks_per_second: output.speed.max(0.0),
+            attacks_per_second: if output.hit_speed > 0.0 {
+            output.hit_speed
+        } else {
+            output.speed
+        }
+        .max(0.0),
             mana_cost: output.mana_cost.max(0.0),
             cooldown_s: 0.0,
             setup_delay_s: if is_trap {
@@ -1352,6 +1384,7 @@ impl SimBuildProfile {
             post_mitigation_hit_damage: post_mit_non_crit,
             hit_chance,
             crit_chance,
+            crit_chance_is_final: true,
             crit_multiplier,
             poison_chance,
             poison_duration_s: 2.0 * duration_mult,
@@ -1624,6 +1657,9 @@ mod tests {
     fn despair_requires_an_earned_cast_and_boosts_chaos_damage() {
         let mut main = skill("Chaos Bolt", &["Spell", "Chaos"]);
         main.pre_mitigation_chaos_hit = 100.0;
+        // Exercise the synthetic pre-mitigation channel path (calc-derived
+        // profiles carry post-mitigation hits and bypass it).
+        main.post_mitigation_hit_damage = 0.0;
 
         let mut cfg = config();
         cfg.boss_chaos_res = 30.0;
@@ -1723,6 +1759,7 @@ mod tests {
         let mut main = skill("Crushing Blow", &["Attack", "Melee"]);
         main.pre_mitigation_phys_hit = 1000.0;
         main.pre_mitigation_chaos_hit = 0.0;
+        main.post_mitigation_hit_damage = 0.0;
 
         let unbroken = simulate(&config(), &profile(main.clone(), EarnedSources::default()));
         let earned = EarnedSources {
@@ -1793,10 +1830,10 @@ mod tests {
         main.poison_max_stacks = 10;
 
         let report = simulate(&config(), &profile(main, EarnedSources::default()));
-        // Naive: 10 stacks x 20 dps x average 1.75 crit multiplier = 350 DPS.
+        // Analytical crit: 10 stacks x 20 dps x expected 1.75 crit multiplier = 350 DPS.
         assert!(
-            report.peak_poison_dps > 360.0,
-            "peak {} should exceed naive scaling",
+            (report.peak_poison_dps - 350.0).abs() < 1.0,
+            "peak {} should match analytical crit scaling",
             report.peak_poison_dps
         );
         assert!(report.average_active_poison_stacks <= 10.0);

@@ -283,6 +283,7 @@ pub fn export_candidate_to_pob(
     calc_input.disconnected_allocations = candidate.disconnected.clone();
     calc_input.active_weapon_set = active_weapon_set;
     calc_input.quest_rewards = QuestRewards::campaign();
+    calc_input.enemy_config = candidate.calc_input.enemy_config;
     calc_input.items = parsed_equipment;
 
     let mut active_skill = ActiveSkillInput::new(&skill_id, gem_level);
@@ -312,12 +313,18 @@ pub fn export_candidate_to_pob(
     }
 
     let skill_display_name = main_skill_ir.name.clone();
+    let main_skill_part = u32::try_from(candidate.calc_input.main_skill.stat_set_idx)
+        .ok()
+        .filter(|&idx| idx > 0)
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
     let main_group = build_skill_group_spec(
         ir,
         main_skill_ir,
         &skill_id,
         gem_level,
         main_quality,
+        main_skill_part,
         &supports,
         true,
     );
@@ -376,8 +383,13 @@ pub fn export_candidate_to_pob(
         }
         calc_input.auxiliary_skills.push(aux_input);
 
+        let aux_skill_part = u32::try_from(aux.stat_set_idx)
+            .ok()
+            .filter(|&idx| idx > 0)
+            .map(|idx| idx + 1)
+            .unwrap_or(0);
         skill_groups.push(build_skill_group_spec(
-            ir, aux_ir, &aux_id, aux_lvl, aux_qual, &aux_sups, false,
+            ir, aux_ir, &aux_id, aux_lvl, aux_qual, aux_skill_part, &aux_sups, false,
         ));
     }
 
@@ -414,6 +426,15 @@ pub fn export_candidate_to_pob(
             ConfigInput::string("enemyIsBoss", "Pinnacle"),
         ],
     };
+
+    // Non-default engagement distance (e.g. 4.5m for bow builds) must be emitted
+    // explicitly or PoB2 would evaluate distance-ramp mods at its 2m default.
+    if (candidate.calc_input.enemy_config.enemy_distance - 20.0).abs() > f32::EPSILON {
+        spec.config.push(ConfigInput::number(
+            "enemyDistance",
+            f64::from(candidate.calc_input.enemy_config.enemy_distance),
+        ));
+    }
 
     // 5. Emit earned `<Config>` inputs ONLY when BOTH requested in `earned_conditions`
     //    AND backed by an equipped producer skill/passive in the exported build.
@@ -489,12 +510,14 @@ fn resolve_support_gems(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_skill_group_spec(
     ir: &GameIr,
     skill_ir: &SkillIr,
     skill_id: &str,
     gem_level: u16,
     gem_quality: u8,
+    skill_part: u32,
     supports: &[(String, u16, u8)],
     include_in_full_dps: bool,
 ) -> SkillGroupSpec {
@@ -507,6 +530,7 @@ fn build_skill_group_spec(
         level: u32::from(gem_level),
         quality: u32::from(gem_quality),
         enabled: true,
+        skill_part,
     }];
     for (sup_id, sup_lvl, sup_qual) in supports {
         let sup_ir = find_skill_ir(ir, sup_id);
@@ -518,6 +542,7 @@ fn build_skill_group_spec(
             level: u32::from(*sup_lvl),
             quality: u32::from(*sup_qual),
             enabled: true,
+            skill_part: 0,
         });
     }
     SkillGroupSpec {
@@ -537,6 +562,19 @@ pub(crate) fn detect_earned_producers(ir: &GameIr, spec: &BuildSpec) -> EarnedPr
     let mut raw_endurance = false;
     let mut wind_dancer = false;
     let mut has_resonance = false;
+    // Combat Frenzy only earns charges on an actual Freeze/Electrocute/Pin.
+    let mut combat_frenzy = false;
+    let mut ailment_trigger = {
+        let item_text = spec
+            .items
+            .iter()
+            .map(|i| i.raw.to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join("\n");
+        ["chance to freeze", "chance to electrocute", "chance to pin"]
+            .iter()
+            .any(|needle| item_text.contains(needle))
+    };
 
     for group in &spec.skill_groups {
         if !group.enabled {
@@ -557,18 +595,46 @@ pub(crate) fn detect_earned_producers(ir: &GameIr, spec: &BuildSpec) -> EarnedPr
                 wind_dancer = true;
             }
 
+            if skill_ir.is_some_and(|s| {
+                let ranges = std::iter::once((s.mod_offset, s.mod_len)).chain(
+                    s.stat_sets
+                        .iter()
+                        .map(|ss| (ss.mod_offset, ss.mod_len)),
+                );
+                ranges.into_iter().any(|(offset, len)| {
+                    let start = offset as usize;
+                    ir.mods
+                        .get(start..start.saturating_add(len as usize))
+                        .is_some_and(|mods| {
+                            mods.iter().any(|m| {
+                                m.value > 0.0
+                                    && matches!(
+                                        m.stat_id(),
+                                        StatId::FreezeChance
+                                            | StatId::ElectrocuteBuildup
+                                            | StatId::AggravateBleedingOnPinChance
+                                    )
+                            })
+                        })
+                })
+            }) {
+                ailment_trigger = true;
+            }
+            if resolved_id.eq_ignore_ascii_case("CombatFrenzyPlayer")
+                || resolved_name.eq_ignore_ascii_case("Combat Frenzy")
+            {
+                combat_frenzy = true;
+            }
             let is_frenzy_producer = matches!(
                 resolved_id,
-                "CombatFrenzyPlayer"
-                    | "SnipersMarkPlayer"
+                "SnipersMarkPlayer"
                     | "CullTheWeakPlayer"
                     | "DisengagePlayer"
                     | "SummonMistRavenPlayer"
                     | "SupportFrenziedRipostePlayer"
             ) || matches!(
                 resolved_name,
-                "Combat Frenzy"
-                    | "Sniper's Mark"
+                "Sniper's Mark"
                     | "Cull the Weak"
                     | "Disengage"
                     | "Mist Raven"
@@ -578,11 +644,11 @@ pub(crate) fn detect_earned_producers(ir: &GameIr, spec: &BuildSpec) -> EarnedPr
                 raw_frenzy = true;
             }
 
+            // Dodge-/kill-based producers (Lingering Illusion, Killing Palm) are
+            // not assumed as permanent uptime against a pinnacle boss.
             let is_power_producer = matches!(
                 resolved_id,
                 "ProfaneRitualPlayer"
-                    | "LingeringIllusionPlayer"
-                    | "KillingPalmPlayer"
                     | "SiphoningStrikePlayer"
                     | "PowerSiphonPlayer"
                     | "WyvernDevourPlayer"
@@ -592,8 +658,6 @@ pub(crate) fn detect_earned_producers(ir: &GameIr, spec: &BuildSpec) -> EarnedPr
             ) || matches!(
                 resolved_name,
                 "Profane Ritual"
-                    | "Lingering Illusion"
-                    | "Killing Palm"
                     | "Siphoning Strike"
                     | "Power Siphon"
                     | "Devour"
@@ -665,10 +729,17 @@ pub(crate) fn detect_earned_producers(ir: &GameIr, spec: &BuildSpec) -> EarnedPr
                     StatId::PowerChargesMin => raw_power = true,
                     StatId::FrenzyChargesMin => raw_frenzy = true,
                     StatId::EnduranceChargesMin => raw_endurance = true,
+                    StatId::FreezeChance
+                    | StatId::ElectrocuteBuildup
+                    | StatId::AggravateBleedingOnPinChance => ailment_trigger = true,
                     _ => {}
                 }
             }
         }
+    }
+
+    if combat_frenzy && ailment_trigger {
+        raw_frenzy = true;
     }
 
     if has_resonance {

@@ -334,7 +334,8 @@ fn build_initial_candidate(
         .iter()
         .take(stage.max_support_count().min(2))
         .map(|id| {
-            let mut sup = SupportGemInput::new(id, gem_level);
+            let lvl = clamp_skill_level_for_char(find_active_skill(ir, id), gem_level, level);
+            let mut sup = SupportGemInput::new(id, lvl);
             sup.quality = gem_quality;
             sup
         })
@@ -457,7 +458,13 @@ fn build_initial_candidate(
         default_spirit_skills(niche, stage)
     };
 
-    let calc_input = CalcBuildInput {
+    // Secondary skill parts (e.g. Snipe's Explosion) are damage components of
+    // the main part, not standalone main parts: PoB2 evaluates the selected
+    // part's own base multipliers and channel timing only for part 1, so the
+    // optimizer keeps the main part and relies on hit-time modeling for cost.
+    let main_stat_set_idx = 0_usize;
+
+    let mut calc_input = CalcBuildInput {
         level,
         class_id,
         ascendancy_id: niche.ascendancy_id,
@@ -476,7 +483,7 @@ fn build_initial_candidate(
             skill_id: niche.main_skill.clone(),
             level: gem_level,
             quality: gem_quality,
-            stat_set_idx: 0,
+            stat_set_idx: main_stat_set_idx,
             dual_wield_mode: pob_calc::DualWieldMode::Alternating,
             source: pob_ir::GrantedSkillSource::UncutGem,
             supports: initial_supports,
@@ -486,6 +493,17 @@ fn build_initial_candidate(
         quest_rewards: QuestRewards::campaign(),
         earned_conditions,
     };
+
+    // Bow/projectile builds fight at range: distance-sensitive ramp mods
+    // (e.g. Close Combat II, full bonus only within ~1m) must not be assumed
+    // at melee range.
+    let is_ranged = skill_ir.is_some_and(|s| {
+        s.tags.iter().any(|t| t == "Projectile" || t == "Bow")
+            || s.weapon_types.iter().any(|w| w.eq_ignore_ascii_case("Bow"))
+    });
+    if is_ranged {
+        calc_input.enemy_config.enemy_distance = 45.0;
+    }
 
     let _ = class_start;
     let id = format!(
@@ -1334,6 +1352,10 @@ fn fill_remaining_offensive_suffixes(
             if stat == StatId::Speed && !matches!(slot, ItemSlot::Ring1 | ItemSlot::Ring2) {
                 continue;
             }
+            // Rings cannot roll increased Crit Chance in PoE 2.
+            if stat == StatId::CritChance && matches!(slot, ItemSlot::Ring1 | ItemSlot::Ring2) {
+                continue;
+            }
             if !item
                 .global_mods
                 .iter()
@@ -1393,7 +1415,12 @@ fn optimize_supports_sweep(
             .find(|s| s.id == *sup_id || s.name == *sup_id)
             .is_some_and(|s| s.is_lineage);
         let mut trial_input = candidate.calc_input.clone();
-        let mut sup = SupportGemInput::new(sup_id, gem_level);
+        let sup_lvl = clamp_skill_level_for_char(
+            find_active_skill(ir, sup_id),
+            gem_level,
+            budget.stage.level(),
+        );
+        let mut sup = SupportGemInput::new(sup_id, sup_lvl);
         sup.quality = gem_quality;
         trial_input.main_skill.supports = vec![sup];
         let calc = engine.evaluate(ir, &trial_input, scratch);
@@ -1487,7 +1514,12 @@ fn optimize_supports_sweep(
         trial_input.main_skill.supports = combo
             .iter()
             .map(|id| {
-                let mut sup = SupportGemInput::new(id, gem_level);
+                let lvl = clamp_skill_level_for_char(
+                    find_active_skill(ir, id),
+                    gem_level,
+                    budget.stage.level(),
+                );
+                let mut sup = SupportGemInput::new(id, lvl);
                 sup.quality = gem_quality;
                 sup
             })
@@ -1505,7 +1537,12 @@ fn optimize_supports_sweep(
     candidate.calc_input.main_skill.supports = best_supports
         .into_iter()
         .map(|id| {
-            let mut sup = SupportGemInput::new(id, gem_level);
+            let lvl = clamp_skill_level_for_char(
+                find_active_skill(ir, &id),
+                gem_level,
+                budget.stage.level(),
+            );
+            let mut sup = SupportGemInput::new(id, lvl);
             sup.quality = gem_quality;
             sup
         })
@@ -1974,7 +2011,7 @@ fn build_offhand_item(
         let (phys_lo, phys_hi, bow_inc, atk_spd, crit_inc, crit_multi, proj_lvl) = match stage {
             ProgressionStage::Early => (3.0, 7.0, 18.0, 6.0, 14.0, 12.0, 0.0),
             ProgressionStage::Mid => (11.0, 20.0, 42.0, 11.0, 25.0, 24.0, 1.0),
-            ProgressionStage::Late => (17.0, 30.0, 56.0, 15.0, 36.0, 34.0, 1.0),
+            ProgressionStage::Late => (17.0, 30.0, 56.0, 15.0, 36.0, 34.0, 2.0),
         };
         let bow_damage = CompiledMod {
             keyword_flags: KeywordFlags::Bow.bits(),
@@ -2324,7 +2361,15 @@ fn build_jewellery_item(
                 .push(cmod(StatId::Mana, ModType::Base, (45.0 * scale).round()));
         }
     } else {
-        let dmg_prefix = match niche.offense {
+        // Belts cannot roll flat physical damage in PoE 2; use flat Armour.
+        let dmg_prefix = if slot_type == "Belt" {
+            vec![cmod(
+                StatId::Armour,
+                ModType::Base,
+                (60.0 * scale).round().max(10.0),
+            )]
+        } else {
+            match niche.offense {
             OffenseAxis::Poison => vec![
                 cmod(
                     StatId::PhysicalMin,
@@ -2359,6 +2404,7 @@ fn build_jewellery_item(
                     (30.0 * scale).round().max(4.0),
                 ),
             ],
+            }
         };
         item.global_mods.extend(dmg_prefix);
         item.global_mods
@@ -2568,6 +2614,46 @@ fn make_aux_skill_input(
     Some(input)
 }
 
+/// Boss-viable Freeze/Electrocute/Pin trigger present in equipped gear or tree.
+/// Combat Frenzy only earns Frenzy Charges when one of these actually occurs.
+fn has_boss_ailment_trigger(ir: &GameIr, candidate: &CandidateBuild) -> bool {
+    let is_trigger = |m: &CompiledMod| {
+        m.value > 0.0
+            && matches!(
+                m.stat_id(),
+                StatId::FreezeChance
+                    | StatId::ElectrocuteBuildup
+                    | StatId::AggravateBleedingOnPinChance
+            )
+    };
+    if candidate
+        .calc_input
+        .items
+        .iter()
+        .any(|(_, item)| item.local_mods.iter().chain(&item.global_mods).any(is_trigger))
+    {
+        return true;
+    }
+    candidate
+        .shared_nodes
+        .iter()
+        .chain(&candidate.weapon_set1_nodes)
+        .chain(&candidate.weapon_set2_nodes)
+        .chain(&candidate.ascendancy_nodes)
+        .copied()
+        .chain(candidate.disconnected.iter())
+        .filter_map(|nid| {
+            ir.passive_graph
+                .node_mod_range(nid, candidate.class_id, candidate.ascendancy_id)
+        })
+        .any(|(offset, len)| {
+            let start = offset as usize;
+            ir.mods
+                .get(start..start.saturating_add(len as usize))
+                .is_some_and(|mods| mods.iter().any(is_trigger))
+        })
+}
+
 fn sync_earned_conditions(ir: &GameIr, candidate: &mut CandidateBuild) {
     let has_aux = |id: &str| {
         candidate
@@ -2589,11 +2675,14 @@ fn sync_earned_conditions(ir: &GameIr, candidate: &mut CandidateBuild) {
                 .is_some_and(|n| n.name == "Resonance")
         });
 
-    let frenzy_producer = has_aux("CombatFrenzyPlayer") || has_aux("SnipersMarkPlayer");
-    let power_producer = has_aux("LingeringIllusionPlayer")
-        || has_aux("KillingPalmPlayer")
-        || has_aux("SiphoningStrikePlayer")
-        || has_aux("ProfaneRitualPlayer");
+    // Sniper's Mark is consumed by the next crit (boss-viable at any real crit
+    // chance); Combat Frenzy requires an actual Freeze/Electrocute/Pin trigger.
+    let frenzy_producer = has_aux("SnipersMarkPlayer")
+        || (has_aux("CombatFrenzyPlayer") && has_boss_ailment_trigger(ir, candidate));
+    // Only on-hit Power Charge generation is assumed up vs a pinnacle boss;
+    // dodge-/kill-/corpse-based producers are not boss-viable charge uptime.
+    let power_producer = candidate.main_skill_id == "PowerSiphonPlayer"
+        || has_aux("PowerSiphonPlayer");
 
     let ec = &mut candidate.calc_input.earned_conditions;
     if has_resonance {
@@ -2619,6 +2708,7 @@ fn sync_earned_conditions(ir: &GameIr, candidate: &mut CandidateBuild) {
         .collect();
     candidate.earned_sources.has_despair = has_aux("DespairPlayer");
     candidate.earned_sources.has_assassins_mark = has_aux("AssassinsMarkPlayer");
+    candidate.earned_sources.has_snipers_mark = has_aux("SnipersMarkPlayer");
 }
 
 fn optimize_auxiliary_skills(

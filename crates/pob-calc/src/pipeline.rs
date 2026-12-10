@@ -384,6 +384,8 @@ pub struct CalcOutput {
     pub crit_multiplier: f64,
     /// Attacks or casts per second.
     pub speed: f64,
+    /// Effective hits per second after hit-time/channel multipliers (e.g. Snipe `1.33x`).
+    pub hit_speed: f64,
     /// Average damage per hit after hit chance.
     pub average_damage: f64,
     /// Direct hit DPS.
@@ -503,6 +505,35 @@ impl CalcEngine {
             &skill_meta,
             &mut conditions,
         );
+        // PoB2 auto-grants tree companion skills (Wild Protector) and defaults
+        // "companion in your presence" on when a companion skill is available.
+        let has_companion = {
+            let node_grants_companion = |ids: &[u32]| {
+                ids.iter().any(|&nid| {
+                    ir.passive_graph
+                        .node(nid)
+                        .is_some_and(|n| n.name == "Wild Protector")
+                })
+            };
+            let skill_is_companion = |skill_id: &str| {
+                ir.skills.iter().any(|s| {
+                    (s.id == skill_id || s.name == skill_id)
+                        && s.tags.iter().any(|t| t == "Companion")
+                })
+            };
+            node_grants_companion(&input.shared_nodes)
+                || node_grants_companion(&input.ascendancy_nodes)
+                || node_grants_companion(&input.disconnected_allocations.anoints)
+                || skill_is_companion(&input.main_skill.skill_id)
+                || input
+                    .auxiliary_skills
+                    .iter()
+                    .any(|s| skill_is_companion(&s.skill_id))
+        };
+        if has_companion {
+            conditions.set_name(ir, "HaveCompanion", true);
+            conditions.set_name(ir, "CompanionInPresence", true);
+        }
         for condition in &input.earned_conditions.conditions {
             conditions.set_name(ir, condition, true);
             if let Some(stripped) = condition.strip_prefix("Condition:") {
@@ -770,9 +801,11 @@ impl CalcEngine {
                 });
             }
         }
+        // Level requirement applies to the socketed gem level, not the
+        // gear/tree-boosted effective level.
         validate_skills(
             level,
-            resolved_skill.req_level,
+            skill_meta.req_level,
             &supports,
             &mut static_legality,
         );
@@ -3573,6 +3606,7 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
         crit_chance: crit.chance,
         crit_multiplier: crit.multiplier,
         speed,
+        hit_speed,
         average_damage,
         total_dps,
         combined_dps,

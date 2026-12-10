@@ -383,7 +383,7 @@ fn push_unique(resources: &mut Vec<CombatResource>, resource: CombatResource) {
 #[must_use]
 pub fn earned_resources(earned: &EarnedSources) -> Vec<CombatResource> {
     let mut resources = Vec::new();
-    if earned.has_assassins_mark {
+    if earned.has_assassins_mark || earned.has_snipers_mark {
         resources.push(CombatResource::Mark);
     }
     if earned.produces_stealth {
