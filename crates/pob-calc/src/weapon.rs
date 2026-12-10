@@ -93,11 +93,207 @@ pub struct ArmourBaseStats {
     pub spirit: f32,
 }
 
+/// Maximum catalyst quality allowed on jewellery in PoE 2.
+pub const MAX_CATALYST_QUALITY: u8 = 40;
+
+/// PoE 2 jewellery catalyst category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CatalystKind {
+    /// No catalyst applied.
+    #[default]
+    None,
+    /// Life modifiers (Flesh Catalyst).
+    Flesh,
+    /// Mana modifiers (Neural Catalyst).
+    Neural,
+    /// Defence modifiers (Carapace Catalyst).
+    Carapace,
+    /// Physical modifiers (Uul-Netol's Catalyst).
+    Physical,
+    /// Fire modifiers (Xoph's Catalyst).
+    Fire,
+    /// Cold modifiers (Tul's Catalyst).
+    Cold,
+    /// Lightning modifiers (Esh's Catalyst).
+    Lightning,
+    /// Chaos modifiers (Chayula's Catalyst).
+    Chaos,
+    /// Attack modifiers (Reaver Catalyst).
+    Attack,
+    /// Caster modifiers (Sibilant Catalyst).
+    Caster,
+    /// Speed modifiers (Skittering Catalyst).
+    Speed,
+    /// Attribute modifiers (Adaptive Catalyst).
+    Attribute,
+    /// Matches every modifier (synthetic/testing).
+    All,
+}
+
+impl CatalystKind {
+    /// Whether this catalyst scales a modifier with the given stat name.
+    #[must_use]
+    pub fn matches_stat(self, stat_name: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Flesh => stat_name.contains("Life"),
+            Self::Neural => stat_name.contains("Mana"),
+            Self::Carapace => {
+                stat_name.contains("Armour")
+                    || stat_name.contains("Evasion")
+                    || stat_name.contains("EnergyShield")
+                    || stat_name.contains("Ward")
+                    || stat_name.contains("Defence")
+            }
+            Self::Physical => stat_name.contains("Physical"),
+            Self::Fire => stat_name.contains("Fire") || stat_name.contains("Elemental"),
+            Self::Cold => stat_name.contains("Cold") || stat_name.contains("Elemental"),
+            Self::Lightning => stat_name.contains("Lightning") || stat_name.contains("Elemental"),
+            Self::Chaos => stat_name.contains("Chaos"),
+            Self::Attack => {
+                stat_name.contains("Attack")
+                    || stat_name.contains("Accuracy")
+                    || stat_name == "Speed"
+            }
+            Self::Caster => stat_name.contains("Spell") || stat_name.contains("Cast"),
+            Self::Speed => stat_name.contains("Speed"),
+            Self::Attribute => {
+                matches!(stat_name, "Str" | "Dex" | "Int" | "AllAttributes")
+                    || stat_name.contains("Attribute")
+            }
+        }
+    }
+}
+
+/// Catalyst quality attached to a jewellery item (`<= 40%` with floor truncation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CatalystQuality {
+    /// Catalyst category.
+    pub kind: CatalystKind,
+    /// Catalyst quality percentage (0..=40).
+    pub quality: u8,
+}
+
+impl CatalystQuality {
+    /// Effective catalyst quality capped at [`MAX_CATALYST_QUALITY`].
+    #[must_use]
+    pub fn effective_quality(self) -> u8 {
+        self.quality.min(MAX_CATALYST_QUALITY)
+    }
+
+    /// Scale a modifier value using floor truncation toward zero if the
+    /// catalyst matches `stat_name`.
+    #[must_use]
+    pub fn scale_value(self, stat_name: &str, value: f32) -> f32 {
+        let quality = self.effective_quality();
+        if quality == 0 || !self.kind.matches_stat(stat_name) {
+            return value;
+        }
+        let scaled = f64::from(value) * (1.0 + f64::from(quality) / 100.0);
+        if scaled >= 0.0 {
+            scaled.floor() as f32
+        } else {
+            scaled.ceil() as f32
+        }
+    }
+}
+
+/// PoE 2 Sanctification (Omen of Sanctification) roll state.
+///
+/// Sanctifying an item multiplies explicit modifier magnitudes by a factor in
+/// `[0.80, 1.20]` (truncated to integer) and locks the item against further
+/// modification.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sanctification {
+    /// Whether this item has been sanctified.
+    pub sanctified: bool,
+    /// Explicit modifier roll multiplier (`0.80..=1.20`, default `1.0`).
+    pub multiplier: f64,
+}
+
+impl Default for Sanctification {
+    fn default() -> Self {
+        Self {
+            sanctified: false,
+            multiplier: 1.0,
+        }
+    }
+}
+
+impl Sanctification {
+    /// Construct an active sanctification roll.
+    #[must_use]
+    pub fn active(multiplier: f64) -> Self {
+        Self {
+            sanctified: true,
+            multiplier,
+        }
+    }
+
+    /// Scale an explicit modifier value if this item is sanctified.
+    #[must_use]
+    pub fn scale_value(self, value: f32) -> f32 {
+        if !self.sanctified {
+            return value;
+        }
+        let factor = self.multiplier.clamp(0.80, 1.20);
+        let scaled = f64::from(value) * factor;
+        if scaled >= 0.0 {
+            scaled.floor() as f32
+        } else {
+            scaled.ceil() as f32
+        }
+    }
+}
+
+/// Item crafting provenance flags (Desecrated, Fractured, Corrupted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ItemProvenance {
+    /// Whether this item carries Desecrated modifiers.
+    pub desecrated: bool,
+    /// Whether this item carries Fractured modifiers.
+    pub fractured: bool,
+    /// Whether this item is Corrupted.
+    pub corrupted: bool,
+    /// Number of Desecrated modifiers on the item.
+    pub desecrated_mod_count: u8,
+    /// Number of Fractured modifiers on the item.
+    pub fractured_mod_count: u8,
+}
+
 /// A rune or soul core socketed into an item.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RuneSocket {
     /// Rune name used to resolve mods from the IR.
     pub rune_name: String,
+    /// Whether the rune-bonding unlock is active for this socket.
+    pub is_bonded: bool,
+    /// Optional explicit bonded modifiers (applied in addition to IR bonded mods
+    /// when `is_bonded` is true).
+    pub bonded_mods: Vec<CompiledMod>,
+}
+
+impl RuneSocket {
+    /// Construct an unbonded rune or soul core socket.
+    #[must_use]
+    pub fn new(rune_name: impl Into<String>) -> Self {
+        Self {
+            rune_name: rune_name.into(),
+            is_bonded: false,
+            bonded_mods: Vec::new(),
+        }
+    }
+
+    /// Construct a bonded rune or soul core socket.
+    #[must_use]
+    pub fn bonded(rune_name: impl Into<String>) -> Self {
+        Self {
+            rune_name: rune_name.into(),
+            is_bonded: true,
+            bonded_mods: Vec::new(),
+        }
+    }
 }
 
 /// A parsed item.
@@ -130,6 +326,16 @@ pub struct ParsedItem {
     pub req_intelligence: u16,
     /// Socketed runes.
     pub runes: Vec<RuneSocket>,
+    /// Jewellery catalyst quality (`<= 40%` with floor).
+    pub catalyst: CatalystQuality,
+    /// Sanctification roll state.
+    pub sanctification: Sanctification,
+    /// Desecrated / Fractured / Corrupted provenance metadata.
+    pub provenance: ItemProvenance,
+    /// Explicit Desecrated modifiers.
+    pub desecrated_mods: Vec<CompiledMod>,
+    /// Corrupted implicit modifiers (valid when `provenance.corrupted` is true).
+    pub corrupted_implicits: Vec<CompiledMod>,
     /// Whether this is a unique item.
     pub is_unique: bool,
     /// Unique name when `is_unique` is true.
@@ -158,8 +364,8 @@ impl ParsedItem {
 
     /// Return the effective quality, capped like the game's 50% quality cap.
     #[must_use]
-    pub fn effective_quality(&self) -> f32 {
-        f32::from(self.quality.min(50))
+    pub fn effective_quality(&self) -> f64 {
+        f64::from(self.quality.min(50))
     }
 }
 
@@ -281,15 +487,15 @@ pub struct ResolvedWeapon {
     /// Item class.
     pub item_type: String,
     /// Minimum damage per type.
-    pub min: [f32; 5],
+    pub min: [f64; 5],
     /// Maximum damage per type.
-    pub max: [f32; 5],
+    pub max: [f64; 5],
     /// Critical strike chance.
     pub crit: f64,
     /// Attacks per second.
     pub aps: f64,
     /// Weapon range.
-    pub range: f32,
+    pub range: f64,
     /// Weapon flags.
     pub flags: ModFlags,
     /// Whether this is a two-handed weapon.
@@ -322,7 +528,7 @@ impl Default for ResolvedWeapon {
 impl ResolvedWeapon {
     /// Average physical damage.
     #[must_use]
-    pub fn phys_average(&self) -> f32 {
+    pub fn phys_average(&self) -> f64 {
         (self.min[DamageType::Physical.index()] + self.max[DamageType::Physical.index()]) * 0.5
     }
 }
@@ -365,17 +571,17 @@ impl Default for WeaponSetResolution {
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct GearDefences {
     /// Armour.
-    pub armour: f32,
+    pub armour: f64,
     /// Evasion.
-    pub evasion: f32,
+    pub evasion: f64,
     /// Energy shield.
-    pub energy_shield: f32,
+    pub energy_shield: f64,
     /// Ward.
-    pub ward: f32,
+    pub ward: f64,
     /// Block chance from shields.
-    pub block_chance: f32,
+    pub block_chance: f64,
     /// Spirit from items.
-    pub spirit: f32,
+    pub spirit: f64,
 }
 
 /// Everything resolved from equipment.
@@ -433,14 +639,14 @@ fn local_sum(
     stat: &str,
     mod_type: ModType,
     required_flags: ModFlags,
-) -> f32 {
+) -> f64 {
     mods.iter()
         .filter(|compiled| {
             compiled.mod_type == mod_type
                 && stat_name(ir, compiled) == stat
                 && matches_required_flags(required_flags, compiled.flags)
         })
-        .map(|compiled| compiled.value)
+        .map(|compiled| f64::from(compiled.value))
         .sum()
 }
 
@@ -550,6 +756,20 @@ fn base_name_for<'a>(ir: &'a GameIr, item: &'a ParsedItem) -> String {
     String::new()
 }
 
+fn scale_explicit_mod(ir: &GameIr, item: &ParsedItem, mut compiled: CompiledMod) -> CompiledMod {
+    if !item.sanctification.sanctified && item.catalyst.quality == 0 {
+        return compiled;
+    }
+    let name = stat_name(ir, &compiled);
+    if item.sanctification.sanctified {
+        compiled.value = item.sanctification.scale_value(compiled.value);
+    }
+    if item.catalyst.quality > 0 {
+        compiled.value = item.catalyst.scale_value(name, compiled.value);
+    }
+    compiled
+}
+
 fn collect_rune_mods<'a>(ir: &'a GameIr, item: &'a ParsedItem, out: &mut Vec<(CompiledMod, bool)>) {
     let is_weapon = item_base_is_weapon(ir, item);
     let is_armour = item_base_is_armour(ir, item);
@@ -580,19 +800,33 @@ fn collect_rune_mods<'a>(ir: &'a GameIr, item: &'a ParsedItem, out: &mut Vec<(Co
     if !slots.iter().any(|slot| slot == &specific_slot) {
         slots.push(specific_slot);
     }
+    let is_local_for = |compiled: &CompiledMod| {
+        let name = stat_name(ir, compiled);
+        if is_weapon {
+            is_local_weapon_stat(name)
+                && !(name == "Speed" && compiled.flags & ModFlags::Attack.bits() == 0)
+        } else if is_armour {
+            is_local_armour_stat(name)
+        } else {
+            false
+        }
+    };
     for socket in &item.runes {
         for slot_type in &slots {
             if let Some(rune) = find_rune(ir, &socket.rune_name, slot_type) {
                 for compiled in mods_in(ir, rune.mod_offset, rune.mod_len) {
-                    let name = stat_name(ir, compiled);
-                    let local = if is_weapon {
-                        is_local_weapon_stat(name)
-                            && !(name == "Speed" && compiled.flags & ModFlags::Attack.bits() == 0)
-                    } else {
-                        is_local_armour_stat(name)
-                    };
-                    out.push((*compiled, local));
+                    out.push((*compiled, is_local_for(compiled)));
                 }
+                if socket.is_bonded {
+                    for compiled in mods_in(ir, rune.bonded_mod_offset, rune.bonded_mod_len) {
+                        out.push((*compiled, is_local_for(compiled)));
+                    }
+                }
+            }
+        }
+        if socket.is_bonded {
+            for compiled in &socket.bonded_mods {
+                out.push((*compiled, is_local_for(compiled)));
             }
         }
     }
@@ -664,7 +898,24 @@ pub fn resolve_weapon(ir: &GameIr, item: Option<&ParsedItem>, _off_hand: bool) -
         range: base.map_or(0.0, |base| base.range),
     });
 
-    let mut local_mods: Vec<CompiledMod> = item.local_mods.clone();
+    let mut local_mods: Vec<CompiledMod> = item
+        .local_mods
+        .iter()
+        .map(|compiled| scale_explicit_mod(ir, item, *compiled))
+        .collect();
+    for compiled in &item.desecrated_mods {
+        let scaled = scale_explicit_mod(ir, item, *compiled);
+        if is_local_weapon_stat(stat_name(ir, &scaled)) {
+            local_mods.push(scaled);
+        }
+    }
+    if item.provenance.corrupted {
+        for compiled in &item.corrupted_implicits {
+            if is_local_weapon_stat(stat_name(ir, compiled)) {
+                local_mods.push(*compiled);
+            }
+        }
+    }
     if !item.skip_base_implicits
         && let Some(base) = base
     {
@@ -700,25 +951,25 @@ pub fn resolve_weapon(ir: &GameIr, item: Option<&ParsedItem>, _off_hand: bool) -
     ) > 0.0;
     let quality_scalar = if alt_quality_weapon { 0.0 } else { quality };
 
-    let mut min = [0.0_f32; 5];
-    let mut max = [0.0_f32; 5];
+    let mut min = [0.0_f64; 5];
+    let mut max = [0.0_f64; 5];
     for damage_type in DamageType::ALL {
         let prefix = damage_type.stat_prefix();
         let min_stat = format!("{prefix}Min");
         let max_stat = format!("{prefix}Max");
         let base_min = match damage_type {
-            DamageType::Physical => base_weapon.phys_min,
-            DamageType::Lightning => base.map_or(0.0, |base| base.lightning_min),
-            DamageType::Cold => base.map_or(0.0, |base| base.cold_min),
-            DamageType::Fire => base.map_or(0.0, |base| base.fire_min),
-            DamageType::Chaos => base.map_or(0.0, |base| base.chaos_min),
+            DamageType::Physical => f64::from(base_weapon.phys_min),
+            DamageType::Lightning => base.map_or(0.0, |base| f64::from(base.lightning_min)),
+            DamageType::Cold => base.map_or(0.0, |base| f64::from(base.cold_min)),
+            DamageType::Fire => base.map_or(0.0, |base| f64::from(base.fire_min)),
+            DamageType::Chaos => base.map_or(0.0, |base| f64::from(base.chaos_min)),
         };
         let base_max = match damage_type {
-            DamageType::Physical => base_weapon.phys_max,
-            DamageType::Lightning => base.map_or(0.0, |base| base.lightning_max),
-            DamageType::Cold => base.map_or(0.0, |base| base.cold_max),
-            DamageType::Fire => base.map_or(0.0, |base| base.fire_max),
-            DamageType::Chaos => base.map_or(0.0, |base| base.chaos_max),
+            DamageType::Physical => f64::from(base_weapon.phys_max),
+            DamageType::Lightning => base.map_or(0.0, |base| f64::from(base.lightning_max)),
+            DamageType::Cold => base.map_or(0.0, |base| f64::from(base.cold_max)),
+            DamageType::Fire => base.map_or(0.0, |base| f64::from(base.fire_max)),
+            DamageType::Chaos => base.map_or(0.0, |base| f64::from(base.chaos_max)),
         };
         let mut stat_min =
             base_min + local_sum(ir, &local_mods, &min_stat, ModType::Base, ModFlags::empty());
@@ -728,15 +979,11 @@ pub fn resolve_weapon(ir: &GameIr, item: Option<&ParsedItem>, _off_hand: bool) -
         match damage_type {
             DamageType::Physical => {
                 stat_min = round_f64(
-                    f64::from(stat_min)
-                        * (1.0 + f64::from(phys_inc) / 100.0)
-                        * (1.0 + f64::from(quality_scalar) / 100.0),
-                ) as f32;
+                    stat_min * (1.0 + phys_inc / 100.0) * (1.0 + quality_scalar / 100.0),
+                );
                 stat_max = round_f64(
-                    f64::from(stat_max)
-                        * (1.0 + f64::from(phys_inc) / 100.0)
-                        * (1.0 + f64::from(quality_scalar) / 100.0),
-                ) as f32;
+                    stat_max * (1.0 + phys_inc / 100.0) * (1.0 + quality_scalar / 100.0),
+                );
             }
             DamageType::Chaos => {}
             _ => {
@@ -753,10 +1000,8 @@ pub fn resolve_weapon(ir: &GameIr, item: Option<&ParsedItem>, _off_hand: bool) -
                     ModType::Inc,
                     ModFlags::empty(),
                 );
-                stat_min =
-                    round_f64(f64::from(stat_min) * (1.0 + f64::from(local_inc) / 100.0)) as f32;
-                stat_max =
-                    round_f64(f64::from(stat_max) * (1.0 + f64::from(local_inc) / 100.0)) as f32;
+                stat_min = round_f64(stat_min * (1.0 + local_inc / 100.0));
+                stat_max = round_f64(stat_max * (1.0 + local_inc / 100.0));
             }
         }
         if stat_min > 0.0 && stat_max > 0.0 {
@@ -774,23 +1019,22 @@ pub fn resolve_weapon(ir: &GameIr, item: Option<&ParsedItem>, _off_hand: bool) -
     );
     let crit = round_dec_f64(
         (base_weapon.crit
-            + f64::from(local_sum(
+            + local_sum(
                 ir,
                 &local_mods,
                 "CritChance",
                 ModType::Base,
                 ModFlags::empty(),
-            )))
+            ))
             * (1.0
-                + f64::from(
-                    local_sum(
-                        ir,
-                        &local_mods,
-                        "CritChance",
-                        ModType::Inc,
-                        ModFlags::empty(),
-                    ) + (quality / 4.0).floor() * alt_crit,
-                ) / 100.0),
+                + (local_sum(
+                    ir,
+                    &local_mods,
+                    "CritChance",
+                    ModType::Inc,
+                    ModFlags::empty(),
+                ) + (quality / 4.0).floor() * alt_crit)
+                    / 100.0),
         2,
     );
 
@@ -804,11 +1048,11 @@ pub fn resolve_weapon(ir: &GameIr, item: Option<&ParsedItem>, _off_hand: bool) -
     let attack_speed_inc = local_sum(ir, &local_mods, "Speed", ModType::Inc, ModFlags::Attack)
         + (quality / 8.0).floor() * alt_speed;
     let aps = round_dec_f64(
-        base_weapon.aps * (1.0 + f64::from(attack_speed_inc) / 100.0),
+        base_weapon.aps * (1.0 + attack_speed_inc / 100.0),
         2,
     );
 
-    let range = base_weapon.range
+    let range = f64::from(base_weapon.range)
         + local_sum(
             ir,
             &local_mods,
@@ -901,7 +1145,24 @@ pub fn resolve_armour(ir: &GameIr, item: Option<&ParsedItem>) -> GearDefences {
         spirit: base.map_or(0.0, |base| base.spirit),
     });
 
-    let mut local_mods: Vec<CompiledMod> = item.local_mods.clone();
+    let mut local_mods: Vec<CompiledMod> = item
+        .local_mods
+        .iter()
+        .map(|compiled| scale_explicit_mod(ir, item, *compiled))
+        .collect();
+    for compiled in &item.desecrated_mods {
+        let scaled = scale_explicit_mod(ir, item, *compiled);
+        if is_local_armour_stat(stat_name(ir, &scaled)) {
+            local_mods.push(scaled);
+        }
+    }
+    if item.provenance.corrupted {
+        for compiled in &item.corrupted_implicits {
+            if is_local_armour_stat(stat_name(ir, compiled)) {
+                local_mods.push(*compiled);
+            }
+        }
+    }
     if !item.skip_base_implicits
         && let Some(base) = base
     {
@@ -930,7 +1191,7 @@ pub fn resolve_armour(ir: &GameIr, item: Option<&ParsedItem>) -> GearDefences {
     let quality_scalar = if alt_quality { 0.0 } else { quality };
 
     let armour_base =
-        base_armour.armour + local_sum(ir, &local_mods, "Armour", ModType::Base, ModFlags::empty());
+        f64::from(base_armour.armour) + local_sum(ir, &local_mods, "Armour", ModType::Base, ModFlags::empty());
     let armour_evasion_base = local_sum(
         ir,
         &local_mods,
@@ -938,7 +1199,7 @@ pub fn resolve_armour(ir: &GameIr, item: Option<&ParsedItem>) -> GearDefences {
         ModType::Base,
         ModFlags::empty(),
     );
-    let evasion_base = base_armour.evasion
+    let evasion_base = f64::from(base_armour.evasion)
         + local_sum(ir, &local_mods, "Evasion", ModType::Base, ModFlags::empty());
     let evasion_energy_shield_base = local_sum(
         ir,
@@ -947,7 +1208,7 @@ pub fn resolve_armour(ir: &GameIr, item: Option<&ParsedItem>) -> GearDefences {
         ModType::Base,
         ModFlags::empty(),
     );
-    let energy_shield_base = base_armour.energy_shield
+    let energy_shield_base = f64::from(base_armour.energy_shield)
         + local_sum(
             ir,
             &local_mods,
@@ -963,7 +1224,7 @@ pub fn resolve_armour(ir: &GameIr, item: Option<&ParsedItem>) -> GearDefences {
         ModFlags::empty(),
     );
     let ward_base =
-        base_armour.ward + local_sum(ir, &local_mods, "Ward", ModType::Base, ModFlags::empty());
+        f64::from(base_armour.ward) + local_sum(ir, &local_mods, "Ward", ModType::Base, ModFlags::empty());
 
     let armour_inc = local_sum(ir, &local_mods, "Armour", ModType::Inc, ModFlags::empty());
     let armour_evasion_inc = local_sum(
@@ -997,46 +1258,42 @@ pub fn resolve_armour(ir: &GameIr, item: Option<&ParsedItem>) -> GearDefences {
     );
     let defences_inc = local_sum(ir, &local_mods, "Defences", ModType::Inc, ModFlags::empty());
 
-    let quality_mult = 1.0 + f64::from(quality_scalar) / 100.0;
+    let quality_mult = 1.0 + quality_scalar / 100.0;
     let armour = round_f64(
-        f64::from(armour_base + armour_evasion_base + armour_energy_shield_base)
+        (armour_base + armour_evasion_base + armour_energy_shield_base)
             * (1.0
-                + f64::from(
-                    armour_inc + armour_evasion_inc + armour_energy_shield_inc + defences_inc,
-                ) / 100.0)
+                + (armour_inc + armour_evasion_inc + armour_energy_shield_inc + defences_inc)
+                    / 100.0)
             * quality_mult,
-    ) as f32;
+    );
     let evasion = round_f64(
-        f64::from(evasion_base + armour_evasion_base + evasion_energy_shield_base)
+        (evasion_base + armour_evasion_base + evasion_energy_shield_base)
             * (1.0
-                + f64::from(
-                    evasion_inc + armour_evasion_inc + evasion_energy_shield_inc + defences_inc,
-                ) / 100.0)
+                + (evasion_inc + armour_evasion_inc + evasion_energy_shield_inc + defences_inc)
+                    / 100.0)
             * quality_mult,
-    ) as f32;
+    );
     let energy_shield = round_f64(
-        f64::from(energy_shield_base + evasion_energy_shield_base + armour_energy_shield_base)
+        (energy_shield_base + evasion_energy_shield_base + armour_energy_shield_base)
             * (1.0
-                + f64::from(
-                    energy_shield_inc
-                        + armour_energy_shield_inc
-                        + evasion_energy_shield_inc
-                        + defences_inc,
-                ) / 100.0)
+                + (energy_shield_inc
+                    + armour_energy_shield_inc
+                    + evasion_energy_shield_inc
+                    + defences_inc)
+                    / 100.0)
             * quality_mult,
-    ) as f32;
+    );
     let ward = round_f64(
-        f64::from(ward_base)
+        ward_base
             * (1.0
-                + f64::from(
-                    local_sum(ir, &local_mods, "Ward", ModType::Inc, ModFlags::empty())
-                        + defences_inc,
-                ) / 100.0)
+                + (local_sum(ir, &local_mods, "Ward", ModType::Inc, ModFlags::empty())
+                    + defences_inc)
+                    / 100.0)
             * quality_mult,
-    ) as f32;
+    );
 
     let block_chance = if base_armour.block_chance > 0.0 {
-        ((base_armour.block_chance
+        ((f64::from(base_armour.block_chance)
             + local_sum(
                 ir,
                 &local_mods,
@@ -1057,7 +1314,7 @@ pub fn resolve_armour(ir: &GameIr, item: Option<&ParsedItem>) -> GearDefences {
         0.0
     };
     let spirit = lua_round(
-        (base_armour.spirit
+        (f64::from(base_armour.spirit)
             + local_sum(ir, &local_mods, "Spirit", ModType::Base, ModFlags::empty()))
             * (1.0 + local_sum(ir, &local_mods, "Spirit", ModType::Inc, ModFlags::empty()) / 100.0),
     );
@@ -1128,8 +1385,33 @@ pub fn resolve_equipment_for_set(
             defences.spirit += resolved.spirit;
         }
 
-        // Global item mods.
-        global_mods.extend(item.global_mods.iter().copied());
+        // Global item mods (scaled by Sanctification / Catalyst quality).
+        for compiled in &item.global_mods {
+            global_mods.push(scale_explicit_mod(ir, item, *compiled));
+        }
+
+        // Desecrated mods that are not local.
+        for compiled in &item.desecrated_mods {
+            let scaled = scale_explicit_mod(ir, item, *compiled);
+            let name = stat_name(ir, &scaled);
+            let local = (local_weapon && is_local_weapon_stat(name))
+                || (local_armour && is_local_armour_stat(name));
+            if !local {
+                global_mods.push(scaled);
+            }
+        }
+
+        // Corrupted implicits that are not local.
+        if item.provenance.corrupted {
+            for compiled in &item.corrupted_implicits {
+                let name = stat_name(ir, compiled);
+                let local = (local_weapon && is_local_weapon_stat(name))
+                    || (local_armour && is_local_armour_stat(name));
+                if !local {
+                    global_mods.push(*compiled);
+                }
+            }
+        }
 
         // Base implicits that are not resolved locally.
         let base = find_base(ir, &item.base_name).or_else(|| {

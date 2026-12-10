@@ -89,9 +89,7 @@ fn reference_input(ir: &GameIr) -> CalcBuildInput {
         mod_of(StatId::Life, ModType::Base, 80.0),
         mod_of(StatId::Evasion, ModType::Inc, 50.0),
     ];
-    body.runes = vec![RuneSocket {
-        rune_name: "Iron Rune".to_string(),
-    }];
+    body.runes = vec![RuneSocket::new("Iron Rune")];
 
     let mut helmet = ParsedItem::new("Assassin Hood");
     helmet.item_type = "Helmet".to_string();
@@ -382,4 +380,83 @@ fn campaign_quest_rewards_match_pob2_defaults() {
     assert_eq!(bare.mana, 412.0);
     assert_eq!(bare.spirit, 1.0);
     assert_eq!(bare.fire_res, -60.0);
+}
+
+#[test]
+fn compiled_ir_contains_coordinates_attribute_pool_patch_constants_and_bonded_runes() {
+    let ir = ir();
+    // PassiveNode (x, y) coordinates extracted from PoB2 tree.
+    let non_zero_coords = ir
+        .passive_graph
+        .nodes
+        .iter()
+        .filter(|node| node.x != 0.0 || node.y != 0.0)
+        .count();
+    assert!(
+        non_zero_coords > 4000,
+        "expected >4000 nodes with extracted (x, y) coordinates, found {non_zero_coords}"
+    );
+
+    // Spatial radius lookup around a real jewel socket.
+    let jewel_socket = ir
+        .passive_graph
+        .nodes
+        .iter()
+        .find(|node| node.node_type == pob_ir::PassiveNodeType::JewelSocket)
+        .expect("at least one jewel socket in tree");
+    let nearby = ir.passive_graph.nodes_in_radius(jewel_socket.id, 1500.0);
+    assert!(
+        nearby.len() > 5,
+        "expected multiple nodes within radius 1500 of jewel socket {}, got {}",
+        jewel_socket.id,
+        nearby.len()
+    );
+
+    // Flexible highway attribute pool populated from real tree.
+    assert!(
+        !ir.passive_graph.attribute_pool.available_nodes.is_empty(),
+        "attribute pool should list flexible attribute nodes"
+    );
+
+    // Patch constants match PoB2 0_5 data.
+    assert!((ir.patch_constants.poison_base_dps_fraction - 0.20).abs() < 1e-9);
+    assert!((ir.patch_constants.poison_base_duration_s - 2.0).abs() < 1e-9);
+    assert!((ir.patch_constants.bleed_base_dps_fraction - 0.15).abs() < 1e-9);
+    assert!((ir.patch_constants.bleed_base_duration_s - 5.0).abs() < 1e-9);
+
+    // Bonded runes extracted in data/ir.rkyv and applied only when `is_bonded == true`.
+    let bonded_rune = ir
+        .runes
+        .iter()
+        .find(|rune| rune.bonded_mod_len > 0 && rune.slot_type.eq_ignore_ascii_case("armour"))
+        .expect("expected at least one armour rune with bonded mods");
+
+    let mut unbonded_body = ParsedItem::new("Assassin Garb");
+    unbonded_body.item_type = "Body Armour".to_string();
+    unbonded_body.runes = vec![RuneSocket::new(bonded_rune.name.clone())];
+    let unbonded_res = resolve_equipment(
+        &ir,
+        &EquipmentSet {
+            body_armour: Some(unbonded_body),
+            ..EquipmentSet::default()
+        },
+    );
+
+    let mut bonded_body = ParsedItem::new("Assassin Garb");
+    bonded_body.item_type = "Body Armour".to_string();
+    bonded_body.runes = vec![RuneSocket::bonded(bonded_rune.name.clone())];
+    let bonded_res = resolve_equipment(
+        &ir,
+        &EquipmentSet {
+            body_armour: Some(bonded_body),
+            ..EquipmentSet::default()
+        },
+    );
+
+    assert!(
+        bonded_res.global_mods.len() > unbonded_res.global_mods.len()
+            || bonded_res.defences != unbonded_res.defences,
+        "bonded rune {} should add bonded modifiers",
+        bonded_rune.name
+    );
 }

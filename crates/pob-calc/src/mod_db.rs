@@ -19,22 +19,22 @@ const WORD_COUNT: usize = STAT_COUNT.div_ceil(WORD_BITS);
 /// Lua's `round()` helper: `floor(value + 0.5)`.
 #[inline]
 #[must_use]
-pub fn lua_round(value: f32) -> f32 {
+pub fn lua_round(value: f64) -> f64 {
     (value + 0.5).floor()
 }
 
 /// Lua's `round(value, dec)` helper.
 #[inline]
 #[must_use]
-pub fn lua_round_dec(value: f32, decimals: i32) -> f32 {
-    let power = 10.0_f32.powi(decimals);
+pub fn lua_round_dec(value: f64, decimals: i32) -> f64 {
+    let power = 10.0_f64.powi(decimals);
     ((value * power) + 0.5).floor() / power
 }
 
 /// Lua's `m_modf()` truncation (towards zero).
 #[inline]
 #[must_use]
-pub fn lua_trunc(value: f32) -> f32 {
+pub fn lua_trunc(value: f64) -> f64 {
     value.trunc()
 }
 
@@ -57,17 +57,17 @@ fn bit_clear(words: &mut [u64], index: usize) {
 #[derive(Debug, Clone)]
 pub struct ModDbArrays {
     /// Additive base values.
-    pub base: Box<[f32]>,
+    pub base: Box<[f64]>,
     /// Additive increased/reduced percentages.
-    pub inc: Box<[f32]>,
+    pub inc: Box<[f64]>,
     /// Multiplicative product (`1.0` when untouched).
-    pub more: Box<[f32]>,
+    pub more: Box<[f64]>,
     /// Replacement values.
-    pub override_val: Box<[f32]>,
+    pub override_val: Box<[f64]>,
     /// Upper bounds.
-    pub max_val: Box<[f32]>,
+    pub max_val: Box<[f64]>,
     /// Lower bounds.
-    pub min_val: Box<[f32]>,
+    pub min_val: Box<[f64]>,
     /// One boolean bit per stat.
     pub flags: Box<[u64]>,
     /// Whether the corresponding `override_val` slot is populated.
@@ -165,43 +165,43 @@ impl ModDbArrays {
 
     /// Add a flat base value to a stat.
     #[inline]
-    pub fn add_base(&mut self, stat: StatId, value: f32) {
+    pub fn add_base(&mut self, stat: StatId, value: f64) {
         self.base[stat.as_u16() as usize] += value;
     }
 
     /// Add a flat base value by dense index.
     #[inline]
-    pub fn add_base_index(&mut self, index: usize, value: f32) {
+    pub fn add_base_index(&mut self, index: usize, value: f64) {
         self.base[index] += value;
     }
 
     /// Add an increased/reduced percentage.
     #[inline]
-    pub fn add_inc(&mut self, stat: StatId, value: f32) {
+    pub fn add_inc(&mut self, stat: StatId, value: f64) {
         self.inc[stat.as_u16() as usize] += value;
     }
 
     /// Add an increased/reduced percentage by dense index.
     #[inline]
-    pub fn add_inc_index(&mut self, index: usize, value: f32) {
+    pub fn add_inc_index(&mut self, index: usize, value: f64) {
         self.inc[index] += value;
     }
 
     /// Multiply a stat's more/less product.
     #[inline]
-    pub fn mul_more(&mut self, stat: StatId, factor: f32) {
+    pub fn mul_more(&mut self, stat: StatId, factor: f64) {
         self.more[stat.as_u16() as usize] *= factor;
     }
 
     /// Multiply a stat's more/less product by dense index.
     #[inline]
-    pub fn mul_more_index(&mut self, index: usize, factor: f32) {
+    pub fn mul_more_index(&mut self, index: usize, factor: f64) {
         self.more[index] *= factor;
     }
 
     /// Set an override value.
     #[inline]
-    pub fn set_override(&mut self, stat: StatId, value: f32) {
+    pub fn set_override(&mut self, stat: StatId, value: f64) {
         let index = stat.as_u16() as usize;
         self.override_val[index] = value;
         bit_set(&mut self.override_set, index);
@@ -209,7 +209,7 @@ impl ModDbArrays {
 
     /// Set a maximum value.
     #[inline]
-    pub fn set_max(&mut self, stat: StatId, value: f32) {
+    pub fn set_max(&mut self, stat: StatId, value: f64) {
         let index = stat.as_u16() as usize;
         self.max_val[index] = value;
         bit_set(&mut self.max_set, index);
@@ -217,7 +217,7 @@ impl ModDbArrays {
 
     /// Set a minimum value.
     #[inline]
-    pub fn set_min(&mut self, stat: StatId, value: f32) {
+    pub fn set_min(&mut self, stat: StatId, value: f64) {
         let index = stat.as_u16() as usize;
         self.min_val[index] = value;
         bit_set(&mut self.min_set, index);
@@ -251,35 +251,35 @@ impl ModDbArrays {
     /// Return the additive base value.
     #[inline]
     #[must_use]
-    pub fn base(&self, stat: StatId) -> f32 {
+    pub fn base(&self, stat: StatId) -> f64 {
         self.base[stat.as_u16() as usize]
     }
 
     /// Return the additive increased percentage.
     #[inline]
     #[must_use]
-    pub fn inc(&self, stat: StatId) -> f32 {
+    pub fn inc(&self, stat: StatId) -> f64 {
         self.inc[stat.as_u16() as usize]
     }
 
     /// Return the multiplicative more product, rounded like PoB2.
     #[inline]
     #[must_use]
-    pub fn more(&self, stat: StatId) -> f32 {
+    pub fn more(&self, stat: StatId) -> f64 {
         lua_round_dec(self.more[stat.as_u16() as usize], 2)
     }
 
     /// Return the raw, unrounded more product.
     #[inline]
     #[must_use]
-    pub fn raw_more(&self, stat: StatId) -> f32 {
+    pub fn raw_more(&self, stat: StatId) -> f64 {
         self.more[stat.as_u16() as usize]
     }
 
     /// Return the override value, if any.
     #[inline]
     #[must_use]
-    pub fn override_value(&self, stat: StatId) -> Option<f32> {
+    pub fn override_value(&self, stat: StatId) -> Option<f64> {
         let index = stat.as_u16() as usize;
         bit_get(&self.override_set, index).then_some(self.override_val[index])
     }
@@ -287,7 +287,7 @@ impl ModDbArrays {
     /// Return the max value, if any.
     #[inline]
     #[must_use]
-    pub fn max(&self, stat: StatId) -> Option<f32> {
+    pub fn max(&self, stat: StatId) -> Option<f64> {
         let index = stat.as_u16() as usize;
         bit_get(&self.max_set, index).then_some(self.max_val[index])
     }
@@ -295,7 +295,7 @@ impl ModDbArrays {
     /// Return the min value, if any.
     #[inline]
     #[must_use]
-    pub fn min(&self, stat: StatId) -> Option<f32> {
+    pub fn min(&self, stat: StatId) -> Option<f64> {
         let index = stat.as_u16() as usize;
         bit_get(&self.min_set, index).then_some(self.min_val[index])
     }
@@ -304,14 +304,14 @@ impl ModDbArrays {
     /// override, max and min.
     #[inline]
     #[must_use]
-    pub fn total(&self, stat: StatId) -> f32 {
+    pub fn total(&self, stat: StatId) -> f64 {
         self.total_index(stat.as_u16() as usize)
     }
 
     /// PoB2-style total by dense index.
     #[inline]
     #[must_use]
-    pub fn total_index(&self, index: usize) -> f32 {
+    pub fn total_index(&self, index: usize) -> f64 {
         if bit_get(&self.override_set, index) {
             return self.override_val[index];
         }
@@ -328,25 +328,26 @@ impl ModDbArrays {
 
     /// Apply a non-conditional modifier directly.
     pub fn apply_mod(&mut self, compiled: CompiledMod) {
+        let value = f64::from(compiled.value);
         let stat = compiled.stat_id();
         if stat == StatId::Unknown {
             return;
         }
         match compiled.mod_type {
-            ModType::Base => self.add_base(stat, compiled.value),
-            ModType::Inc => self.add_inc(stat, compiled.value),
-            ModType::More => self.mul_more(stat, 1.0 + compiled.value / 100.0),
-            ModType::Override => self.set_override(stat, compiled.value),
-            ModType::Max => self.set_max(stat, compiled.value),
-            ModType::Min => self.set_min(stat, compiled.value),
-            ModType::Flag => self.set_flag(stat, compiled.value != 0.0),
+            ModType::Base => self.add_base(stat, value),
+            ModType::Inc => self.add_inc(stat, value),
+            ModType::More => self.mul_more(stat, 1.0 + value / 100.0),
+            ModType::Override => self.set_override(stat, value),
+            ModType::Max => self.set_max(stat, value),
+            ModType::Min => self.set_min(stat, value),
+            ModType::Flag => self.set_flag(stat, value != 0.0),
             ModType::List => {}
         }
     }
 
     /// Apply a modifier by dense index, marking the slot dirty.
     #[inline]
-    pub fn apply_index(&mut self, index: usize, mod_type: ModType, value: f32) {
+    pub fn apply_index(&mut self, index: usize, mod_type: ModType, value: f64) {
         match mod_type {
             ModType::Base => self.base[index] += value,
             ModType::Inc => self.inc[index] += value,
@@ -376,11 +377,16 @@ impl ModDbArrays {
 
     /// Undo a non-dynamic modifier. Used for tree-node removals.
     #[inline]
-    pub fn remove_index(&mut self, index: usize, mod_type: ModType, value: f32) {
+    pub fn remove_index(&mut self, index: usize, mod_type: ModType, value: f64) {
         match mod_type {
             ModType::Base => self.base[index] -= value,
             ModType::Inc => self.inc[index] -= value,
-            ModType::More => self.more[index] /= 1.0 + value / 100.0,
+            ModType::More => {
+                let factor = 1.0 + value / 100.0;
+                if factor != 0.0 {
+                    self.more[index] /= factor;
+                }
+            }
             ModType::Override | ModType::Max | ModType::Min => {
                 // Removal restores through `restore_slot`; clearing here is safe.
                 self.override_val[index] = 0.0;
@@ -524,7 +530,7 @@ impl ConditionTable {
 /// A reusable multiplier lookup table indexed by interned tag string id.
 #[derive(Debug, Clone)]
 pub struct MultiplierTable {
-    values: Box<[f32]>,
+    values: Box<[f64]>,
 }
 
 impl MultiplierTable {
@@ -539,20 +545,20 @@ impl MultiplierTable {
     /// Read a multiplier.
     #[inline]
     #[must_use]
-    pub fn get(&self, var_id: u32) -> f32 {
+    pub fn get(&self, var_id: u32) -> f64 {
         self.values.get(var_id as usize).copied().unwrap_or(0.0)
     }
 
     /// Set a multiplier by interned id.
     #[inline]
-    pub fn set(&mut self, var_id: u32, value: f32) {
+    pub fn set(&mut self, var_id: u32, value: f64) {
         if let Some(slot) = self.values.get_mut(var_id as usize) {
             *slot = value;
         }
     }
 
     /// Set a multiplier by name.
-    pub fn set_name(&mut self, ir: &GameIr, name: &str, value: f32) {
+    pub fn set_name(&mut self, ir: &GameIr, name: &str, value: f64) {
         let Some(id) = ir
             .tag_strings
             .iter()
@@ -585,25 +591,25 @@ pub enum ScaleTag {
         /// Driver stat.
         stat: u16,
         /// Divisor applied before flooring.
-        div: f32,
+        div: f64,
         /// Maximum multiplier (zero means unlimited).
-        limit: f32,
+        limit: f64,
     },
     /// Scale by a multiplier variable.
     Multiplier {
         /// Interned multiplier name.
         var_id: u32,
         /// Divisor applied before flooring.
-        div: f32,
+        div: f64,
         /// Maximum multiplier (zero means unlimited).
-        limit: f32,
+        limit: f64,
     },
     /// Gate the modifier on a stat threshold.
     Threshold {
         /// Stat tested against the threshold.
         stat: u16,
         /// Threshold value.
-        threshold: f32,
+        threshold: f64,
         /// When true the modifier applies above the threshold.
         upper: bool,
     },
@@ -619,7 +625,7 @@ pub struct DynamicMod {
     /// How the value is applied.
     pub mod_type: ModType,
     /// Unscaled value.
-    pub value: f32,
+    pub value: f64,
     /// Scaling rules.
     pub scales: [ScaleTag; MAX_SCALES],
     /// Number of populated scaling rules.
@@ -649,7 +655,7 @@ impl DynamicMod {
     /// Evaluate this modifier against the current arrays.
     ///
     /// Returns `false` when a threshold gate failed.
-    pub fn evaluate(&self, arrays: &ModDbArrays, multipliers: &MultiplierTable) -> Option<f32> {
+    pub fn evaluate(&self, arrays: &ModDbArrays, multipliers: &MultiplierTable) -> Option<f64> {
         let mut value = self.value;
         for scale in self.scales.iter().take(self.scale_len as usize) {
             match *scale {
@@ -738,7 +744,7 @@ impl<'a> ModApplier<'a> {
         let mut dynamic = DynamicMod {
             stat: compiled.stat,
             mod_type: compiled.mod_type,
-            value: compiled.value,
+            value: f64::from(compiled.value),
             ..DynamicMod::default()
         };
         let mut needs_dynamic = false;
@@ -772,17 +778,25 @@ impl<'a> ModApplier<'a> {
                 } => {
                     dynamic.push_scale(ScaleTag::Threshold {
                         stat,
-                        threshold,
+                        threshold: f64::from(threshold),
                         upper: neg,
                     });
                     needs_dynamic = true;
                 }
                 Tag::PerStat { stat, div, limit } => {
-                    dynamic.push_scale(ScaleTag::PerStat { stat, div, limit });
+                    dynamic.push_scale(ScaleTag::PerStat {
+                        stat,
+                        div: f64::from(div),
+                        limit: f64::from(limit),
+                    });
                     needs_dynamic = true;
                 }
                 Tag::Multiplier { var_id, div, limit } => {
-                    dynamic.push_scale(ScaleTag::Multiplier { var_id, div, limit });
+                    dynamic.push_scale(ScaleTag::Multiplier {
+                        var_id,
+                        div: f64::from(div),
+                        limit: f64::from(limit),
+                    });
                     needs_dynamic = true;
                 }
                 Tag::WeaponSet { set } => {
@@ -894,35 +908,35 @@ impl ModDb {
     /// Sum a base value.
     #[inline]
     #[must_use]
-    pub fn sum_base(&self, stat: StatId) -> f32 {
+    pub fn sum_base(&self, stat: StatId) -> f64 {
         self.arrays.base(stat)
     }
 
     /// Sum an increased percentage.
     #[inline]
     #[must_use]
-    pub fn sum_inc(&self, stat: StatId) -> f32 {
+    pub fn sum_inc(&self, stat: StatId) -> f64 {
         self.arrays.inc(stat)
     }
 
     /// Return the rounded more product.
     #[inline]
     #[must_use]
-    pub fn more(&self, stat: StatId) -> f32 {
+    pub fn more(&self, stat: StatId) -> f64 {
         self.arrays.more(stat)
     }
 
     /// Return the raw more product.
     #[inline]
     #[must_use]
-    pub fn raw_more(&self, stat: StatId) -> f32 {
+    pub fn raw_more(&self, stat: StatId) -> f64 {
         self.arrays.raw_more(stat)
     }
 
     /// Return a total value.
     #[inline]
     #[must_use]
-    pub fn total(&self, stat: StatId) -> f32 {
+    pub fn total(&self, stat: StatId) -> f64 {
         self.arrays.total(stat)
     }
 
@@ -956,35 +970,35 @@ impl DenseSnapshot {
     /// Sum a base value.
     #[inline]
     #[must_use]
-    pub fn sum_base(&self, stat: StatId) -> f32 {
+    pub fn sum_base(&self, stat: StatId) -> f64 {
         self.arrays.base(stat)
     }
 
     /// Sum an increased percentage.
     #[inline]
     #[must_use]
-    pub fn sum_inc(&self, stat: StatId) -> f32 {
+    pub fn sum_inc(&self, stat: StatId) -> f64 {
         self.arrays.inc(stat)
     }
 
     /// Return the rounded more product.
     #[inline]
     #[must_use]
-    pub fn more(&self, stat: StatId) -> f32 {
+    pub fn more(&self, stat: StatId) -> f64 {
         self.arrays.more(stat)
     }
 
     /// Return the raw more product.
     #[inline]
     #[must_use]
-    pub fn raw_more(&self, stat: StatId) -> f32 {
+    pub fn raw_more(&self, stat: StatId) -> f64 {
         self.arrays.raw_more(stat)
     }
 
     /// Return a total value.
     #[inline]
     #[must_use]
-    pub fn total(&self, stat: StatId) -> f32 {
+    pub fn total(&self, stat: StatId) -> f64 {
         self.arrays.total(stat)
     }
 
@@ -1014,7 +1028,7 @@ impl DenseSnapshot {
         mod_type: ModType,
         ctx: EvalContext,
         conditions: &ConditionTable,
-    ) -> f32 {
+    ) -> f64 {
         let applier = ModApplier::new(ctx, conditions);
         let mut total = 0.0;
         for compiled in &self.conditional {
@@ -1022,7 +1036,7 @@ impl DenseSnapshot {
                 continue;
             }
             match applier.classify(ir, *compiled) {
-                ModDisposition::Apply(modifier) => total += modifier.value,
+                ModDisposition::Apply(modifier) => total += f64::from(modifier.value),
                 ModDisposition::Dynamic(dynamic) => {
                     if let Some(value) = dynamic.evaluate(&self.arrays, &self.multipliers) {
                         total += value;
@@ -1042,15 +1056,15 @@ impl DenseSnapshot {
         stat: StatId,
         ctx: EvalContext,
         conditions: &ConditionTable,
-    ) -> f32 {
+    ) -> f64 {
         let applier = ModApplier::new(ctx, conditions);
-        let mut product = 1.0;
+        let mut product = 1.0_f64;
         for compiled in &self.conditional {
             if compiled.stat_id() != stat || compiled.mod_type != ModType::More {
                 continue;
             }
             if let ModDisposition::Apply(modifier) = applier.classify(ir, *compiled) {
-                product *= 1.0 + modifier.value / 100.0;
+                product *= 1.0 + f64::from(modifier.value) / 100.0;
             }
         }
         lua_round_dec(product, 2)
@@ -1093,6 +1107,12 @@ pub struct ScratchEval {
     pub conditions: ConditionTable,
     /// Working multiplier table.
     pub multipliers: MultiplierTable,
+    /// Values applied by the current dynamic pass, in application order.
+    pub dynamic_trace: Vec<(u16, ModType, f64)>,
+    /// Reusable storage for pass-1 dynamic values.
+    pub dynamic_values: Vec<f64>,
+    /// Reusable storage for pass-2 fixpoint check dynamic values.
+    pub dynamic_values_next: Vec<f64>,
 }
 
 impl Default for ScratchEval {
@@ -1112,6 +1132,9 @@ impl ScratchEval {
             snapshot_id: u64::MAX,
             conditions: ConditionTable::new(0),
             multipliers: MultiplierTable::new(0),
+            dynamic_trace: Vec::with_capacity(1024),
+            dynamic_values: Vec::with_capacity(1024),
+            dynamic_values_next: Vec::with_capacity(1024),
         }
     }
 
@@ -1133,11 +1156,24 @@ impl ScratchEval {
     /// When the snapshot is unchanged this restores only the dirty slots. A
     /// different snapshot triggers a one-time full copy.
     pub fn reset_from_snapshot(&mut self, snapshot: &DenseSnapshot) {
+        self.dynamic_trace.clear();
         if self.snapshot_id != snapshot.id {
             self.arrays.copy_from(&snapshot.arrays);
             self.conditions.copy_from(&snapshot.conditions);
             self.multipliers.copy_from(&snapshot.multipliers);
             self.snapshot_id = snapshot.id;
+            let needed = snapshot.dynamic.len() + 64;
+            if self.dynamic_trace.capacity() < needed {
+                self.dynamic_trace.reserve(needed - self.dynamic_trace.len());
+            }
+            if self.dynamic_values.capacity() < needed {
+                self.dynamic_values
+                    .reserve(needed - self.dynamic_values.len());
+            }
+            if self.dynamic_values_next.capacity() < needed {
+                self.dynamic_values_next
+                    .reserve(needed - self.dynamic_values_next.len());
+            }
             for word in &mut self.dirty_bits {
                 *word = 0;
             }
@@ -1154,9 +1190,28 @@ impl ScratchEval {
 
     /// Apply a modifier to the working arrays and mark its slot dirty.
     #[inline]
-    pub fn apply_index(&mut self, index: usize, mod_type: ModType, value: f32) {
+    pub fn apply_index(&mut self, index: usize, mod_type: ModType, value: f64) {
         self.arrays.apply_index(index, mod_type, value);
         self.mark_dirty(index);
+    }
+
+    /// Apply a dynamic value and remember it so the pass can be rolled back.
+    #[inline]
+    pub fn apply_dynamic_tracked(&mut self, index: usize, mod_type: ModType, value: f64) {
+        self.apply_index(index, mod_type, value);
+        if let Ok(index) = u16::try_from(index) {
+            self.dynamic_trace.push((index, mod_type, value));
+        }
+    }
+
+    /// Undo every value applied by the current dynamic pass.
+    pub fn rollback_dynamic(&mut self) {
+        for idx in (0..self.dynamic_trace.len()).rev() {
+            let (index, mod_type, value) = self.dynamic_trace[idx];
+            self.arrays.remove_index(index as usize, mod_type, value);
+            self.mark_dirty(index as usize);
+        }
+        self.dynamic_trace.clear();
     }
 
     /// Apply a raw compiled modifier to the working arrays.
@@ -1169,7 +1224,7 @@ impl ScratchEval {
         if index >= STAT_COUNT {
             return;
         }
-        self.apply_index(index, compiled.mod_type, compiled.value);
+        self.apply_index(index, compiled.mod_type, f64::from(compiled.value));
     }
 
     /// Remove a raw compiled modifier from the working arrays.
@@ -1183,35 +1238,35 @@ impl ScratchEval {
             return;
         }
         self.arrays
-            .remove_index(index, compiled.mod_type, compiled.value);
+            .remove_index(index, compiled.mod_type, f64::from(compiled.value));
         self.mark_dirty(index);
     }
 
     /// Sum a base value.
     #[inline]
     #[must_use]
-    pub fn sum_base(&self, stat: StatId) -> f32 {
+    pub fn sum_base(&self, stat: StatId) -> f64 {
         self.arrays.base(stat)
     }
 
     /// Sum an increased percentage.
     #[inline]
     #[must_use]
-    pub fn sum_inc(&self, stat: StatId) -> f32 {
+    pub fn sum_inc(&self, stat: StatId) -> f64 {
         self.arrays.inc(stat)
     }
 
     /// Return the rounded more product.
     #[inline]
     #[must_use]
-    pub fn more(&self, stat: StatId) -> f32 {
+    pub fn more(&self, stat: StatId) -> f64 {
         self.arrays.more(stat)
     }
 
     /// Return a total value.
     #[inline]
     #[must_use]
-    pub fn total(&self, stat: StatId) -> f32 {
+    pub fn total(&self, stat: StatId) -> f64 {
         self.arrays.total(stat)
     }
 

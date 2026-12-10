@@ -683,6 +683,30 @@ local function node_type_for(node)
 	return "Small"
 end
 
+-- PoB's PassiveTree:ProcessNode derives node.x/node.y from the owning group and
+-- orbit angle. Prefer those processed coordinates; fall back to the raw group
+-- orbit formula so the extractor also works against unprocessed tree data.
+local function node_position(node)
+	if type(node.x) == "number" and type(node.y) == "number" then
+		return node.x, node.y
+	end
+	local group = node.group
+	if type(group) == "number" then
+		group = tree.groups and tree.groups[group] or nil
+	end
+	if type(group) ~= "table" or type(group.x) ~= "number" or type(group.y) ~= "number" then
+		return 0, 0
+	end
+	local constants = tree.constants or {}
+	local orbit = node.o or node.orbit or 0
+	local orbit_index = node.oidx or node.orbitIndex or 0
+	local angles = constants.orbitAnglesByOrbit and constants.orbitAnglesByOrbit[orbit + 1]
+	local radii = constants.orbitRadii or {}
+	local angle = angles and angles[orbit_index + 1] or 0
+	local radius = radii[orbit + 1] or 0
+	return group.x + math.sin(angle) * radius, group.y - math.cos(angle) * radius
+end
+
 local class_entries = {}
 for _, class in pairs(tree.classes or {}) do
 	class_entries[#class_entries + 1] = class
@@ -771,12 +795,15 @@ for ni, node_id in ipairs(node_ids) do
 	end
 	local mods = parse_stat_lines(stats, "node", tostring(node_id), true)
 	local node_type = node_type_for(node)
+	local node_x, node_y = node_position(node)
 
 	emit('{"id":' .. jnum(node_id)
 		.. ',"name":' .. jstr(node.name or node.dn or "")
 		.. ',"node_type":' .. jstr(node_type)
 		.. ',"ascendancy_name":' .. (node.ascendancyName and jstr(node.ascendancyName) or NULL_LITERAL)
 		.. ',"is_attribute_node":' .. (node.isAttribute and "true" or "false")
+		.. ',"x":' .. jnum(node_x)
+		.. ',"y":' .. jnum(node_y)
 		.. ',"neighbors":[' .. table.concat(neighbor_parts, ",") .. "]"
 		.. ',"mods":' .. mods_array(mods) .. "}")
 	counts.nodes = counts.nodes + 1
@@ -1289,25 +1316,62 @@ for _, rune_name in ipairs(rune_names) do
 				for _, value in ipairs(slot) do
 					add_rune_line(value)
 				end
-				-- `slot.bonded` lines only apply once the rune-bonding unlock is
-				-- enabled. The fuzz/build model never enables that condition, so
-				-- they must not be compiled into the unconditional rune mods.
-				if #lines > 0 then
+				local bonded_lines = {}
+				if type(slot.bonded) == "table" then
+					for _, value in ipairs(slot.bonded) do
+						if type(value) == "string"
+							and value ~= ""
+							and not value:match("^Alternating every %d+ seconds:$") then
+							bonded_lines[#bonded_lines + 1] = value
+						end
+					end
+				end
+				if #lines > 0 or #bonded_lines > 0 then
 					if not rune_first then
 						emit(",")
 					end
 					rune_first = false
 					local mods = parse_stat_lines(lines, "rune", rune_name .. "|" .. tostring(slot_type), false)
+					local bonded_mods = parse_stat_lines(bonded_lines, "rune_bonded", rune_name .. "|" .. tostring(slot_type), false)
 					emit('{"name":' .. jstr(rune_name)
 						.. ',"slot_type":' .. jstr(slot_type)
-						.. ',"mods":' .. mods_array(mods) .. "}")
+						.. ',"mods":' .. mods_array(mods)
+						.. ',"bonded_mods":' .. mods_array(bonded_mods) .. "}")
 					counts.runes = counts.runes + 1
 				end
 			end
 		end
 	end
 end
-emit("],\"unparsed\":[")
+-- ---------------------------------------------------------------------------
+-- Patch constants
+-- ---------------------------------------------------------------------------
+
+local constants = data.gameConstants or {}
+local function constant_or(name, fallback)
+	local value = constants[name]
+	if type(value) ~= "number" then
+		return fallback
+	end
+	return value
+end
+
+local patch_constants = '{"inevitable_crit_miss_penalty":' .. jnum(0.30)
+	.. ',"bifurcated_crit_cap":' .. jnum(0.50)
+	.. ',"combo_finisher_gate":' .. jnum(12)
+	.. ',"critical_weakness_flat_crit_per_stack":' .. jnum(0.5)
+	.. ',"critical_weakness_max_stacks":' .. jnum(10)
+	.. ',"impale_max_stacks":' .. jnum(constant_or("ImpaleMaximumStacks", 20))
+	.. ',"impale_stored_fraction":' .. jnum(constant_or("ImpalePercentage", 0.30))
+	.. ',"hazard_base_arming_time_s":' .. jnum(0.5)
+	.. ',"boss_immobilise_consumption_mult":' .. jnum(3.0)
+	.. ',"poison_base_dps_fraction":' .. jnum(constant_or("PoisonHitDamagePercentPerMinute", 1200) / 6000)
+	.. ',"poison_base_duration_s":' .. jnum(constant_or("BasePoisonDuration", 2.0))
+	.. ',"bleed_base_dps_fraction":' .. jnum(constant_or("BleedingHitDamagePercentPerMinute", 900) / 6000)
+	.. ',"bleed_base_duration_s":' .. jnum(constant_or("BaseBleedingDuration", 5.0))
+	.. ',"weapon_swap_time_s":' .. jnum(0.25) .. "}"
+
+emit("],\"patch_constants\":" .. patch_constants .. ",\"unparsed\":[")
 
 for i = 1, unparsed_count do
 	if i > 1 then

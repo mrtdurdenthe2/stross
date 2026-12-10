@@ -1316,9 +1316,7 @@ fn make_weapon(
         add_parsed_mods(&mut parsed, &mods, ItemCategory::Weapon);
     }
     for rune in &runes {
-        parsed.runes.push(RuneSocket {
-            rune_name: (*rune).to_string(),
-        });
+        parsed.runes.push(RuneSocket::new(*rune));
     }
     let text = item_text(
         &format!("{weapon_kind} of the Forge"),
@@ -1416,9 +1414,7 @@ fn make_armour_item(
         add_parsed_mods(&mut parsed, &mods, category);
     }
     for rune in &runes {
-        parsed.runes.push(RuneSocket {
-            rune_name: (*rune).to_string(),
-        });
+        parsed.runes.push(RuneSocket::new(*rune));
     }
     let text = item_text(
         &format!("{base_type} of the Forge"),

@@ -4,19 +4,41 @@
 //! `bifurcated_*`) are pure math. The `pob2_*` helpers reproduce the exact
 //! arithmetic used by `Modules/CalcOffence.lua` for parity testing.
 
+/// Inevitable Critical Hits effective crit chance with a configurable miss
+/// penalty (default `0.30`).
+///
+/// `p / (1 - (1 - miss_penalty) * (1 - p))`, clamped to `[0, 1]`.
+#[inline]
+#[must_use]
+pub fn inevitable_crit_chance_with_penalty(base_p: f64, miss_penalty: f64) -> f64 {
+    let p = base_p.clamp(0.0, 1.0);
+    let non_crit = 1.0 - p;
+    let carry = (1.0 - miss_penalty).clamp(0.0, 1.0);
+    let denominator = 1.0 - carry * non_crit;
+    if denominator <= 0.0 {
+        return 1.0;
+    }
+    (p / denominator).clamp(0.0, 1.0)
+}
+
 /// Inevitable Critical Hits effective crit chance.
 ///
 /// `p / (1 - 0.7 * (1 - p))`, clamped to `[0, 1]`.
 #[inline]
 #[must_use]
 pub fn inevitable_crit_chance(base_p: f64) -> f64 {
-    let p = base_p.clamp(0.0, 1.0);
+    inevitable_crit_chance_with_penalty(base_p, 0.30)
+}
+
+/// Bifurcated Critical Hits effective crit chance with a configurable per-roll
+/// cap (default `0.50`).
+#[inline]
+#[must_use]
+pub fn bifurcated_crit_chance_with_cap(base_p: f64, roll_cap: f64) -> f64 {
+    let cap = roll_cap.clamp(0.0, 1.0);
+    let p = base_p.clamp(0.0, cap);
     let non_crit = 1.0 - p;
-    let denominator = 1.0 - 0.7 * non_crit;
-    if denominator <= 0.0 {
-        return 1.0;
-    }
-    (p / denominator).clamp(0.0, 1.0)
+    (1.0 - non_crit * non_crit).clamp(0.0, 1.0)
 }
 
 /// Bifurcated Critical Hits effective crit chance for a 50%-capped two-roll
@@ -27,9 +49,7 @@ pub fn inevitable_crit_chance(base_p: f64) -> f64 {
 #[inline]
 #[must_use]
 pub fn bifurcated_crit_chance(base_p: f64) -> f64 {
-    let p = base_p.clamp(0.0, 0.5);
-    let non_crit = 1.0 - p;
-    (1.0 - non_crit * non_crit).clamp(0.0, 1.0)
+    bifurcated_crit_chance_with_cap(base_p, 0.5)
 }
 
 /// Combined Inevitable + Bifurcated effective crit chance.
@@ -42,6 +62,19 @@ pub fn combined_inevitable_bifurcated_crit(base_p: f64) -> f64 {
     inevitable_crit_chance(bifurcated_crit_chance(base_p))
 }
 
+/// Exact PoB2 crit bonus multiplier for Inevitable Critical Hits with a
+/// configurable miss penalty (default `0.30`).
+#[inline]
+#[must_use]
+pub fn pob2_inevitable_bonus_with_penalty(base_p: f64, miss_penalty: f64) -> f64 {
+    let p = base_p.clamp(0.0, 1.0);
+    let q = 1.0 - p;
+    let w1 = (1.0 - miss_penalty).max(0.0);
+    let w2 = (1.0 - 2.0 * miss_penalty).max(0.0);
+    let w3 = (1.0 - 3.0 * miss_penalty).max(0.0);
+    p + w1 * q * p + w2 * q * q * p + w3 * q * q * q * p
+}
+
 /// Exact PoB2 crit bonus multiplier for Inevitable Critical Hits.
 ///
 /// This is the value PoB2 converts into the `CritMultiplier` more modifier:
@@ -49,9 +82,7 @@ pub fn combined_inevitable_bifurcated_crit(base_p: f64) -> f64 {
 #[inline]
 #[must_use]
 pub fn pob2_inevitable_bonus(base_p: f64) -> f64 {
-    let p = base_p.clamp(0.0, 1.0);
-    let q = 1.0 - p;
-    p + 0.7 * q * p + 0.4 * q * q * p + 0.1 * q * q * q * p
+    pob2_inevitable_bonus_with_penalty(base_p, 0.30)
 }
 
 /// Exact PoB2 two-roll bifurcated crit chance: `1 - (1 - p)^2`.

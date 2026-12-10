@@ -78,6 +78,167 @@ pub struct PassiveNode {
     pub adj_offset: u32,
     /// Number of neighbours in [`PassiveGraph::adjacency`].
     pub adj_len: u16,
+    /// Horizontal tree coordinate.
+    pub x: f32,
+    /// Vertical tree coordinate.
+    pub y: f32,
+}
+
+/// The attribute assigned to a flexible `+5 to any Attribute` highway node.
+#[repr(u8)]
+#[derive(
+    Debug,
+    Default,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
+pub enum AttributeChoice {
+    /// Strength.
+    #[default]
+    Str = 0,
+    /// Dexterity.
+    Dex = 1,
+    /// Intelligence.
+    Int = 2,
+}
+
+impl AttributeChoice {
+    /// PoE stat name for this attribute.
+    #[must_use]
+    pub const fn stat_name(self) -> &'static str {
+        match self {
+            Self::Str => "Str",
+            Self::Dex => "Dex",
+            Self::Int => "Int",
+        }
+    }
+}
+
+/// A pool of re-assignable `+5 to any Attribute` highway nodes.
+///
+/// PoE 2 lets the player choose Strength, Dexterity or Intelligence for each
+/// attribute highway node. The assignment is stored as three counters instead
+/// of baking a fixed attribute into the tree.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+pub struct HighwayAttributePool {
+    /// Node ids that may receive an attribute assignment.
+    pub available_nodes: Vec<u32>,
+    /// Number of available nodes assigned to Strength.
+    pub str_count: u16,
+    /// Number of available nodes assigned to Dexterity.
+    pub dex_count: u16,
+    /// Number of available nodes assigned to Intelligence.
+    pub int_count: u16,
+}
+
+impl HighwayAttributePool {
+    /// Total number of assigned nodes.
+    #[must_use]
+    pub fn assigned(&self) -> u32 {
+        u32::from(self.str_count) + u32::from(self.dex_count) + u32::from(self.int_count)
+    }
+
+    /// Whether every assignment fits inside the available node pool.
+    #[must_use]
+    pub fn is_within_capacity(&self) -> bool {
+        self.assigned() <= u32::try_from(self.available_nodes.len()).unwrap_or(u32::MAX)
+    }
+
+    /// Validate the pool against a graph.
+    pub fn validate(&self, graph: &PassiveGraph) -> Result<(), GraphError> {
+        if !self.is_within_capacity() {
+            return Err(GraphError::AttributePoolOverflow {
+                assigned: self.assigned(),
+                available: self.available_nodes.len(),
+            });
+        }
+        for &node_id in &self.available_nodes {
+            match graph.node(node_id) {
+                Some(node) if node.is_attribute_node => {}
+                Some(_) => return Err(GraphError::NotAttributeNode(node_id)),
+                None => return Err(GraphError::UnknownNode(node_id)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Attribute assigned to the node at `slot` in [`Self::available_nodes`].
+    #[must_use]
+    pub fn choice_for_slot(&self, slot: usize) -> Option<AttributeChoice> {
+        let slot = u32::try_from(slot).ok()?;
+        let str_end = u32::from(self.str_count);
+        let dex_end = str_end + u32::from(self.dex_count);
+        let int_end = dex_end + u32::from(self.int_count);
+        if slot >= int_end {
+            None
+        } else if slot < str_end {
+            Some(AttributeChoice::Str)
+        } else if slot < dex_end {
+            Some(AttributeChoice::Dex)
+        } else {
+            Some(AttributeChoice::Int)
+        }
+    }
+
+    /// Attribute assigned to a node id, if the id is part of this pool.
+    #[must_use]
+    pub fn choice_for_node(&self, node_id: u32) -> Option<AttributeChoice> {
+        let slot = self
+            .available_nodes
+            .iter()
+            .position(|candidate| *candidate == node_id)?;
+        self.choice_for_slot(slot)
+    }
+}
+
+/// Passive nodes that are legal without a path back to the class start.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+pub struct DisconnectedAllocations {
+    /// Anointed nodes.
+    pub anoints: Vec<u32>,
+    /// Nodes allocated through the From Nothing keystone.
+    pub from_nothing: Vec<u32>,
+    /// Nodes allocated through Controlled Metamorphosis.
+    pub controlled_metamorphosis: Vec<u32>,
+    /// Nodes allocated through Megalomaniac.
+    pub megalomaniac: Vec<u32>,
+}
+
+impl DisconnectedAllocations {
+    /// Iterate over every disconnected node id.
+    pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        self.anoints
+            .iter()
+            .chain(&self.from_nothing)
+            .chain(&self.controlled_metamorphosis)
+            .chain(&self.megalomaniac)
+            .copied()
+    }
+
+    /// Whether no disconnected allocation is present.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.anoints.is_empty()
+            && self.from_nothing.is_empty()
+            && self.controlled_metamorphosis.is_empty()
+            && self.megalomaniac.is_empty()
+    }
+
+    /// Whether a node id is considered disconnected.
+    #[must_use]
+    pub fn contains(&self, node_id: u32) -> bool {
+        self.iter().any(|candidate| candidate == node_id)
+    }
 }
 
 /// An ascendancy belonging to a class.
@@ -142,6 +303,17 @@ pub enum GraphError {
         /// Maximum permitted.
         max: usize,
     },
+    /// More attribute assignments than available highway nodes.
+    #[error("{assigned} attribute assignments exceed the {available} available highway nodes")]
+    AttributePoolOverflow {
+        /// Number of assignments.
+        assigned: u32,
+        /// Number of available nodes.
+        available: usize,
+    },
+    /// A highway attribute pool referenced a non-attribute passive.
+    #[error("passive node {0} is not a flexible attribute node")]
+    NotAttributeNode(u32),
 }
 
 /// A zero-copy-friendly passive tree.
@@ -155,6 +327,8 @@ pub struct PassiveGraph {
     pub dense_index: Vec<(u32, u32)>,
     /// Classes and their ascendancies.
     pub classes: Vec<ClassInfo>,
+    /// Flexible `+5 to any Attribute` highway node pool.
+    pub attribute_pool: HighwayAttributePool,
 }
 
 impl PassiveGraph {
@@ -190,6 +364,30 @@ impl PassiveGraph {
         let start = node.adj_offset as usize;
         let end = start.saturating_add(node.adj_len as usize);
         self.adjacency.get(start..end).unwrap_or(&[])
+    }
+
+    /// Return every node within `radius` tree units of `center_node_id`.
+    ///
+    /// Coordinates are stored in the same units as PoB2's passive tree and are
+    /// intended for Timeless-jewel-style spatial re-weighting.
+    #[must_use]
+    pub fn nodes_in_radius(&self, center_node_id: u32, radius: f32) -> Vec<u32> {
+        let Some(center) = self.node(center_node_id) else {
+            return Vec::new();
+        };
+        let radius_squared = f64::from(radius.max(0.0)).powi(2);
+        let mut result: Vec<u32> = self
+            .nodes
+            .iter()
+            .filter(|node| {
+                let dx = f64::from(node.x) - f64::from(center.x);
+                let dy = f64::from(node.y) - f64::from(center.y);
+                dx * dx + dy * dy <= radius_squared
+            })
+            .map(|node| node.id)
+            .collect();
+        result.sort_unstable();
+        result
     }
 
     /// Return true when every allocated node is reachable from `start_node_id`
@@ -228,6 +426,31 @@ impl PassiveGraph {
         allocated_node_ids
             .iter()
             .all(|node_id| visited.contains(node_id))
+    }
+
+    /// Like [`Self::is_connected`], but nodes listed in `disconnected` are
+    /// legal without a path to the class start.
+    #[must_use]
+    pub fn is_connected_with_disconnected(
+        &self,
+        start_node_id: u32,
+        allocated_node_ids: &[u32],
+        disconnected: &DisconnectedAllocations,
+    ) -> bool {
+        if self.node_index(start_node_id).is_none() {
+            return false;
+        }
+        for node_id in disconnected.iter() {
+            if self.node_index(node_id).is_none() {
+                return false;
+            }
+        }
+        let required: Vec<u32> = allocated_node_ids
+            .iter()
+            .copied()
+            .filter(|node_id| !disconnected.contains(*node_id))
+            .collect();
+        self.is_connected(start_node_id, &required)
     }
 
     /// Find a shortest path between two nodes, including both endpoints.
@@ -291,6 +514,47 @@ impl PassiveGraph {
         set2_nodes: &[u32],
         max_weapon_set_points: usize,
     ) -> Result<(), GraphError> {
+        self.validate_dual_weapon_set_inner(
+            class_start_node_id,
+            shared_nodes,
+            set1_nodes,
+            set2_nodes,
+            max_weapon_set_points,
+            None,
+        )
+    }
+
+    /// Like [`Self::validate_dual_weapon_set`], but anointed, From Nothing,
+    /// Controlled Metamorphosis and Megalomaniac nodes are legal without path
+    /// connectivity.
+    pub fn validate_dual_weapon_set_with_disconnected(
+        &self,
+        class_start_node_id: u32,
+        shared_nodes: &[u32],
+        set1_nodes: &[u32],
+        set2_nodes: &[u32],
+        max_weapon_set_points: usize,
+        disconnected: &DisconnectedAllocations,
+    ) -> Result<(), GraphError> {
+        self.validate_dual_weapon_set_inner(
+            class_start_node_id,
+            shared_nodes,
+            set1_nodes,
+            set2_nodes,
+            max_weapon_set_points,
+            Some(disconnected),
+        )
+    }
+
+    fn validate_dual_weapon_set_inner(
+        &self,
+        class_start_node_id: u32,
+        shared_nodes: &[u32],
+        set1_nodes: &[u32],
+        set2_nodes: &[u32],
+        max_weapon_set_points: usize,
+        disconnected: Option<&DisconnectedAllocations>,
+    ) -> Result<(), GraphError> {
         for &node_id in shared_nodes
             .iter()
             .chain(set1_nodes)
@@ -302,7 +566,16 @@ impl PassiveGraph {
             }
         }
 
-        if !self.is_connected(class_start_node_id, shared_nodes) {
+        let is_connected = |allocated: &[u32]| match disconnected {
+            Some(disconnected) => self.is_connected_with_disconnected(
+                class_start_node_id,
+                allocated,
+                disconnected,
+            ),
+            None => self.is_connected(class_start_node_id, allocated),
+        };
+
+        if !is_connected(shared_nodes) {
             return Err(GraphError::Disconnected {
                 scope: "shared nodes",
             });
@@ -311,7 +584,7 @@ impl PassiveGraph {
         let mut set1_union = Vec::with_capacity(shared_nodes.len() + set1_nodes.len());
         set1_union.extend_from_slice(shared_nodes);
         set1_union.extend_from_slice(set1_nodes);
-        if !self.is_connected(class_start_node_id, &set1_union) {
+        if !is_connected(&set1_union) {
             return Err(GraphError::Disconnected {
                 scope: "shared + weapon set 1",
             });
@@ -320,7 +593,7 @@ impl PassiveGraph {
         let mut set2_union = Vec::with_capacity(shared_nodes.len() + set2_nodes.len());
         set2_union.extend_from_slice(shared_nodes);
         set2_union.extend_from_slice(set2_nodes);
-        if !self.is_connected(class_start_node_id, &set2_union) {
+        if !is_connected(&set2_union) {
             return Err(GraphError::Disconnected {
                 scope: "shared + weapon set 2",
             });
@@ -461,6 +734,51 @@ impl ArchivedPassiveGraph {
             .all(|node_id| visited.contains(node_id))
     }
 
+    /// Like [`Self::is_connected`], but disconnected allocations are legal.
+    #[must_use]
+    pub fn is_connected_with_disconnected(
+        &self,
+        start_node_id: u32,
+        allocated_node_ids: &[u32],
+        disconnected: &DisconnectedAllocations,
+    ) -> bool {
+        if self.node_index(start_node_id).is_none() {
+            return false;
+        }
+        for node_id in disconnected.iter() {
+            if self.node_index(node_id).is_none() {
+                return false;
+            }
+        }
+        let required: Vec<u32> = allocated_node_ids
+            .iter()
+            .copied()
+            .filter(|node_id| !disconnected.contains(*node_id))
+            .collect();
+        self.is_connected(start_node_id, &required)
+    }
+
+    /// Return every node within `radius` tree units of `center_node_id`.
+    #[must_use]
+    pub fn nodes_in_radius(&self, center_node_id: u32, radius: f32) -> Vec<u32> {
+        let Some(center) = self.node(center_node_id) else {
+            return Vec::new();
+        };
+        let radius_squared = f64::from(radius.max(0.0)).powi(2);
+        let mut result: Vec<u32> = self
+            .nodes
+            .iter()
+            .filter(|node| {
+                let dx = f64::from(node.x.to_native()) - f64::from(center.x.to_native());
+                let dy = f64::from(node.y.to_native()) - f64::from(center.y.to_native());
+                dx * dx + dy * dy <= radius_squared
+            })
+            .map(|node| node.id.to_native())
+            .collect();
+        result.sort_unstable();
+        result
+    }
+
     /// Find a shortest path between two nodes, including both endpoints.
     #[must_use]
     pub fn shortest_path(&self, from_id: u32, to_id: u32) -> Option<Vec<u32>> {
@@ -519,6 +837,46 @@ impl ArchivedPassiveGraph {
         set2_nodes: &[u32],
         max_weapon_set_points: usize,
     ) -> Result<(), GraphError> {
+        self.validate_dual_weapon_set_inner(
+            class_start_node_id,
+            shared_nodes,
+            set1_nodes,
+            set2_nodes,
+            max_weapon_set_points,
+            None,
+        )
+    }
+
+    /// Like [`Self::validate_dual_weapon_set`], but disconnected allocations
+    /// are legal without path connectivity.
+    pub fn validate_dual_weapon_set_with_disconnected(
+        &self,
+        class_start_node_id: u32,
+        shared_nodes: &[u32],
+        set1_nodes: &[u32],
+        set2_nodes: &[u32],
+        max_weapon_set_points: usize,
+        disconnected: &DisconnectedAllocations,
+    ) -> Result<(), GraphError> {
+        self.validate_dual_weapon_set_inner(
+            class_start_node_id,
+            shared_nodes,
+            set1_nodes,
+            set2_nodes,
+            max_weapon_set_points,
+            Some(disconnected),
+        )
+    }
+
+    fn validate_dual_weapon_set_inner(
+        &self,
+        class_start_node_id: u32,
+        shared_nodes: &[u32],
+        set1_nodes: &[u32],
+        set2_nodes: &[u32],
+        max_weapon_set_points: usize,
+        disconnected: Option<&DisconnectedAllocations>,
+    ) -> Result<(), GraphError> {
         for &node_id in shared_nodes
             .iter()
             .chain(set1_nodes)
@@ -530,7 +888,16 @@ impl ArchivedPassiveGraph {
             }
         }
 
-        if !self.is_connected(class_start_node_id, shared_nodes) {
+        let is_connected = |allocated: &[u32]| match disconnected {
+            Some(disconnected) => self.is_connected_with_disconnected(
+                class_start_node_id,
+                allocated,
+                disconnected,
+            ),
+            None => self.is_connected(class_start_node_id, allocated),
+        };
+
+        if !is_connected(shared_nodes) {
             return Err(GraphError::Disconnected {
                 scope: "shared nodes",
             });
@@ -539,7 +906,7 @@ impl ArchivedPassiveGraph {
         let mut set1_union = Vec::with_capacity(shared_nodes.len() + set1_nodes.len());
         set1_union.extend_from_slice(shared_nodes);
         set1_union.extend_from_slice(set1_nodes);
-        if !self.is_connected(class_start_node_id, &set1_union) {
+        if !is_connected(&set1_union) {
             return Err(GraphError::Disconnected {
                 scope: "shared + weapon set 1",
             });
@@ -548,7 +915,7 @@ impl ArchivedPassiveGraph {
         let mut set2_union = Vec::with_capacity(shared_nodes.len() + set2_nodes.len());
         set2_union.extend_from_slice(shared_nodes);
         set2_union.extend_from_slice(set2_nodes);
-        if !self.is_connected(class_start_node_id, &set2_union) {
+        if !is_connected(&set2_union) {
             return Err(GraphError::Disconnected {
                 scope: "shared + weapon set 2",
             });
@@ -598,7 +965,10 @@ impl ArchivedPassiveGraph {
 
 #[cfg(test)]
 mod tests {
-    use super::{GraphError, PassiveGraph, PassiveNode, PassiveNodeType};
+    use super::{
+        DisconnectedAllocations, GraphError, HighwayAttributePool, PassiveGraph, PassiveNode,
+        PassiveNodeType,
+    };
 
     fn node(id: u32, neighbours: &[u32]) -> (PassiveNode, Vec<u32>) {
         (
@@ -612,6 +982,8 @@ mod tests {
                 mod_len: 0,
                 adj_offset: 0,
                 adj_len: 0,
+                x: 0.0,
+                y: 0.0,
             },
             neighbours.to_vec(),
         )
@@ -643,6 +1015,7 @@ mod tests {
             adjacency,
             dense_index,
             classes: Vec::new(),
+            attribute_pool: HighwayAttributePool::default(),
         }
     }
 
@@ -760,5 +1133,73 @@ mod tests {
             .validate_dual_weapon_set(1, &[2], &[999], &[], 24)
             .expect_err("unknown nodes are invalid");
         assert_eq!(error, GraphError::UnknownNode(999));
+    }
+
+    #[test]
+    fn nodes_in_radius_filters_by_euclidean_distance() {
+        let mut g = line_graph();
+        // Set coordinates for nodes 1, 2, 3, 4.
+        for (id, x, y) in [(1, 0.0, 0.0), (2, 30.0, 40.0), (3, 100.0, 0.0), (4, 0.0, 200.0)] {
+            let idx = g.node_index(id).expect("node exists");
+            g.nodes[idx].x = x;
+            g.nodes[idx].y = y;
+        }
+        // Other nodes remain at (0, 0); check radius 50 around node 1 includes 1 and 2 (dist 50), excludes 3 (dist 100) and 4 (dist 200).
+        let in_r50 = g.nodes_in_radius(1, 50.0);
+        assert!(in_r50.contains(&1));
+        assert!(in_r50.contains(&2));
+        assert!(!in_r50.contains(&3));
+        assert!(!in_r50.contains(&4));
+        assert!(g.nodes_in_radius(999, 100.0).is_empty());
+    }
+
+    #[test]
+    fn disconnected_allocations_bypass_connectivity_checks() {
+        let g = line_graph();
+        // Nodes 200 and 300 are disconnected from class start 1.
+        assert!(!g.is_connected(1, &[2, 200]));
+        let disconnected = DisconnectedAllocations {
+            anoints: vec![200],
+            from_nothing: vec![300],
+            controlled_metamorphosis: Vec::new(),
+            megalomaniac: Vec::new(),
+        };
+        assert!(g.is_connected_with_disconnected(1, &[2, 200, 300], &disconnected));
+        g.validate_dual_weapon_set_with_disconnected(1, &[2, 200], &[100], &[300], 24, &disconnected)
+            .expect("anoints and From Nothing pass connectivity");
+    }
+
+    #[test]
+    fn highway_attribute_pool_tracks_flexible_assignments() {
+        use super::AttributeChoice;
+        let mut g = line_graph();
+        for id in [2, 3, 4] {
+            let idx = g.node_index(id).expect("node exists");
+            g.nodes[idx].is_attribute_node = true;
+        }
+        let pool = HighwayAttributePool {
+            available_nodes: vec![2, 3, 4],
+            str_count: 1,
+            dex_count: 1,
+            int_count: 1,
+        };
+        pool.validate(&g).expect("valid attribute pool");
+        assert_eq!(pool.choice_for_node(2), Some(AttributeChoice::Str));
+        assert_eq!(pool.choice_for_node(3), Some(AttributeChoice::Dex));
+        assert_eq!(pool.choice_for_node(4), Some(AttributeChoice::Int));
+
+        let overflow = HighwayAttributePool {
+            available_nodes: vec![2, 3],
+            str_count: 2,
+            dex_count: 1,
+            int_count: 0,
+        };
+        assert!(matches!(
+            overflow.validate(&g),
+            Err(GraphError::AttributePoolOverflow {
+                assigned: 3,
+                available: 2
+            })
+        ));
     }
 }

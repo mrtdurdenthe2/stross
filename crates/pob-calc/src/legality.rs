@@ -1,6 +1,7 @@
 //! Legality checks and keystone downside flags.
 
-use crate::weapon::{EquipmentSet, ItemSlot};
+use crate::input::MAX_CHARMS;
+use crate::weapon::{EquipmentSet, ItemSlot, MAX_CATALYST_QUALITY};
 
 /// Maximum number of violations kept in the allocation-free report.
 pub const MAX_VIOLATIONS: usize = 32;
@@ -73,7 +74,40 @@ pub enum LegalityViolation {
     /// Spirit is over-reserved.
     NegativeUnreservedSpirit {
         /// Unreserved spirit.
-        unreserved: f32,
+        unreserved: f64,
+    },
+    /// More than the allowed number of utility charms are equipped.
+    TooManyCharms {
+        /// Equipped charms.
+        count: u8,
+        /// Maximum allowed charms.
+        max: u8,
+    },
+    /// Jewellery catalyst quality exceeds the 40% cap.
+    CatalystQualityExceeded {
+        /// Slot holding the item.
+        slot: ItemSlot,
+        /// Requested quality.
+        quality: u8,
+        /// Maximum allowed quality.
+        max: u8,
+    },
+    /// Sanctification roll multiplier is outside the legal `[0.80, 1.20]` band.
+    InvalidSanctification {
+        /// Slot holding the item.
+        slot: ItemSlot,
+    },
+    /// Corrupted implicits were attached to a non-corrupted item.
+    CorruptedImplicitWithoutCorruption {
+        /// Slot holding the item.
+        slot: ItemSlot,
+    },
+    /// Highway attribute pool assignments exceed available attribute nodes.
+    AttributePoolOverflow {
+        /// Number of assigned attribute nodes.
+        assigned: u32,
+        /// Number of available attribute nodes.
+        available: u32,
     },
     /// A keystone downside is active.
     KeystoneDownside {
@@ -270,9 +304,9 @@ pub struct ItemRequirement {
 /// Validate attribute requirements against the active stats.
 pub fn validate_attribute_requirements(
     requirements: &[ItemRequirement],
-    strength: f32,
-    dexterity: f32,
-    intelligence: f32,
+    strength: f64,
+    dexterity: f64,
+    intelligence: f64,
     report: &mut LegalityReport,
 ) {
     for requirement in requirements {
@@ -304,9 +338,9 @@ pub fn validate_attribute_requirements(
 pub fn validate_item_requirements(
     equipment: &EquipmentSet,
     level: u32,
-    strength: f32,
-    dexterity: f32,
-    intelligence: f32,
+    strength: f64,
+    dexterity: f64,
+    intelligence: f64,
     report: &mut LegalityReport,
 ) {
     for (slot, item) in equipment.iter() {
@@ -327,15 +361,15 @@ fn check_attribute(
     slot: ItemSlot,
     attribute: u8,
     required: u16,
-    actual: f32,
+    actual: f64,
     report: &mut LegalityReport,
 ) {
-    if required > 0 && actual < f32::from(required) {
+    if required > 0 && actual < f64::from(required) {
         report.push(LegalityViolation::AttributeRequirement {
             slot,
             attribute,
             required,
-            actual: actual as u16,
+            actual: actual.max(0.0) as u16,
         });
     }
 }
@@ -372,9 +406,40 @@ pub fn validate_skills(
 }
 
 /// Validate unreserved spirit.
-pub fn validate_spirit(unreserved: f32, report: &mut LegalityReport) {
+pub fn validate_spirit(unreserved: f64, report: &mut LegalityReport) {
     if unreserved < 0.0 {
         report.push(LegalityViolation::NegativeUnreservedSpirit { unreserved });
+    }
+}
+
+/// Validate utility charm slot count (`<= 6`).
+pub fn validate_charms(charm_count: usize, report: &mut LegalityReport) {
+    if charm_count > MAX_CHARMS {
+        report.push(LegalityViolation::TooManyCharms {
+            count: u8::try_from(charm_count).unwrap_or(u8::MAX),
+            max: MAX_CHARMS as u8,
+        });
+    }
+}
+
+/// Validate 1.0.0 item loadout properties (Catalysts, Sanctification, provenance).
+pub fn validate_item_loadout(equipment: &EquipmentSet, report: &mut LegalityReport) {
+    for (slot, item) in equipment.iter() {
+        if item.catalyst.quality > MAX_CATALYST_QUALITY {
+            report.push(LegalityViolation::CatalystQualityExceeded {
+                slot,
+                quality: item.catalyst.quality,
+                max: MAX_CATALYST_QUALITY,
+            });
+        }
+        if item.sanctification.sanctified
+            && !(0.80..=1.20).contains(&item.sanctification.multiplier)
+        {
+            report.push(LegalityViolation::InvalidSanctification { slot });
+        }
+        if !item.provenance.corrupted && !item.corrupted_implicits.is_empty() {
+            report.push(LegalityViolation::CorruptedImplicitWithoutCorruption { slot });
+        }
     }
 }
 

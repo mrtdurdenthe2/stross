@@ -17,11 +17,15 @@ pub mod stat_ids;
 pub use compiler::{CompileOptions, CompileReport, render_stat_ids, run};
 pub use flags::{KeywordFlags, ModFlags, match_keyword_flags, match_mod_flags};
 pub use graph::{
-    AscendancyInfo, ClassInfo, GraphError, PassiveGraph, PassiveNode, PassiveNodeType,
+    AscendancyInfo, AttributeChoice, ClassInfo, DisconnectedAllocations, GraphError,
+    HighwayAttributePool, PassiveGraph, PassiveNode, PassiveNodeType,
 };
 pub use loader::{LOAD_TIME_BUDGET, LoadError, LoadedIr, deserialize_ir, load_ir, save_ir};
 pub use mod_types::{CompiledMod, ModType, Tag};
-pub use schema::{GameIr, RawIrDump};
+pub use schema::{
+    GameIr, GrantedSkillSource, PatchConstantsIr, RawIrDump,
+    effective_gem_level_for_item_level,
+};
 pub use stat_ids::StatId;
 
 /// Return the crate name. Kept for Phase 0 compatibility.

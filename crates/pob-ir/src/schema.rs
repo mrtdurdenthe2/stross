@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
-use crate::graph::{AscendancyInfo, ClassInfo, PassiveGraph, PassiveNode, PassiveNodeType};
+use crate::graph::{
+    AscendancyInfo, ClassInfo, HighwayAttributePool, PassiveGraph, PassiveNode, PassiveNodeType,
+};
 use crate::mod_types::{CompiledMod, ModType, Tag};
 use crate::stat_ids;
 
@@ -34,6 +36,235 @@ pub struct GameIr {
     pub affixes: Vec<AffixIr>,
     /// Runes and soul cores.
     pub runes: Vec<RuneIr>,
+    /// Patch-volatile numeric constants extracted from PoB2 data.
+    pub patch_constants: PatchConstantsIr,
+}
+
+/// Patch-volatile constants that must come from the compiled IR rather than
+/// being hardcoded in the calculation or simulation crates.
+#[derive(
+    Debug, Clone, Copy, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Serialize,
+    Deserialize,
+)]
+pub struct PatchConstantsIr {
+    /// Probability penalty applied on each non-crit inevitable-crit reroll.
+    pub inevitable_crit_miss_penalty: f64,
+    /// Maximum per-roll critical chance under Bifurcated Critical Hits.
+    pub bifurcated_crit_cap: f64,
+    /// Combo count required by finishers such as Garukhan's Resolve.
+    pub combo_finisher_gate: u32,
+    /// Flat critical chance granted per Critical Weakness stack.
+    pub critical_weakness_flat_crit_per_stack: f64,
+    /// Maximum Critical Weakness stacks.
+    pub critical_weakness_max_stacks: u32,
+    /// Maximum impale stacks.
+    pub impale_max_stacks: u32,
+    /// Fraction of physical damage stored by each impale stack.
+    pub impale_stored_fraction: f64,
+    /// Base arming time for hazards in seconds.
+    pub hazard_base_arming_time_s: f64,
+    /// Boss immobilise consumption multiplier for Freeze and Pin.
+    pub boss_immobilise_consumption_mult: f64,
+    /// Poison damage per second as a fraction of the base hit.
+    pub poison_base_dps_fraction: f64,
+    /// Base poison duration in seconds.
+    pub poison_base_duration_s: f64,
+    /// Bleed damage per second as a fraction of the base hit.
+    pub bleed_base_dps_fraction: f64,
+    /// Base bleed duration in seconds.
+    pub bleed_base_duration_s: f64,
+    /// Weapon-swap animation time in seconds.
+    pub weapon_swap_time_s: f64,
+}
+
+impl Default for PatchConstantsIr {
+    fn default() -> Self {
+        Self {
+            inevitable_crit_miss_penalty: 0.30,
+            bifurcated_crit_cap: 0.50,
+            combo_finisher_gate: 12,
+            critical_weakness_flat_crit_per_stack: 0.5,
+            critical_weakness_max_stacks: 10,
+            impale_max_stacks: 20,
+            impale_stored_fraction: 0.30,
+            hazard_base_arming_time_s: 0.5,
+            boss_immobilise_consumption_mult: 3.0,
+            poison_base_dps_fraction: 0.20,
+            poison_base_duration_s: 2.0,
+            bleed_base_dps_fraction: 0.15,
+            bleed_base_duration_s: 5.0,
+            weapon_swap_time_s: 0.25,
+        }
+    }
+}
+
+impl PatchConstantsIr {
+    /// Build constants from the raw extractor payload, filling any omitted
+    /// values with the documented defaults.
+    #[must_use]
+    pub fn from_raw(raw: &RawPatchConstants) -> Self {
+        let defaults = Self::default();
+        Self {
+            inevitable_crit_miss_penalty: sanitize_float64(
+                raw.inevitable_crit_miss_penalty
+                    .unwrap_or(defaults.inevitable_crit_miss_penalty),
+            ),
+            bifurcated_crit_cap: sanitize_float64(
+                raw.bifurcated_crit_cap
+                    .unwrap_or(defaults.bifurcated_crit_cap),
+            ),
+            combo_finisher_gate: raw.combo_finisher_gate.unwrap_or(defaults.combo_finisher_gate),
+            critical_weakness_flat_crit_per_stack: sanitize_float64(
+                raw.critical_weakness_flat_crit_per_stack
+                    .unwrap_or(defaults.critical_weakness_flat_crit_per_stack),
+            ),
+            critical_weakness_max_stacks: raw
+                .critical_weakness_max_stacks
+                .unwrap_or(defaults.critical_weakness_max_stacks),
+            impale_max_stacks: raw.impale_max_stacks.unwrap_or(defaults.impale_max_stacks),
+            impale_stored_fraction: sanitize_float64(
+                raw.impale_stored_fraction
+                    .unwrap_or(defaults.impale_stored_fraction),
+            ),
+            hazard_base_arming_time_s: sanitize_float64(
+                raw.hazard_base_arming_time_s
+                    .unwrap_or(defaults.hazard_base_arming_time_s),
+            ),
+            boss_immobilise_consumption_mult: sanitize_float64(
+                raw.boss_immobilise_consumption_mult
+                    .unwrap_or(defaults.boss_immobilise_consumption_mult),
+            ),
+            poison_base_dps_fraction: sanitize_float64(
+                raw.poison_base_dps_fraction
+                    .unwrap_or(defaults.poison_base_dps_fraction),
+            ),
+            poison_base_duration_s: sanitize_float64(
+                raw.poison_base_duration_s
+                    .unwrap_or(defaults.poison_base_duration_s),
+            ),
+            bleed_base_dps_fraction: sanitize_float64(
+                raw.bleed_base_dps_fraction
+                    .unwrap_or(defaults.bleed_base_dps_fraction),
+            ),
+            bleed_base_duration_s: sanitize_float64(
+                raw.bleed_base_duration_s
+                    .unwrap_or(defaults.bleed_base_duration_s),
+            ),
+            weapon_swap_time_s: sanitize_float64(
+                raw.weapon_swap_time_s
+                    .unwrap_or(defaults.weapon_swap_time_s),
+            ),
+        }
+    }
+}
+
+/// Raw optional patch constants emitted by `extract_ir.lua`.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(default)]
+pub struct RawPatchConstants {
+    /// See [`PatchConstantsIr::inevitable_crit_miss_penalty`].
+    pub inevitable_crit_miss_penalty: Option<f64>,
+    /// See [`PatchConstantsIr::bifurcated_crit_cap`].
+    pub bifurcated_crit_cap: Option<f64>,
+    /// See [`PatchConstantsIr::combo_finisher_gate`].
+    pub combo_finisher_gate: Option<u32>,
+    /// See [`PatchConstantsIr::critical_weakness_flat_crit_per_stack`].
+    pub critical_weakness_flat_crit_per_stack: Option<f64>,
+    /// See [`PatchConstantsIr::critical_weakness_max_stacks`].
+    pub critical_weakness_max_stacks: Option<u32>,
+    /// See [`PatchConstantsIr::impale_max_stacks`].
+    pub impale_max_stacks: Option<u32>,
+    /// See [`PatchConstantsIr::impale_stored_fraction`].
+    pub impale_stored_fraction: Option<f64>,
+    /// See [`PatchConstantsIr::hazard_base_arming_time_s`].
+    pub hazard_base_arming_time_s: Option<f64>,
+    /// See [`PatchConstantsIr::boss_immobilise_consumption_mult`].
+    pub boss_immobilise_consumption_mult: Option<f64>,
+    /// See [`PatchConstantsIr::poison_base_dps_fraction`].
+    pub poison_base_dps_fraction: Option<f64>,
+    /// See [`PatchConstantsIr::poison_base_duration_s`].
+    pub poison_base_duration_s: Option<f64>,
+    /// See [`PatchConstantsIr::bleed_base_dps_fraction`].
+    pub bleed_base_dps_fraction: Option<f64>,
+    /// See [`PatchConstantsIr::bleed_base_duration_s`].
+    pub bleed_base_duration_s: Option<f64>,
+    /// See [`PatchConstantsIr::weapon_swap_time_s`].
+    pub weapon_swap_time_s: Option<f64>,
+}
+
+/// Where a granted skill comes from.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    Serialize,
+    Deserialize,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
+pub enum GrantedSkillSource {
+    /// A normal uncut gem whose level is chosen directly.
+    #[default]
+    UncutGem,
+    /// A skill granted by an item, scaled by the item level.
+    ItemGranted {
+        /// Item level of the granting item.
+        item_level: u32,
+    },
+    /// A skill granted by an ascendancy.
+    AscendancyGranted,
+}
+
+/// Convert an item level into the effective gem level of an item-granted
+/// skill using PoE 2's uncut-gem item-level tiers.
+#[must_use]
+pub fn effective_gem_level_for_item_level(item_level: u32) -> u16 {
+    const TIERS: &[(u32, u16)] = &[
+        (1, 1),
+        (5, 2),
+        (11, 3),
+        (18, 4),
+        (26, 5),
+        (34, 6),
+        (42, 7),
+        (50, 8),
+        (58, 9),
+        (66, 10),
+        (72, 11),
+        (76, 12),
+        (79, 13),
+        (82, 14),
+        (85, 15),
+        (88, 16),
+        (91, 17),
+        (94, 18),
+        (97, 19),
+        (100, 20),
+    ];
+    let mut level = 1;
+    for &(minimum_item_level, gem_level) in TIERS {
+        if item_level >= minimum_item_level {
+            level = gem_level;
+        } else {
+            break;
+        }
+    }
+    level
+}
+
+impl GrantedSkillSource {
+    /// Effective gem level for this source.
+    #[must_use]
+    pub fn effective_level(self, requested_level: u16) -> u16 {
+        match self {
+            Self::ItemGranted { item_level } => effective_gem_level_for_item_level(item_level),
+            Self::UncutGem | Self::AscendancyGranted => requested_level,
+        }
+    }
 }
 
 /// A skill gem and its stat sets.
@@ -245,6 +476,10 @@ pub struct RuneIr {
     pub mod_offset: u32,
     /// Number of mods in `GameIr::mods`.
     pub mod_len: u16,
+    /// Start index of bonded mods in `GameIr::mods`.
+    pub bonded_mod_offset: u32,
+    /// Number of bonded mods in `GameIr::mods`.
+    pub bonded_mod_len: u16,
 }
 
 /// Counts produced while compiling a [`RawIrDump`].
@@ -339,6 +574,7 @@ impl GameIr {
             uniques,
             affixes,
             runes,
+            patch_constants: PatchConstantsIr::from_raw(&raw.patch_constants),
         };
         (ir, stats)
     }
@@ -621,6 +857,8 @@ fn compile_passive_graph(
             mod_len,
             adj_offset,
             adj_len,
+            x: sanitize_float(raw_node.x),
+            y: sanitize_float(raw_node.y),
         });
     }
 
@@ -635,11 +873,22 @@ fn compile_passive_graph(
         .collect();
     dense_index.sort_unstable_by_key(|entry| entry.0);
 
+    let attribute_pool = HighwayAttributePool {
+        available_nodes: raw
+            .nodes
+            .iter()
+            .filter(|node| node.is_attribute_node)
+            .map(|node| node.id)
+            .collect(),
+        ..HighwayAttributePool::default()
+    };
+
     PassiveGraph {
         nodes,
         adjacency,
         dense_index,
         classes,
+        attribute_pool,
     }
 }
 
@@ -831,11 +1080,15 @@ fn compile_runes(
         .map(|rune| {
             let (mod_offset, mod_len) =
                 compile_mods(&rune.mods, stat_lookup, tag_lookup, mods, tags);
+            let (bonded_mod_offset, bonded_mod_len) =
+                compile_mods(&rune.bonded_mods, stat_lookup, tag_lookup, mods, tags);
             RuneIr {
                 name: rune.name.clone(),
                 slot_type: rune.slot_type.clone(),
                 mod_offset,
                 mod_len,
+                bonded_mod_offset,
+                bonded_mod_len,
             }
         })
         .collect()
@@ -881,6 +1134,9 @@ fn visit_mods(raw: &RawIrDump, visitor: &mut impl FnMut(&RawMod)) {
         for raw_mod in &rune.mods {
             visitor(raw_mod);
         }
+        for raw_mod in &rune.bonded_mods {
+            visitor(raw_mod);
+        }
     }
 }
 
@@ -912,6 +1168,8 @@ pub struct RawIrDump {
     pub affixes: Vec<RawAffix>,
     /// Runes and soul cores.
     pub runes: Vec<RawRune>,
+    /// Patch-volatile constants.
+    pub patch_constants: RawPatchConstants,
     /// Lines or tags the extractor could not represent.
     pub unparsed: Vec<RawUnparsed>,
 }
@@ -963,6 +1221,10 @@ pub struct RawNode {
     pub ascendancy_name: Option<String>,
     /// Whether this is an attribute node.
     pub is_attribute_node: bool,
+    /// Horizontal tree coordinate.
+    pub x: f32,
+    /// Vertical tree coordinate.
+    pub y: f32,
     /// Symmetric neighbour ids.
     pub neighbors: Vec<u32>,
     /// Parsed mods.
@@ -1171,6 +1433,8 @@ pub struct RawRune {
     pub slot_type: String,
     /// Mods.
     pub mods: Vec<RawMod>,
+    /// Mods unlocked when the rune is bonded.
+    pub bonded_mods: Vec<RawMod>,
 }
 
 /// A raw parsed modifier.
@@ -1495,8 +1759,58 @@ mod tests {
                 value: f32::NAN,
                 ..super::RawMod::default()
             }],
+            bonded_mods: Vec::new(),
         });
         let ir = GameIr::compile(&raw);
         assert_eq!(ir.mods[0].value, 0.0);
+    }
+
+    #[test]
+    fn granted_skill_source_resolves_item_level_tiers() {
+        use super::{GrantedSkillSource, effective_gem_level_for_item_level};
+
+        assert_eq!(effective_gem_level_for_item_level(1), 1);
+        assert_eq!(effective_gem_level_for_item_level(10), 2);
+        assert_eq!(effective_gem_level_for_item_level(50), 8);
+        assert_eq!(effective_gem_level_for_item_level(82), 14);
+        assert_eq!(effective_gem_level_for_item_level(100), 20);
+        assert_eq!(GrantedSkillSource::UncutGem.effective_level(17), 17);
+        assert_eq!(GrantedSkillSource::AscendancyGranted.effective_level(12), 12);
+        assert_eq!(
+            GrantedSkillSource::ItemGranted { item_level: 85 }.effective_level(1),
+            15
+        );
+    }
+
+    #[test]
+    fn patch_constants_and_bonded_runes_compile() {
+        let mut raw = RawIrDump::default();
+        raw.patch_constants.poison_base_duration_s = Some(2.5);
+        raw.patch_constants.impale_max_stacks = Some(15);
+        raw.runes.push(super::RawRune {
+            name: String::from("Fire Rune"),
+            slot_type: String::from("weapon"),
+            mods: vec![super::RawMod {
+                name: String::from("FireMin"),
+                mod_type: String::from("BASE"),
+                value: 7.0,
+                ..super::RawMod::default()
+            }],
+            bonded_mods: vec![super::RawMod {
+                name: String::from("Life"),
+                mod_type: String::from("BASE"),
+                value: 20.0,
+                ..super::RawMod::default()
+            }],
+        });
+        let ir = GameIr::compile(&raw);
+        assert_eq!(ir.patch_constants.poison_base_duration_s, 2.5);
+        assert_eq!(ir.patch_constants.impale_max_stacks, 15);
+        assert_eq!(ir.runes.len(), 1);
+        assert_eq!(ir.runes[0].mod_len, 1);
+        assert_eq!(ir.runes[0].bonded_mod_len, 1);
+        let bonded = ir.mods[ir.runes[0].bonded_mod_offset as usize];
+        assert_eq!(ir.stat_name(bonded.stat), "Life");
+        assert_eq!(bonded.value, 20.0);
     }
 }

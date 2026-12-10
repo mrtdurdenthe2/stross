@@ -1,6 +1,11 @@
 //! Owned calculator input model.
 
+use pob_ir::{CompiledMod, DisconnectedAllocations, GrantedSkillSource, HighwayAttributePool};
+
 use crate::weapon::{DualWieldMode, EquipmentSet};
+
+/// Maximum number of equipped utility charms in PoE 2.
+pub const MAX_CHARMS: usize = 6;
 
 /// Enemy configuration defaults mirroring PoB2's level 82 boss baseline.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -93,7 +98,7 @@ impl SupportGemInput {
 pub struct ActiveSkillInput {
     /// Skill id or display name looked up in the IR.
     pub skill_id: String,
-    /// Gem level.
+    /// Gem level (used directly for uncut and ascendancy-granted skills).
     pub level: u16,
     /// Gem quality.
     pub quality: u8,
@@ -101,6 +106,8 @@ pub struct ActiveSkillInput {
     pub stat_set_idx: usize,
     /// Dual-wield strike mode.
     pub dual_wield_mode: DualWieldMode,
+    /// Where the skill is granted from (uncut gem, item-granted, or ascendancy).
+    pub source: GrantedSkillSource,
     /// Enabled supports.
     pub supports: Vec<SupportGemInput>,
 }
@@ -115,8 +122,22 @@ impl ActiveSkillInput {
             quality: 0,
             stat_set_idx: 0,
             dual_wield_mode: DualWieldMode::Alternating,
+            source: GrantedSkillSource::UncutGem,
             supports: Vec::new(),
         }
+    }
+
+    /// Return the effective gem level after resolving [`Self::source`].
+    #[must_use]
+    pub fn effective_level(&self) -> u16 {
+        self.source.effective_level(self.level)
+    }
+
+    /// Set the granted skill source.
+    #[must_use]
+    pub fn with_source(mut self, source: GrantedSkillSource) -> Self {
+        self.source = source;
+        self
     }
 
     /// Add a support gem.
@@ -125,6 +146,79 @@ impl ActiveSkillInput {
         self.supports.push(support);
         self
     }
+}
+
+/// An equipped utility charm (up to [`MAX_CHARMS`] slots).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CharmInput {
+    /// Charm base or unique name.
+    pub name: String,
+    /// Whether the charm's active effect is enabled during evaluation.
+    pub active: bool,
+    /// Modifiers granted while the charm is active.
+    pub mods: Vec<CompiledMod>,
+    /// Charges consumed per trigger.
+    pub charges_used: u16,
+    /// Maximum charge capacity.
+    pub max_charges: u16,
+    /// Base duration in seconds.
+    pub duration_s: f64,
+}
+
+/// Kind of PoE 2 flask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FlaskKind {
+    /// Life recovery flask.
+    #[default]
+    Life,
+    /// Mana recovery flask.
+    Mana,
+}
+
+/// An equipped Life or Mana flask.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FlaskInput {
+    /// Flask name.
+    pub name: String,
+    /// Life or Mana flask.
+    pub kind: FlaskKind,
+    /// Whether the flask effect is active during evaluation.
+    pub active: bool,
+    /// Total life or mana recovered over the duration.
+    pub recovery_amount: f64,
+    /// Duration in seconds.
+    pub duration_s: f64,
+    /// Fraction of recovery applied immediately (0.0..=1.0).
+    pub instant_fraction: f64,
+    /// Additional modifiers granted while active.
+    pub mods: Vec<CompiledMod>,
+}
+
+impl FlaskInput {
+    /// Sustained recovery per second contributed while this flask is active.
+    #[must_use]
+    pub fn recovery_per_sec(&self) -> f64 {
+        if !self.active || self.recovery_amount <= 0.0 {
+            return 0.0;
+        }
+        let duration = self.duration_s.max(0.1);
+        self.recovery_amount / duration
+    }
+}
+
+/// A persistent Spirit-reserving buff/aura bound to weapon set 1, 2, or both.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PersistentSpiritSkill {
+    /// Skill id or label.
+    pub skill_id: String,
+    /// Spirit reserved while active.
+    pub spirit_cost: f64,
+    /// Whether this persistent skill is enabled in weapon set 1.
+    pub active_in_ws1: bool,
+    /// Whether this persistent skill is enabled in weapon set 2.
+    pub active_in_ws2: bool,
+    /// Modifiers granted while enabled in the active weapon set.
+    pub mods: Vec<CompiledMod>,
 }
 
 /// Campaign quest rewards applied to the character.
@@ -212,10 +306,20 @@ pub struct CalcBuildInput {
     pub weapon_set1_nodes: Vec<u32>,
     /// Passive nodes only active with weapon set 2.
     pub weapon_set2_nodes: Vec<u32>,
+    /// Flexible `+5 STR/DEX/INT` highway attribute node assignments.
+    pub attribute_pool: HighwayAttributePool,
+    /// Disconnected allocations (anoints, From Nothing, Controlled Metamorphosis, Megalomaniac).
+    pub disconnected_allocations: DisconnectedAllocations,
     /// Active weapon set (1 or 2).
     pub active_weapon_set: u8,
     /// Equipped items.
     pub items: EquipmentSet,
+    /// Equipped utility charms (at most [`MAX_CHARMS`]).
+    pub charms: Vec<CharmInput>,
+    /// Equipped life/mana flasks.
+    pub flasks: Vec<FlaskInput>,
+    /// Persistent Spirit-reserving skills across weapon sets 1 and 2.
+    pub persistent_spirit_skills: Vec<PersistentSpiritSkill>,
     /// Main skill.
     pub main_skill: ActiveSkillInput,
     /// Enemy configuration.
