@@ -91,6 +91,8 @@ pub const DESPAIR_CHAOS_RES_REDUCTION: f64 = 15.0;
 struct PendingHit {
     skill_index: usize,
     land_s: f64,
+    /// Fraction of the cast interval that lies inside the fight horizon.
+    credit: f64,
 }
 
 /// One stored Impale application.
@@ -374,6 +376,7 @@ impl BossSimulator {
             self.pending_hits.push(PendingHit {
                 skill_index: index,
                 land_s: now_s + setup_delay,
+                credit: 1.0,
             });
             if self.meta_energy + TIME_EPS < META_ENERGY_TRIGGER_THRESHOLD {
                 break;
@@ -594,9 +597,15 @@ impl BossSimulator {
         self.skills[index].next_ready_s = now_s + swap_delay + interval;
         self.busy_until_s = now_s + swap_delay + aps_interval.clamp(0.01, 1.0);
 
+        // Do not credit a full cast interval when it extends past the fight
+        // horizon: a cast started at t=0.95T still occupies time after T, so
+        // only the fraction inside the window counts. Without this the
+        // start-inclusive schedule grants a free extra cast over short windows.
+        let credit = ((self.config.duration_s - now_s) / interval).clamp(0.0, 1.0);
         self.pending_hits.push(PendingHit {
             skill_index: index,
             land_s: now_s + swap_delay + spec.setup_delay_s.max(0.0),
+            credit,
         });
         true
     }
@@ -608,7 +617,7 @@ impl BossSimulator {
                 // Hits that would land during a phase pause are lost; DoTs and
                 // cooldowns still tick, but the player cannot deal hit damage.
                 if !is_downtime {
-                    self.apply_hit(hit.skill_index, now_s);
+                    self.apply_hit(hit.skill_index, now_s, hit.credit);
                 }
             } else {
                 self.pending_hits.push(hit);
@@ -616,7 +625,7 @@ impl BossSimulator {
         }
     }
 
-    fn apply_hit(&mut self, index: usize, now_s: f64) {
+    fn apply_hit(&mut self, index: usize, now_s: f64, credit: f64) {
         let spec = self.skills[index].spec.clone();
         let produces = self.skills[index].produces.clone();
         let consumes = self.skills[index].consumes.clone();
@@ -642,7 +651,7 @@ impl BossSimulator {
 
         let overlap = self.effective_overlap(&spec);
         for _ in 0..overlap {
-            self.apply_single_hit(&spec, &produces, &consumes, now_s);
+            self.apply_single_hit(&spec, &produces, &consumes, now_s, credit);
         }
     }
 
@@ -652,6 +661,7 @@ impl BossSimulator {
         produces: &[CombatResource],
         consumes: &[CombatResource],
         now_s: f64,
+        credit: f64,
     ) {
         if self.next_unit() >= spec.hit_chance.clamp(0.0, 1.0) {
             return;
@@ -801,6 +811,7 @@ impl BossSimulator {
             self.mark_debuff("Impale");
         }
 
+        let hit_damage = hit_damage * credit;
         self.report.hit_damage_total += hit_damage;
         self.report.total_damage += hit_damage;
 

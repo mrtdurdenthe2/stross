@@ -641,6 +641,24 @@ fn route(item: &mut ParsedItem, category: Category, mods: Vec<CompiledMod>) {
     }
 }
 
+/// Parse combined defence lines (`X% increased [Global] Armour, Evasion and
+/// Energy Shield`). PoB2 emits these as independent global modifiers.
+fn parse_combined_defence_line(ir: &GameIr, line: &str) -> Option<Vec<CompiledMod>> {
+    let (value, rest) = leading_number(line)?;
+    let rest = rest.trim().strip_prefix("% increased ")?;
+    // The plain `Armour, Evasion and Energy Shield` line stays item-local on
+    // armour (PoB's per-slot accumulation); only the explicit Global wording
+    // bypasses the slot.
+    if rest.trim() != "Global Armour, Evasion and Energy Shield" {
+        return None;
+    }
+    let mods = ["Armour", "Evasion", "EnergyShield"]
+        .into_iter()
+        .filter_map(|stat| cmod(ir, stat, ModType::Inc, value, ModFlags::empty(), 0))
+        .collect::<Vec<_>>();
+    (mods.len() == 3).then_some(mods)
+}
+
 fn is_numeric_header(line: &str) -> bool {
     line.split(':')
         .nth(1)
@@ -696,6 +714,9 @@ fn parse_item_text(
     let mut flask_charges_per_s = 0.0_f64;
     let mut corrupted = false;
     let mut collected: Vec<CompiledMod> = Vec::new();
+    // Combined defence lines are global modifiers in PoB2 even on armour
+    // pieces, unlike single-stat local defences.
+    let mut global_defence_mods: Vec<CompiledMod> = Vec::new();
 
     for line in &lines {
         if *line == "--------" || line.starts_with("Unique ID:") || line.starts_with("Item Level:")
@@ -810,6 +831,10 @@ fn parse_item_text(
             if rest.is_empty() {
                 continue;
             }
+            if let Some(mods) = parse_combined_defence_line(ir, rest) {
+                global_defence_mods.extend(mods);
+                continue;
+            }
             match parse_mod_line(ir, rest) {
                 Some(mods) => collected.extend(mods),
                 None => report.unparsed_lines.push((*line).to_string()),
@@ -841,6 +866,10 @@ fn parse_item_text(
             || line.starts_with("Your ")
             || line.starts_with("When you ")
         {
+            continue;
+        }
+        if let Some(mods) = parse_combined_defence_line(ir, line) {
+            global_defence_mods.extend(mods);
             continue;
         }
         match parse_mod_line(ir, line) {
@@ -904,6 +933,7 @@ fn parse_item_text(
     } else {
         route(&mut item, category, collected);
     }
+    item.global_mods.extend(global_defence_mods);
 
     TextItem {
         item,
