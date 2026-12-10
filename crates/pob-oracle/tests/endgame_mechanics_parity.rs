@@ -132,6 +132,7 @@ fn build_spec(
         attribute_dex_nodes: Vec::new(),
         attribute_int_nodes: Vec::new(),
         items,
+        jewel_sockets: Vec::new(),
         skill_groups,
         config,
     }

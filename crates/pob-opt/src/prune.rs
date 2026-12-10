@@ -500,9 +500,11 @@ fn score_support_mods(ir: &GameIr, mods: &[CompiledMod], niche: &NicheKey) -> f6
     total
 }
 
+type SigModKey = (u16, u8, u64, u64, u16);
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct AffixSignature {
-    mods: Vec<(u16, u8, u64, u64)>,
+    mods: Vec<SigModKey>,
 }
 
 struct AffixEntry {
@@ -511,16 +513,27 @@ struct AffixEntry {
     vals: Vec<f32>,
 }
 
-type AffixGroupMap<'a> = FxHashMap<(&'a str, &'a str), Vec<AffixEntry>>;
+type AffixGroupMap<'a> = FxHashMap<(&'a str, &'a str, String), Vec<AffixEntry>>;
 
 fn affix_signature(ir: &GameIr, affix: &AffixIr) -> Option<(AffixSignature, Vec<f32>)> {
     let mods = slice_mods(ir, affix.mod_offset, affix.mod_len);
     if mods.is_empty() {
         return None;
     }
-    let mut pairs: Vec<((u16, u8, u64, u64), f32)> = mods
+    let mut pairs: Vec<(SigModKey, f32)> = mods
         .iter()
-        .map(|m| ((m.stat, m.mod_type as u8, m.flags, m.keyword_flags), m.value))
+        .map(|m| {
+            (
+                (
+                    m.stat,
+                    m.mod_type as u8,
+                    m.flags,
+                    m.keyword_flags,
+                    m.tag_len,
+                ),
+                m.value,
+            )
+        })
         .collect();
     pairs.sort_by_key(|(key, _)| *key);
     let (sig_mods, values): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
@@ -547,8 +560,18 @@ pub(crate) fn prune_affixes(ir: &GameIr, niche: &NicheKey, budget: &StageBudget)
         if affix.group.is_empty() {
             ungrouped.push(idx);
         } else if let Some((sig, vals)) = affix_signature(ir, affix) {
+            // Dominance must stay weight-key aware: a high-level tier legal
+            // on one slot family (e.g. belt-only) must not prune the general
+            // tier other slots still need.
+            let mut keys = affix.weight_keys.clone();
+            keys.sort_unstable();
+            keys.dedup();
             grouped
-                .entry((affix.affix_type.as_str(), affix.group.as_str()))
+                .entry((
+                    affix.affix_type.as_str(),
+                    affix.group.as_str(),
+                    keys.join(","),
+                ))
                 .or_default()
                 .push(AffixEntry { idx, sig, vals });
         } else {
@@ -621,7 +644,7 @@ fn score_unique(ir: &GameIr, unique: &UniqueItemIr, niche: &NicheKey) -> f64 {
     score.max(0.0)
 }
 
-fn score_affix_relevance(ir: &GameIr, mods: &[CompiledMod], niche: &NicheKey) -> f64 {
+pub(crate) fn score_affix_relevance(ir: &GameIr, mods: &[CompiledMod], niche: &NicheKey) -> f64 {
     let mut score = score_mod_slice(ir, mods, niche);
     for compiled in mods {
         let stat = ir.stat_name(compiled.stat);
@@ -723,8 +746,13 @@ fn score_mod_slice(ir: &GameIr, mods: &[CompiledMod], niche: &NicheKey) -> f64 {
     total
 }
 
-fn stat_relevance_weight(stat_id: StatId, stat_lower: &str, niche: &NicheKey) -> f64 {
+pub(crate) fn stat_relevance_weight(stat_id: StatId, stat_lower: &str, niche: &NicheKey) -> f64 {
     let mut weight = 0.0_f64;
+    // Flask-consuming skills (Concoctions) must invest in flask-charge
+    // generation to stay legal under the flask-sustain feasibility gate.
+    if niche.main_skill.contains("Concoction") && stat_lower.contains("flaskcharge") {
+        weight += 2.5;
+    }
     let is_gain_as = is_damage_gain_as_stat(stat_lower);
     let is_offensive_damage = (stat_lower == "damage"
         || stat_lower.ends_with("damage")

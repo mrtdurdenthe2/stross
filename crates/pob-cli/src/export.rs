@@ -285,6 +285,21 @@ pub fn export_candidate_to_pob(
     calc_input.quest_rewards = QuestRewards::campaign();
     calc_input.enemy_config = candidate.calc_input.enemy_config;
     calc_input.items = parsed_equipment;
+    calc_input.jewels = candidate.calc_input.jewels.clone();
+    calc_input.flasks = candidate
+        .calc_input
+        .flasks
+        .iter()
+        .filter(|f| f.active)
+        .cloned()
+        .collect();
+    calc_input.charms = candidate
+        .calc_input
+        .charms
+        .iter()
+        .filter(|c| c.active)
+        .cloned()
+        .collect();
 
     let mut active_skill = ActiveSkillInput::new(&skill_id, gem_level);
     active_skill.quality = main_quality;
@@ -419,6 +434,7 @@ pub fn export_candidate_to_pob(
         attribute_dex_nodes: dex_nodes.into_iter().map(u64::from).collect(),
         attribute_int_nodes: int_nodes.into_iter().map(u64::from).collect(),
         items: item_specs,
+        jewel_sockets: Vec::new(),
         skill_groups,
         // Clean baseline enemy configuration; earned buffs emitted below only when produced.
         config: vec![
@@ -426,6 +442,113 @@ pub fn export_candidate_to_pob(
             ConfigInput::string("enemyIsBoss", "Pinnacle"),
         ],
     };
+
+    // Socketed jewels: render each jewel's global mods as a rare jewel item
+    // and map it to its tree socket node in `<Sockets>`.
+    if !candidate.calc_input.jewels.is_empty() {
+        let allocated: std::collections::HashSet<u32> = spec
+            .passive_nodes
+            .iter()
+            .chain(spec.ascendancy_nodes.iter())
+            .filter_map(|&n| u32::try_from(n).ok())
+            .collect();
+        let first_jewel_id = spec.items.iter().map(|i| i.id).max().unwrap_or(0) + 1;
+        for (offset, jewel) in candidate
+            .calc_input
+            .jewels
+            .iter()
+            .filter(|j| allocated.contains(&j.node_id))
+            .enumerate()
+        {
+            let next_jewel_id = first_jewel_id + u32::try_from(offset).unwrap_or(u32::MAX);
+            let mut tmp = ParsedItem::new(&jewel.base_name);
+            tmp.global_mods = jewel.mods.clone();
+            let lines = enforce_affix_limits(translate_item_mods(
+                ir,
+                Some(&tmp),
+                ItemCategory::Jewellery,
+            ));
+            let mod_texts: Vec<String> = lines.iter().map(|l| l.text.clone()).collect();
+            let raw = format_item_text(
+                &jewel.name,
+                &jewel.base_name,
+                level,
+                "",
+                0,
+                &[],
+                &[],
+                &mod_texts,
+            );
+            spec.items.push(ItemSpec {
+                id: next_jewel_id,
+                raw,
+                slot: None,
+            });
+            spec.jewel_sockets.push(pob_oracle::JewelSocketSpec {
+                item_id: next_jewel_id,
+                node_id: u64::from(jewel.node_id),
+            });
+        }
+    }
+
+    // Flasks & charms: render equipped flask/charm items so the exported
+    // build carries the same flask economy and charm mods the optimizer
+    // evaluated (previously dropped from both the XML and the paired input).
+    {
+        let mut next_id = spec.items.iter().map(|i| i.id).max().unwrap_or(0) + 1;
+        for (idx, flask) in candidate
+            .calc_input
+            .flasks
+            .iter()
+            .filter(|f| f.active)
+            .enumerate()
+        {
+            let mut tmp = ParsedItem::new(&flask.name);
+            tmp.global_mods = flask.mods.clone();
+            let lines = enforce_affix_limits(translate_item_mods(
+                ir,
+                Some(&tmp),
+                ItemCategory::Jewellery,
+            ));
+            let mut mod_texts: Vec<String> = lines.iter().map(|l| l.text.clone()).collect();
+            if flask.charges_per_s > 0.0 {
+                mod_texts.push(format!(
+                    "Gains {} Charges per Second",
+                    flask.charges_per_s
+                ));
+            }
+            let raw = format_item_text(&flask.name, &flask.name, level, "", 20, &[], &[], &mod_texts);
+            spec.items.push(ItemSpec {
+                id: next_id,
+                raw,
+                slot: Some(format!("Flask {}", idx + 1)),
+            });
+            next_id += 1;
+        }
+        for (idx, charm) in candidate
+            .calc_input
+            .charms
+            .iter()
+            .filter(|c| c.active)
+            .enumerate()
+        {
+            let mut tmp = ParsedItem::new(&charm.name);
+            tmp.global_mods = charm.mods.clone();
+            let lines = enforce_affix_limits(translate_item_mods(
+                ir,
+                Some(&tmp),
+                ItemCategory::Jewellery,
+            ));
+            let mod_texts: Vec<String> = lines.iter().map(|l| l.text.clone()).collect();
+            let raw = format_item_text(&charm.name, &charm.name, level, "", 20, &[], &[], &mod_texts);
+            spec.items.push(ItemSpec {
+                id: next_id,
+                raw,
+                slot: Some(format!("Charm {}", idx + 1)),
+            });
+            next_id += 1;
+        }
+    }
 
     // Non-default engagement distance (e.g. 4.5m for bow builds) must be emitted
     // explicitly or PoB2 would evaluate distance-ramp mods at its 2m default.
@@ -563,23 +686,36 @@ pub(crate) fn detect_earned_producers(ir: &GameIr, spec: &BuildSpec) -> EarnedPr
     let mut wind_dancer = false;
     let mut has_resonance = false;
     // Combat Frenzy only earns charges on an actual Freeze/Electrocute/Pin.
+    // Capability is post-support: a group whose supports block the ailment
+    // (e.g. Elemental Focus -> CannotFreeze) never triggers it, even when
+    // gear grants the chance.
     let mut combat_frenzy = false;
-    let mut ailment_trigger = {
-        let item_text = spec
-            .items
-            .iter()
-            .map(|i| i.raw.to_ascii_lowercase())
-            .collect::<Vec<_>>()
-            .join("\n");
-        ["chance to freeze", "chance to electrocute", "chance to pin"]
-            .iter()
-            .any(|needle| item_text.contains(needle))
-    };
+    let item_text_lower = spec
+        .items
+        .iter()
+        .map(|i| i.raw.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let gear_pin_chance = item_text_lower.contains("chance to pin");
+    let mut tree_pin = false;
+    let mut group_can_freeze = false;
+    let mut group_can_electrocute = false;
+    let mut group_can_pin = false;
+    let mut group_can_deal_phys = false;
 
     for group in &spec.skill_groups {
         if !group.enabled {
             continue;
         }
+        let mut g_cannot_freeze = false;
+        let mut g_cannot_electrocute = false;
+        let mut g_cannot_pin = false;
+        let mut g_cold = false;
+        let mut g_lightning = false;
+        let mut g_phys = false;
+        let mut g_freeze_trigger = false;
+        let mut g_electrocute_trigger = false;
+        let mut g_pin_trigger = false;
         for gem in &group.gems {
             if !gem.enabled {
                 continue;
@@ -595,30 +731,54 @@ pub(crate) fn detect_earned_producers(ir: &GameIr, spec: &BuildSpec) -> EarnedPr
                 wind_dancer = true;
             }
 
-            if skill_ir.is_some_and(|s| {
-                let ranges = std::iter::once((s.mod_offset, s.mod_len)).chain(
-                    s.stat_sets
+            if let Some(s) = skill_ir {
+                let mut ranges: Vec<(u32, u16)> = vec![(s.mod_offset, s.mod_len)];
+                for ss in &s.stat_sets {
+                    ranges.push((ss.mod_offset, ss.mod_len));
+                    if let Some(level) = ss
+                        .levels
                         .iter()
-                        .map(|ss| (ss.mod_offset, ss.mod_len)),
-                );
-                ranges.into_iter().any(|(offset, len)| {
+                        .find(|l| u32::from(l.level) == gem.level)
+                    {
+                        ranges.push((level.mod_offset, level.mod_len));
+                        if level.flat_cold_max > 0.0 {
+                            g_cold = true;
+                        }
+                        if level.flat_lightning_max > 0.0 {
+                            g_lightning = true;
+                        }
+                        if level.flat_phys_max > 0.0 {
+                            g_phys = true;
+                        }
+                    }
+                }
+                for (offset, len) in ranges {
                     let start = offset as usize;
-                    ir.mods
+                    for m in ir
+                        .mods
                         .get(start..start.saturating_add(len as usize))
-                        .is_some_and(|mods| {
-                            mods.iter().any(|m| {
-                                m.value > 0.0
-                                    && matches!(
-                                        m.stat_id(),
-                                        StatId::FreezeChance
-                                            | StatId::ElectrocuteBuildup
-                                            | StatId::AggravateBleedingOnPinChance
-                                    )
-                            })
-                        })
-                })
-            }) {
-                ailment_trigger = true;
+                        .unwrap_or(&[])
+                    {
+                        match m.stat_id() {
+                            StatId::CannotFreeze | StatId::ColdCannotFreeze => {
+                                g_cannot_freeze = true;
+                            }
+                            StatId::CannotElectrocute => g_cannot_electrocute = true,
+                            StatId::CannotPin => g_cannot_pin = true,
+                            StatId::ColdMin | StatId::ColdMax => g_cold = true,
+                            StatId::LightningMin | StatId::LightningMax => g_lightning = true,
+                            StatId::PhysicalMin | StatId::PhysicalMax => g_phys = true,
+                            StatId::FreezeChance if m.value > 0.0 => g_freeze_trigger = true,
+                            StatId::ElectrocuteBuildup if m.value > 0.0 => {
+                                g_electrocute_trigger = true;
+                            }
+                            StatId::AggravateBleedingOnPinChance if m.value > 0.0 => {
+                                g_pin_trigger = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
             }
             if resolved_id.eq_ignore_ascii_case("CombatFrenzyPlayer")
                 || resolved_name.eq_ignore_ascii_case("Combat Frenzy")
@@ -690,6 +850,18 @@ pub(crate) fn detect_earned_producers(ir: &GameIr, spec: &BuildSpec) -> EarnedPr
                 raw_endurance = true;
             }
         }
+        if !g_cannot_freeze && (g_cold || g_freeze_trigger) {
+            group_can_freeze = true;
+        }
+        if !g_cannot_electrocute && (g_lightning || g_electrocute_trigger) {
+            group_can_electrocute = true;
+        }
+        if !g_cannot_pin && g_phys && g_pin_trigger {
+            group_can_pin = true;
+        }
+        if !g_cannot_pin && g_phys {
+            group_can_deal_phys = true;
+        }
     }
 
     let inactive_nodes = if spec.use_second_weapon_set {
@@ -729,15 +901,18 @@ pub(crate) fn detect_earned_producers(ir: &GameIr, spec: &BuildSpec) -> EarnedPr
                     StatId::PowerChargesMin => raw_power = true,
                     StatId::FrenzyChargesMin => raw_frenzy = true,
                     StatId::EnduranceChargesMin => raw_endurance = true,
-                    StatId::FreezeChance
-                    | StatId::ElectrocuteBuildup
-                    | StatId::AggravateBleedingOnPinChance => ailment_trigger = true,
+                    StatId::AggravateBleedingOnPinChance => tree_pin = true,
+                    StatId::FreezeChance | StatId::ElectrocuteBuildup => {}
                     _ => {}
                 }
             }
         }
     }
 
+    let ailment_trigger = group_can_freeze
+        || group_can_electrocute
+        || group_can_pin
+        || (group_can_deal_phys && (tree_pin || gear_pin_chance));
     if combat_frenzy && ailment_trigger {
         raw_frenzy = true;
     }
@@ -1073,6 +1248,7 @@ fn export_and_legalize_equipment(
     let mut trial_parsed = parsed.clone();
     for st in &staged {
         let (_, item) = assemble_item(
+            ir,
             st.base,
             level,
             st.quality,
@@ -1202,6 +1378,7 @@ fn export_and_legalize_equipment(
 
     for st in staged {
         let (mut spec, item) = assemble_item(
+            ir,
             st.base,
             level,
             st.quality,
@@ -1264,6 +1441,7 @@ fn export_weapon_slot(
     }
     let bounded = enforce_affix_limits(lines);
     assemble_item(
+        ir,
         base,
         level,
         quality,
@@ -1307,6 +1485,7 @@ fn export_nonweapon_slot(
     let lines = translate_item_mods(ir, orig, category);
     let bounded = enforce_affix_limits(lines);
     assemble_item(
+        ir,
         base,
         level,
         quality,
@@ -1784,6 +1963,27 @@ fn single_mod_to_line(
         return None;
     }
 
+    // Conversion / gain-as-extra lines rendered from the stat name.
+    if mod_type == ModType::Base && flags.is_empty() {
+        let stat_name = stat.as_str();
+        if let Some((from, to)) = stat_name.split_once("DamageConvertTo") {
+            return Some(ExportModLine {
+                text: format!("{v:.0}% of {from} Damage Converted to {to} Damage"),
+                is_prefix: true,
+                priority: 16,
+                mods: vec![simple_compiled(stat, mod_type, v, ModFlags::empty(), 0)],
+            });
+        }
+        if let Some((from, to)) = stat_name.split_once("DamageGainAs") {
+            return Some(ExportModLine {
+                text: format!("Gain {v:.0}% of {from} Damage as Extra {to} Damage"),
+                is_prefix: true,
+                priority: 16,
+                mods: vec![simple_compiled(stat, mod_type, v, ModFlags::empty(), 0)],
+            });
+        }
+    }
+
     let line = |text: String, is_prefix: bool, priority: u8, out_flags: ModFlags| ExportModLine {
         text,
         is_prefix,
@@ -1910,7 +2110,7 @@ fn single_mod_to_line(
                 ModFlags::empty(),
             ))
         }
-        (StatId::PhysicalDamage, ModType::Inc) if category == ItemCategory::Weapon => Some(line(
+        (StatId::PhysicalDamage, ModType::Inc) if flags.is_empty() => Some(line(
             format!("{v:.0}% increased Physical Damage"),
             true,
             22,
@@ -1982,6 +2182,24 @@ fn single_mod_to_line(
             12,
             ModFlags::empty(),
         )),
+        (StatId::FlaskChargesGained, ModType::Inc) => Some(line(
+            format!("{v:.0}% increased Flask Charges gained"),
+            false,
+            11,
+            ModFlags::empty(),
+        )),
+        (StatId::ManaFlaskChargesGained, ModType::Inc) => Some(line(
+            format!("{v:.0}% increased Mana Flask Charges gained"),
+            false,
+            11,
+            ModFlags::empty(),
+        )),
+        (StatId::Speed, ModType::Inc) if flags.contains(ModFlags::Spell) => Some(line(
+            format!("{v:.0}% increased Cast Speed"),
+            false,
+            18,
+            ModFlags::Spell,
+        )),
         (StatId::Speed, ModType::Inc)
             if (category != ItemCategory::Weapon || flags.contains(ModFlags::Attack)) =>
         {
@@ -1992,6 +2210,60 @@ fn single_mod_to_line(
                 ModFlags::Attack,
             ))
         }
+        (StatId::SpellDamage, ModType::Inc) if flags.is_empty() => Some(line(
+            format!("{v:.0}% increased Spell Damage"),
+            true,
+            16,
+            ModFlags::empty(),
+        )),
+        (StatId::ElementalDamage, ModType::Inc) if flags.is_empty() => Some(line(
+            format!("{v:.0}% increased Elemental Damage"),
+            true,
+            16,
+            ModFlags::empty(),
+        )),
+        (StatId::FireDamage, ModType::Inc) if flags.is_empty() => Some(line(
+            format!("{v:.0}% increased Fire Damage"),
+            true,
+            16,
+            ModFlags::empty(),
+        )),
+        (StatId::ColdDamage, ModType::Inc) if flags.is_empty() => Some(line(
+            format!("{v:.0}% increased Cold Damage"),
+            true,
+            16,
+            ModFlags::empty(),
+        )),
+        (StatId::LightningDamage, ModType::Inc) if flags.is_empty() => Some(line(
+            format!("{v:.0}% increased Lightning Damage"),
+            true,
+            16,
+            ModFlags::empty(),
+        )),
+        (StatId::EnergyShieldRecharge, ModType::Inc) if flags.is_empty() => Some(line(
+            format!("{v:.0}% increased Energy Shield Recharge Rate"),
+            false,
+            10,
+            ModFlags::empty(),
+        )),
+        (StatId::FreezeBuildup, ModType::Inc) if flags.is_empty() => Some(line(
+            format!("{v:.0}% increased Freeze Buildup"),
+            false,
+            10,
+            ModFlags::empty(),
+        )),
+        (StatId::LifeRegen, ModType::Base) if flags.is_empty() => Some(line(
+            format!("{v:.0} Life Regeneration per second"),
+            false,
+            10,
+            ModFlags::empty(),
+        )),
+        (StatId::LootRarity, ModType::Inc) if flags.is_empty() => Some(line(
+            format!("{v:.0}% increased Rarity of Items found"),
+            false,
+            6,
+            ModFlags::empty(),
+        )),
         (StatId::CritChance, ModType::Inc) => {
             if flags.contains(ModFlags::Attack) {
                 Some(line(
@@ -2057,10 +2329,65 @@ fn single_mod_to_line(
             14,
             ModFlags::empty(),
         )),
+        (StatId::Damage, ModType::Inc) if flags.is_empty() => Some(line(
+            format!("{v:.0}% increased Damage"),
+            false,
+            14,
+            ModFlags::empty(),
+        )),
+        (StatId::PierceChance, ModType::Base) => Some(line(
+            format!("{v:.0}% chance to Pierce an Enemy"),
+            false,
+            13,
+            ModFlags::empty(),
+        )),
+        (StatId::EvasionGainAsDeflection, ModType::Base) => Some(line(
+            format!("Gain Deflection Rating equal to {v:.0}% of Evasion Rating"),
+            false,
+            11,
+            ModFlags::empty(),
+        )),
+        (StatId::CharmLimit, ModType::Base) => Some(line(
+            format!("Has {v:.0} Charm Slots"),
+            false,
+            10,
+            ModFlags::empty(),
+        )),
+        (StatId::CharmChargesUsed, ModType::Inc) => {
+            if v < 0.0 {
+                Some(line(
+                    format!("{:.0}% reduced Charm Charges used", v.abs()),
+                    false,
+                    10,
+                    ModFlags::empty(),
+                ))
+            } else {
+                Some(line(
+                    format!("{v:.0}% increased Charm Charges used"),
+                    false,
+                    10,
+                    ModFlags::empty(),
+                ))
+            }
+        }
+        (StatId::FlaskLifeRecoveryRate, ModType::Inc) => Some(line(
+            format!("{v:.0}% increased Life Flask Recovery Rate"),
+            false,
+            11,
+            ModFlags::empty(),
+        )),
         _ => None,
     }
 }
 
+/// Order rendered lines prefixes-first by priority.
+///
+/// Deliberately does NOT truncate to 3 lines per side: PoB2's rare limit is
+/// 3 *affixes* per side, and multi-stat hybrid affixes (e.g. Fire and Chaos
+/// Resistance) legitimately render as several lines. The optimizer tracks
+/// affix counts directly, so its items are legal by construction; truncating
+/// lines here silently dropped hybrid-affix lines (and misclassified stats
+/// such as Accuracy), breaking zero-drift export parity.
 fn enforce_affix_limits(lines: Vec<ExportModLine>) -> Vec<ExportModLine> {
     let mut prefixes = Vec::new();
     let mut suffixes = Vec::new();
@@ -2073,14 +2400,13 @@ fn enforce_affix_limits(lines: Vec<ExportModLine>) -> Vec<ExportModLine> {
     }
     prefixes.sort_by_key(|line| std::cmp::Reverse(line.priority));
     suffixes.sort_by_key(|line| std::cmp::Reverse(line.priority));
-    prefixes.truncate(3);
-    suffixes.truncate(3);
     prefixes.extend(suffixes);
     prefixes
 }
 
 #[allow(clippy::too_many_arguments)]
 fn assemble_item(
+    ir: &GameIr,
     base: &BaseItemIr,
     level: u32,
     quality: u32,
@@ -2101,6 +2427,35 @@ fn assemble_item(
     parsed.req_intelligence = base.req_int;
     parsed.quality = u8::try_from(quality).unwrap_or(20);
     parsed.skip_base_implicits = true;
+
+    // Render base implicits explicitly: PoB2 auto-applies them only when no
+    // Implicits section is present, and paired items skip them — emitting
+    // the section keeps candidate, paired, and oracle in agreement.
+    let implicit_mods: Vec<CompiledMod> = ir
+        .mods
+        .get(
+            base.implicit_mod_offset as usize
+                ..base.implicit_mod_offset as usize + base.implicit_mod_len as usize,
+        )
+        .map(<[CompiledMod]>::to_vec)
+        .unwrap_or_default();
+    let implicit_lines: Vec<ExportModLine> = if implicit_mods.is_empty() {
+        Vec::new()
+    } else {
+        let mut tmp = ParsedItem::new(base.name.clone());
+        tmp.global_mods = implicit_mods.clone();
+        let translated = translate_item_mods(ir, Some(&tmp), category);
+        let covered: usize = translated.iter().map(|l| l.mods.len()).sum();
+        if covered == implicit_mods.len() {
+            translated
+        } else {
+            Vec::new()
+        }
+    };
+    let implicit_texts: Vec<String> = implicit_lines.iter().map(|l| l.text.clone()).collect();
+    for line in &implicit_lines {
+        add_parsed_mods(&mut parsed, &line.mods, category);
+    }
 
     let catalyst_descriptor = match catalyst.kind {
         CatalystKind::Flesh => Some(("Life", "life")),
@@ -2176,6 +2531,7 @@ fn assemble_item(
             .as_str(),
         sockets,
         runes,
+        &implicit_texts,
         &mod_lines,
     );
 
@@ -2189,6 +2545,7 @@ fn assemble_item(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_item_text(
     name: &str,
     base: &str,
@@ -2196,6 +2553,7 @@ fn format_item_text(
     quality_line: &str,
     sockets: usize,
     runes: &[&str],
+    implicits: &[String],
     mods: &[String],
 ) -> String {
     let mut raw = format!("Rarity: RARE\n{name}\n{base}\n--------\nItem Level: {item_level}\n");
@@ -2208,6 +2566,13 @@ fn format_item_text(
         for index in 0..sockets {
             let rune = runes.get(index).copied().unwrap_or("None");
             raw.push_str(&format!("Rune: {rune}\n"));
+        }
+    }
+    if !implicits.is_empty() {
+        raw.push_str(&format!("Implicits: {}\n", implicits.len()));
+        for implicit in implicits {
+            raw.push_str(implicit);
+            raw.push('\n');
         }
     }
     raw.push_str("--------\n");

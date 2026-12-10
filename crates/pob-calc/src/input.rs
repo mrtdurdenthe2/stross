@@ -190,6 +190,13 @@ pub struct FlaskInput {
     pub duration_s: f64,
     /// Fraction of recovery applied immediately (0.0..=1.0).
     pub instant_fraction: f64,
+    /// Maximum flask charge capacity (0.0 = unknown/not tracked).
+    pub max_charges: f64,
+    /// Charges consumed per flask use (0.0 = not tracked).
+    pub charges_per_use: f64,
+    /// Passive charge generation per second while equipped (mana flasks feed
+    /// flask-charge-consuming skills such as Concoctions).
+    pub charges_per_s: f64,
     /// Additional modifiers granted while active.
     pub mods: Vec<CompiledMod>,
 }
@@ -204,6 +211,27 @@ impl FlaskInput {
         let duration = self.duration_s.max(0.1);
         self.recovery_amount / duration
     }
+}
+
+/// A jewel socketed into a passive-tree jewel socket node.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SocketedJewel {
+    /// Passive node id of the jewel socket this jewel occupies.
+    pub node_id: u32,
+    /// Jewel display name (rare/unique name line).
+    pub name: String,
+    /// Jewel base name (`Sapphire`, `Ruby`, `Emerald`, `Diamond`,
+    /// `Time-Lost Sapphire`, ...).
+    pub base_name: String,
+    /// Unconditional (global) modifiers granted by the jewel.
+    pub mods: Vec<CompiledMod>,
+    /// Modifiers granted to each allocated Small passive within [`Self::radius`]
+    /// (radius jewels such as Time-Lost Sapphire).
+    pub radius_small_mods: Vec<CompiledMod>,
+    /// Modifiers granted to each allocated Notable passive within [`Self::radius`].
+    pub radius_notable_mods: Vec<CompiledMod>,
+    /// Radius in passive-tree coordinate units (0 disables radius effects).
+    pub radius: f32,
 }
 
 /// A persistent Spirit-reserving buff/aura bound to weapon set 1, 2, or both.
@@ -336,6 +364,8 @@ pub struct CalcBuildInput {
     pub charms: Vec<CharmInput>,
     /// Equipped life/mana flasks.
     pub flasks: Vec<FlaskInput>,
+    /// Jewels socketed into allocated passive-tree jewel socket nodes.
+    pub jewels: Vec<SocketedJewel>,
     /// Persistent Spirit-reserving skills across weapon sets 1 and 2.
     pub persistent_spirit_skills: Vec<PersistentSpiritSkill>,
     /// Main skill.

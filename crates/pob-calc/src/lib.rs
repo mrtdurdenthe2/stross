@@ -21,7 +21,7 @@ pub use crit::{
 };
 pub use input::{
     ActiveSkillInput, CalcBuildInput, CharmInput, EarnedConditions, EnemyConfig, FlaskInput,
-    FlaskKind, MAX_CHARMS, PersistentSpiritSkill, QuestRewards, SupportGemInput,
+    FlaskKind, MAX_CHARMS, PersistentSpiritSkill, QuestRewards, SocketedJewel, SupportGemInput,
 };
 pub use legality::{
     ItemRequirement, KeystoneDownside, KeystoneState, LegalityReport, LegalityViolation,
@@ -32,7 +32,8 @@ pub use mod_db::{
     ModDisposition, MultiplierTable, ScratchEval, SkillTypes, lua_round, lua_round_dec, lua_trunc,
 };
 pub use pipeline::{
-    CalcEngine, CalcOutput, CalcSnapshot, SkillSnapshot, normalize_defence_conversion_row,
+    AilmentCapability, CalcEngine, CalcOutput, CalcSnapshot, SkillSnapshot,
+    main_skill_ailment_capability, normalize_defence_conversion_row,
 };
 pub use pob_ir::{
     CompiledMod, DisconnectedAllocations, GrantedSkillSource, HighwayAttributePool, KeywordFlags,

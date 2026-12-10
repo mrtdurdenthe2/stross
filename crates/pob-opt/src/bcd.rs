@@ -18,6 +18,7 @@ use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 use rustc_hash::FxHashSet;
 
+use crate::affix_pool::{AffixPick, pick_affixes, route_affix_mods, slot_pool};
 use crate::contract::ContractedTree;
 use crate::objective::{evaluate_candidate, fast_scalar_score_from_calc};
 use crate::prune::PrunedSearchSpace;
@@ -334,7 +335,7 @@ fn build_initial_candidate(
         .iter()
         .take(stage.max_support_count().min(2))
         .map(|id| {
-            let lvl = clamp_skill_level_for_char(find_active_skill(ir, id), gem_level, level);
+            let lvl = clamp_skill_level_for_char(find_any_skill(ir, id), gem_level, level);
             let mut sup = SupportGemInput::new(id, lvl);
             sup.quality = gem_quality;
             sup
@@ -371,7 +372,7 @@ fn build_initial_candidate(
         let off_base = pick_best_base(ir, off_type, level, false, niche.defense);
         build_offhand_item(ir, off_base, off_type, niche, budget)
     });
-    let equipment = EquipmentSet {
+    let mut equipment = EquipmentSet {
         weapon1,
         weapon2,
         helmet: Some(build_armour_item(
@@ -445,6 +446,10 @@ fn build_initial_candidate(
         ..EquipmentSet::default()
     };
 
+    // Replace synthetic template mods with real per-slot IR affix picks
+    // (3P/3S, group-exclusive, export-renderable) on every slot.
+    let affix_picks = apply_initial_affixes(ir, &mut equipment, niche, budget, pruned);
+
     let earned_sources = EarnedSources::default();
     let earned_conditions = pob_calc::EarnedConditions::new();
 
@@ -478,6 +483,7 @@ fn build_initial_candidate(
         items: equipment,
         charms,
         flasks,
+        jewels: Vec::new(),
         persistent_spirit_skills,
         main_skill: ActiveSkillInput {
             skill_id: niche.main_skill.clone(),
@@ -496,10 +502,12 @@ fn build_initial_candidate(
 
     // Bow/projectile builds fight at range: distance-sensitive ramp mods
     // (e.g. Close Combat II, full bonus only within ~1m) must not be assumed
-    // at melee range.
+    // at melee range. IR tags are lowercase, so compare case-insensitively
+    // (this also covers thrown Concoctions, which are projectiles).
     let is_ranged = skill_ir.is_some_and(|s| {
-        s.tags.iter().any(|t| t == "Projectile" || t == "Bow")
-            || s.weapon_types.iter().any(|w| w.eq_ignore_ascii_case("Bow"))
+        s.tags.iter().any(|t| {
+            t.eq_ignore_ascii_case("projectile") || t.eq_ignore_ascii_case("bow")
+        }) || s.weapon_types.iter().any(|w| w.eq_ignore_ascii_case("Bow"))
     });
     if is_ranged {
         calc_input.enemy_config.enemy_distance = 45.0;
@@ -529,6 +537,7 @@ fn build_initial_candidate(
         disconnected,
         highway_pool,
         jewel_radii: jewel_radii.to_vec(),
+        affix_picks,
         unique_names: Vec::new(),
         weapon_base: weapon_base_name,
         suffix_tax: SuffixPoolTax::default(),
@@ -539,8 +548,14 @@ fn build_initial_candidate(
     // Ensure initial gear satisfies suffix tax, resists, and auxiliary skills immediately.
     let engine = CalcEngine::new();
     let mut scratch = ScratchEval::new();
-    let suffix_tax =
-        rebalance_suffix_pool(ir, &engine, &mut candidate.calc_input, budget, &mut scratch);
+    let suffix_tax = rebalance_suffix_pool(
+        ir,
+        &engine,
+        &mut candidate.calc_input,
+        &candidate.affix_picks,
+        budget,
+        &mut scratch,
+    );
     candidate.suffix_tax = suffix_tax;
     candidate.highway_pool = candidate.calc_input.attribute_pool.clone();
     if stage != ProgressionStage::Early && !ir.skills.is_empty() {
@@ -549,6 +564,80 @@ fn build_initial_candidate(
     sync_earned_conditions(ir, &mut candidate);
 
     (candidate, selected_terminals)
+}
+
+fn base_sub_type(ir: &GameIr, item: &ParsedItem) -> String {
+    ir.bases
+        .iter()
+        .find(|b| b.name.eq_ignore_ascii_case(&item.base_name))
+        .map_or_else(|| item.item_type.clone(), |b| b.sub_type.clone())
+}
+
+/// Replace template mods on every equipped slot with real per-slot IR affix
+/// picks (group-exclusive, <= 3P/<= 3S, export-renderable).
+fn apply_initial_affixes(
+    ir: &GameIr,
+    equipment: &mut EquipmentSet,
+    niche: &NicheKey,
+    budget: &StageBudget,
+    pruned: &PrunedSearchSpace,
+) -> Vec<AffixPick> {
+    let _ = budget;
+    let mut picks = Vec::new();
+    for slot in [
+        ItemSlot::Weapon1,
+        ItemSlot::Weapon2,
+        ItemSlot::Helmet,
+        ItemSlot::BodyArmour,
+        ItemSlot::Gloves,
+        ItemSlot::Boots,
+        ItemSlot::Amulet,
+        ItemSlot::Ring1,
+        ItemSlot::Ring2,
+        ItemSlot::Belt,
+    ] {
+        let sub_type = match slot_mut(equipment, slot).as_ref() {
+            Some(item) if !item.is_unique => base_sub_type(ir, item),
+            _ => continue,
+        };
+        let item = slot_mut(equipment, slot).as_mut().expect("checked above");
+        let pool = slot_pool(
+            ir,
+            &pruned.candidate_affix_indices,
+            slot,
+            &item.item_type.clone(),
+            &sub_type,
+            is_two_hand_weapon(&item.item_type),
+            niche,
+        );
+        // Reserve one suffix slot per item for the defensive suffix tax
+        // (resists/chaos/attributes); offensive suffixes are topped up by
+        // `fill_remaining_offensive_suffixes` after the tax is placed.
+        let chosen = pick_affixes(ir, &pool, 3, 2);
+        if chosen.is_empty() {
+            continue;
+        }
+        let mut local = Vec::new();
+        let mut globals = Vec::new();
+        let mut prefixes = 0_u8;
+        let mut suffixes = 0_u8;
+        for &idx in &chosen {
+            route_affix_mods(ir, slot, &item.item_type.clone(), idx, &mut local, &mut globals);
+            match ir.affixes[idx].affix_type.as_str() {
+                "Prefix" => prefixes = prefixes.saturating_add(1),
+                _ => suffixes = suffixes.saturating_add(1),
+            }
+            picks.push(AffixPick {
+                slot,
+                affix_index: idx,
+            });
+        }
+        item.local_mods = local;
+        item.global_mods = globals;
+        item.prefix_count = prefixes;
+        item.suffix_count = suffixes;
+    }
+    picks
 }
 
 fn default_flasks(stage: ProgressionStage, defense: DefenseAxis) -> Vec<FlaskInput> {
@@ -564,6 +653,11 @@ fn default_flasks(stage: ProgressionStage, defense: DefenseAxis) -> Vec<FlaskInp
         recovery_amount: mana_rec,
         duration_s: 3.5,
         instant_fraction: 0.25,
+        // Ultimate Mana Flask: 80 max charges, 10 per use; passive generation
+        // 0.15/s base (scales with stage flask quality/tree belt mods in calc).
+        max_charges: 80.0,
+        charges_per_use: 10.0,
+        charges_per_s: 0.15,
         mods: vec![],
     }];
     if defense != DefenseAxis::Ci {
@@ -574,6 +668,9 @@ fn default_flasks(stage: ProgressionStage, defense: DefenseAxis) -> Vec<FlaskInp
             recovery_amount: life_rec,
             duration_s: 3.5,
             instant_fraction: 0.25,
+            max_charges: 50.0,
+            charges_per_use: 10.0,
+            charges_per_s: 0.0,
             mods: vec![],
         });
     }
@@ -941,6 +1038,310 @@ fn max_item_attr_reqs(equipment: &EquipmentSet) -> (f64, f64, f64) {
 
 /// Block 2: Bounded Affix, Unique, Synergy Pair, Catalyst, Rune & Suffix-Pool Knapsack.
 #[allow(clippy::too_many_arguments)]
+const GEAR_SLOTS_ALL: [ItemSlot; 10] = [
+    ItemSlot::Weapon1,
+    ItemSlot::Weapon2,
+    ItemSlot::Helmet,
+    ItemSlot::BodyArmour,
+    ItemSlot::Gloves,
+    ItemSlot::Boots,
+    ItemSlot::Amulet,
+    ItemSlot::Ring1,
+    ItemSlot::Ring2,
+    ItemSlot::Belt,
+];
+
+fn mod_eq(a: &CompiledMod, b: &CompiledMod) -> bool {
+    a.stat == b.stat
+        && a.mod_type == b.mod_type
+        && a.value == b.value
+        && a.flags == b.flags
+        && a.keyword_flags == b.keyword_flags
+        && a.tag_offset == b.tag_offset
+        && a.tag_len == b.tag_len
+}
+
+fn remove_mod_once(item: &mut ParsedItem, needle: &CompiledMod) {
+    if let Some(pos) = item.local_mods.iter().position(|m| mod_eq(m, needle)) {
+        item.local_mods.remove(pos);
+    } else if let Some(pos) = item.global_mods.iter().position(|m| mod_eq(m, needle)) {
+        item.global_mods.remove(pos);
+    }
+}
+
+/// Per-slot prefix swap trials against the recorded IR affix picks.
+fn affix_prefix_swap_trials(
+    ir: &GameIr,
+    engine: &CalcEngine,
+    pruned: &PrunedSearchSpace,
+    best_cand: &mut CandidateBuild,
+    best_score: &mut f64,
+    scratch: &mut ScratchEval,
+) -> u64 {
+    let mut evals = 0_u64;
+    for slot in GEAR_SLOTS_ALL {
+        let slot_picks: Vec<usize> = best_cand
+            .affix_picks
+            .iter()
+            .filter(|p| p.slot == slot && ir.affixes[p.affix_index].affix_type == "Prefix")
+            .map(|p| p.affix_index)
+            .collect();
+        if slot_picks.is_empty() {
+            continue;
+        }
+        let Some(item) = best_cand.calc_input.items.get(slot) else {
+            continue;
+        };
+        if item.is_unique {
+            continue;
+        }
+        let item_type = item.item_type.clone();
+        let sub_type = base_sub_type(ir, item);
+        let weakest = slot_picks
+            .iter()
+            .copied()
+            .min_by(|&a, &b| {
+                let sa = crate::affix_pool::score_affix(
+                    ir,
+                    crate::affix_pool::affix_mods(ir, a),
+                    &best_cand.niche,
+                    slot,
+                );
+                let sb = crate::affix_pool::score_affix(
+                    ir,
+                    crate::affix_pool::affix_mods(ir, b),
+                    &best_cand.niche,
+                    slot,
+                );
+                sa.partial_cmp(&sb).unwrap_or(Ordering::Equal)
+            })
+            .expect("non-empty picks");
+        let picked_groups: Vec<String> = slot_picks
+            .iter()
+            .filter_map(|&pi| ir.affixes.get(pi))
+            .map(|a| a.group.clone())
+            .collect();
+        let pool = slot_pool(
+            ir,
+            &pruned.candidate_affix_indices,
+            slot,
+            &item_type,
+            &sub_type,
+            is_two_hand_weapon(&item_type),
+            &best_cand.niche,
+        );
+        let alts: Vec<usize> = pool
+            .iter()
+            .filter(|e| e.is_prefix)
+            .map(|e| e.index)
+            .filter(|idx| !slot_picks.contains(idx))
+            .filter(|&idx| {
+                ir.affixes
+                    .get(idx)
+                    .is_none_or(|a| a.group.is_empty() || !picked_groups.contains(&a.group))
+            })
+            .take(2)
+            .collect();
+        for alt in alts {
+            let mut trial = best_cand.clone();
+            let item = slot_mut(&mut trial.calc_input.items, slot)
+                .as_mut()
+                .expect("checked above");
+            for m in crate::affix_pool::affix_mods(ir, weakest).to_vec() {
+                remove_mod_once(item, &m);
+            }
+            let mut local = Vec::new();
+            let mut globals = Vec::new();
+            route_affix_mods(ir, slot, &item.item_type.clone(), alt, &mut local, &mut globals);
+            item.local_mods.extend(local);
+            item.global_mods.extend(globals);
+            for pick in &mut trial.affix_picks {
+                if pick.slot == slot && pick.affix_index == weakest {
+                    pick.affix_index = alt;
+                    break;
+                }
+            }
+            let calc = engine.evaluate(ir, &trial.calc_input, scratch);
+            evals += 1;
+            if calc.legality.is_legal() {
+                let score = fast_scalar_score_from_calc(&calc, &StageBudget::for_stage(trial.stage));
+                if score > *best_score {
+                    *best_score = score;
+                    *best_cand = trial;
+                    break;
+                }
+            }
+        }
+    }
+    evals
+}
+
+/// Build candidate 4-mod rare jewel mod sets (balanced / crit / speed).
+fn jewel_variants(
+    ir: &GameIr,
+    pruned: &PrunedSearchSpace,
+    niche: &NicheKey,
+    budget: &StageBudget,
+) -> Vec<Vec<CompiledMod>> {
+    let _ = budget;
+    let mut pool: Vec<(f64, usize)> = Vec::new();
+    for &idx in &pruned.candidate_affix_indices {
+        let Some(affix) = ir.affixes.get(idx) else {
+            continue;
+        };
+        if !matches!(affix.affix_type.as_str(), "Prefix" | "Suffix") {
+            continue;
+        }
+        if !affix
+            .weight_keys
+            .iter()
+            .any(|k| matches!(k.as_str(), "jewel" | "dexjewel" | "intjewel" | "strjewel"))
+        {
+            continue;
+        }
+        if !crate::affix_pool::affix_renderable(ir, idx, ItemSlot::Amulet, "Amulet") {
+            continue;
+        }
+        let score = crate::affix_pool::score_affix(ir, crate::affix_pool::affix_mods(ir, idx), niche, ItemSlot::Ring1);
+        if score > 0.0 {
+            pool.push((score, idx));
+        }
+    }
+    pool.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal).then_with(|| a.1.cmp(&b.1)));
+
+    let build = |boost: &dyn Fn(StatId, &str) -> f64| -> Vec<CompiledMod> {
+        let mut scored: Vec<(f64, usize)> = pool
+            .iter()
+            .map(|&(s, idx)| {
+                let extra: f64 = crate::affix_pool::affix_mods(ir, idx)
+                    .iter()
+                    .map(|m| boost(m.stat_id(), m.stat_id().as_str()))
+                    .sum();
+                (s + extra, idx)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal).then_with(|| a.1.cmp(&b.1)));
+        let mut mods: Vec<CompiledMod> = Vec::new();
+        let mut groups: Vec<String> = Vec::new();
+        let mut picked = 0_usize;
+        for (_, idx) in scored {
+            if picked >= 4 {
+                break;
+            }
+            let Some(affix) = ir.affixes.get(idx) else {
+                continue;
+            };
+            if !affix.group.is_empty() && groups.iter().any(|g| g == &affix.group) {
+                continue;
+            }
+            let cand = crate::affix_pool::affix_mods(ir, idx);
+            if cand
+                .iter()
+                .any(|m| mods.iter().any(|e| e.stat == m.stat && e.mod_type == m.mod_type))
+            {
+                continue;
+            }
+            if !affix.group.is_empty() {
+                groups.push(affix.group.clone());
+            }
+            mods.extend(cand.iter().copied());
+            picked += 1;
+        }
+        mods
+    };
+
+    vec![
+        build(&|_, _| 0.0),
+        build(&|stat, _| {
+            if matches!(stat, StatId::CritChance | StatId::CritMultiplier) {
+                25.0
+            } else {
+                0.0
+            }
+        }),
+        build(&|stat, _| {
+            if stat == StatId::Speed || matches!(stat, StatId::Damage | StatId::SpellDamage) {
+                25.0
+            } else {
+                0.0
+            }
+        }),
+    ]
+    .into_iter()
+    .filter(|v| !v.is_empty())
+    .collect()
+}
+
+/// Socket the best evaluated rare-jewel variant into each allocated tree
+/// jewel socket (greedy, deterministic).
+fn optimize_jewels(
+    ir: &GameIr,
+    engine: &CalcEngine,
+    pruned: &PrunedSearchSpace,
+    budget: &StageBudget,
+    best_cand: &mut CandidateBuild,
+    best_score: &mut f64,
+    scratch: &mut ScratchEval,
+) -> u64 {
+    if budget.stage == ProgressionStage::Early {
+        return 0;
+    }
+    let sockets: Vec<u32> = best_cand
+        .shared_nodes
+        .iter()
+        .copied()
+        .filter(|&nid| {
+            ir.passive_graph
+                .node(nid)
+                .is_some_and(|n| n.node_type == PassiveNodeType::JewelSocket)
+        })
+        .collect();
+    if sockets.is_empty() {
+        return 0;
+    }
+    // Drop jewels socketed into nodes the tree SA has since deallocated.
+    let socket_set: rustc_hash::FxHashSet<u32> = sockets.iter().copied().collect();
+    best_cand
+        .calc_input
+        .jewels
+        .retain(|j| socket_set.contains(&j.node_id));
+    let variants = jewel_variants(ir, pruned, &best_cand.niche, budget);
+    if variants.is_empty() {
+        return 0;
+    }
+    let mut evals = 0_u64;
+    for node_id in sockets {
+        for variant in &variants {
+            let mut trial = best_cand.clone();
+            trial
+                .calc_input
+                .jewels
+                .retain(|j| j.node_id != node_id);
+            trial.calc_input.jewels.push(pob_calc::SocketedJewel {
+                node_id,
+                name: "Forged Sapphire".to_string(),
+                base_name: "Sapphire".to_string(),
+                mods: variant.clone(),
+                radius_small_mods: Vec::new(),
+                radius_notable_mods: Vec::new(),
+                radius: 0.0,
+            });
+            let calc = engine.evaluate(ir, &trial.calc_input, scratch);
+            evals += 1;
+            if !calc.legality.is_legal() {
+                continue;
+            }
+            let score = fast_scalar_score_from_calc(&calc, budget);
+            if score > *best_score {
+                *best_score = score;
+                *best_cand = trial;
+            }
+        }
+    }
+    evals
+}
+
+#[allow(clippy::too_many_arguments)]
 fn optimize_gear_knapsack(
     ir: &GameIr,
     engine: &CalcEngine,
@@ -951,7 +1352,7 @@ fn optimize_gear_knapsack(
     candidate: &mut CandidateBuild,
     scratch: &mut ScratchEval,
     cycle: usize,
-    rng: &mut ChaCha8Rng,
+    _rng: &mut ChaCha8Rng,
 ) -> u64 {
     let mut evals = 0_u64;
     let mut best_cand = candidate.clone();
@@ -959,31 +1360,9 @@ fn optimize_gear_knapsack(
     evals += 1;
     let mut best_score = fast_scalar_score_from_calc(&base_calc, budget);
 
-    // 1. Weapon offensive prefix/suffix/rune packages (from IR affixes/runes + stage-legal caps).
-    let skill_ir = find_active_skill(ir, &best_cand.main_skill_id);
-    let (weapon_type, _) = choose_weapon_types(skill_ir, &best_cand.niche);
-    let skill_tag = skill_gem_level_tag(skill_ir, weapon_type, &best_cand.niche);
-    let weapon_affix_presets =
-        build_weapon_presets(ir, weapon_type, skill_tag, &best_cand.niche, budget);
-    for (local_mods, global_mods, rune_names, suf_count) in weapon_affix_presets {
-        let mut trial = best_cand.clone();
-        if let Some(weapon) = trial.calc_input.items.weapon1.as_mut()
-            && !weapon.is_unique
-        {
-            weapon.local_mods = local_mods;
-            weapon.global_mods = global_mods;
-            weapon.prefix_count = 3;
-            weapon.suffix_count = suf_count;
-            weapon.runes = rune_names.into_iter().map(RuneSocket::new).collect();
-        }
-        let calc = engine.evaluate(ir, &trial.calc_input, scratch);
-        evals += 1;
-        let score = fast_scalar_score_from_calc(&calc, budget);
-        if score > best_score {
-            best_score = score;
-            best_cand = trial;
-        }
-    }
+    // 1. Per-slot IR affix prefix swaps: try replacing the weakest picked
+    // prefix on each slot with the next-best group-exclusive pool affixes.
+    evals += affix_prefix_swap_trials(ir, engine, pruned, &mut best_cand, &mut best_score, scratch);
 
     // 2. Jewellery Catalyst optimization (capped at `budget.catalyst_quality_cap`).
     if cycle == 0 && budget.catalyst_quality_cap > 0 {
@@ -1053,42 +1432,108 @@ fn optimize_gear_knapsack(
         }
     }
 
-    // 4. Single IR unique knapsack check (within `budget.max_uniques`).
+    // 4. Legal unique evaluation per slot: top-scored pruned uniques for
+    // every slot (weapons included when the base matches the chosen weapon
+    // type), gated by stage level requirements and `budget.max_uniques`.
     if cycle == 0 && budget.max_uniques > 0 && !pruned.candidate_unique_indices.is_empty() {
-        let mut tried = 0_usize;
-        let pick_start = rng.gen_range(0..pruned.candidate_unique_indices.len().clamp(1, 6));
-        for idx_offset in 0..pruned.candidate_unique_indices.len().min(4) {
-            let u_idx = pruned.candidate_unique_indices
-                [(pick_start + idx_offset) % pruned.candidate_unique_indices.len()];
+        let char_level = best_cand.level;
+        let weapon_type = best_cand
+            .calc_input
+            .items
+            .weapon1
+            .as_ref()
+            .map_or(String::new(), |w| w.item_type.clone());
+        let offhand_type = best_cand
+            .calc_input
+            .items
+            .weapon2
+            .as_ref()
+            .map_or(String::new(), |w| w.item_type.clone());
+        let mut tried_per_slot: std::collections::HashMap<ItemSlot, usize> =
+            std::collections::HashMap::new();
+        for &u_idx in &pruned.candidate_unique_indices {
             let unique = &ir.uniques[u_idx];
             let Some(slot) = slot_for_unique_type(&unique.item_type) else {
                 continue;
             };
-            if slot == ItemSlot::Weapon1 || slot == ItemSlot::Weapon2 {
+            // Weapon/off-hand uniques must match the equipped weapon family
+            // exactly (a shield unique on a bow build would be ignored by PoB2
+            // alongside the two-handed bow but counted by the paired calc).
+            let type_ok = match slot {
+                ItemSlot::Weapon1 => unique.item_type.eq_ignore_ascii_case(&weapon_type),
+                ItemSlot::Weapon2 => {
+                    !offhand_type.is_empty()
+                        && unique.item_type.eq_ignore_ascii_case(&offhand_type)
+                }
+                _ => true,
+            };
+            if !type_ok {
                 continue;
             }
+            let tried = tried_per_slot.entry(slot).or_insert(0);
+            if *tried >= 3 {
+                continue;
+            }
+            // Stage-appropriate: the unique's base must be equippable now.
+            let base_req = ir
+                .bases
+                .iter()
+                .find(|b| b.name.eq_ignore_ascii_case(&unique.base_name))
+                .map_or(1, |b| u32::from(b.req_level));
+            if base_req > char_level {
+                continue;
+            }
+            *tried += 1;
             let mut trial = best_cand.clone();
             if equip_ir_unique(&mut trial, ir, unique, slot, budget.max_uniques) {
                 let calc = engine.evaluate(ir, &trial.calc_input, scratch);
                 evals += 1;
+                if !calc.legality.is_legal() {
+                    continue;
+                }
+                // Uniques whose template mods the exporter cannot render
+                // would silently lose stats in the exported build; skip them.
+                let renderable = slot_mut(&mut trial.calc_input.items, slot)
+                    .as_ref()
+                    .is_some_and(|item| {
+                        let mut mods = item.local_mods.clone();
+                        mods.extend(item.global_mods.iter().copied());
+                        crate::affix_pool::unique_mods_renderable(
+                            ir,
+                            &mods,
+                            slot,
+                            &item.item_type,
+                        )
+                    });
+                if !renderable {
+                    continue;
+                }
                 let score = fast_scalar_score_from_calc(&calc, budget);
                 if score > best_score {
                     best_score = score;
                     best_cand = trial;
                 }
-                tried += 1;
-                if tried >= 2 {
-                    break;
-                }
             }
         }
     }
 
-    // 5. Final legal suffix-pool + open-offensive-suffix polish.
-    let tax = rebalance_suffix_pool(ir, engine, &mut best_cand.calc_input, budget, scratch);
+    // 5. Socketed-jewel optimisation on allocated tree jewel sockets.
+    if cycle < 2 {
+        evals += optimize_jewels(ir, engine, pruned, budget, &mut best_cand, &mut best_score, scratch);
+    }
+
+    // 6. Final legal suffix-pool + open-offensive-suffix polish.
+    let tax = rebalance_suffix_pool(
+        ir,
+        engine,
+        &mut best_cand.calc_input,
+        &best_cand.affix_picks,
+        budget,
+        scratch,
+    );
     best_cand.suffix_tax = tax;
     best_cand.highway_pool = best_cand.calc_input.attribute_pool.clone();
-    fill_remaining_offensive_suffixes(&mut best_cand.calc_input.items, &best_cand.niche, budget);
+    fill_remaining_offensive_suffixes(ir, pruned, &mut best_cand);
     sync_earned_conditions(ir, &mut best_cand);
     evals += 1;
 
@@ -1100,10 +1545,11 @@ fn rebalance_suffix_pool(
     ir: &GameIr,
     engine: &CalcEngine,
     input: &mut CalcBuildInput,
+    affix_picks: &[AffixPick],
     budget: &StageBudget,
     scratch: &mut ScratchEval,
 ) -> SuffixPoolTax {
-    strip_generated_suffixes(&mut input.items);
+    strip_generated_suffixes(&mut input.items, ir, affix_picks);
     input.attribute_pool.str_count = 0;
     input.attribute_pool.dex_count = 0;
     input.attribute_pool.int_count = 0;
@@ -1182,7 +1628,11 @@ fn place_extra_suffix(equipment: &mut EquipmentSet, compiled: CompiledMod) -> bo
     false
 }
 
-fn strip_generated_suffixes(equipment: &mut EquipmentSet) {
+fn strip_generated_suffixes(
+    equipment: &mut EquipmentSet,
+    ir: &GameIr,
+    affix_picks: &[AffixPick],
+) {
     const GEAR_SLOTS: [ItemSlot; 8] = [
         ItemSlot::Helmet,
         ItemSlot::BodyArmour,
@@ -1198,8 +1648,23 @@ fn strip_generated_suffixes(equipment: &mut EquipmentSet) {
             if item.is_unique {
                 continue;
             }
-            let before = item.global_mods.len();
-            item.global_mods.retain(|m| {
+            // The blacklist targets template/tax filler generated by the
+            // suffix pool. Genuine IR affix picks may legitimately carry the
+            // same stats (resists, attributes, crit), so preserve every mod
+            // that belongs to a recorded pick on this slot.
+            let mut preserved: Vec<CompiledMod> = affix_picks
+                .iter()
+                .filter(|p| p.slot == slot)
+                .flat_map(|p| crate::affix_pool::affix_mods(ir, p.affix_index).iter().copied())
+                .collect();
+            let mut kept: Vec<CompiledMod> = Vec::with_capacity(item.global_mods.len());
+            let mut removed = 0_u8;
+            for m in item.global_mods.drain(..) {
+                if let Some(pos) = preserved.iter().position(|p| mod_eq(p, &m)) {
+                    preserved.remove(pos);
+                    kept.push(m);
+                    continue;
+                }
                 let is_def_base = m.mod_type == ModType::Base
                     && matches!(
                         m.stat_id(),
@@ -1219,9 +1684,13 @@ fn strip_generated_suffixes(equipment: &mut EquipmentSet) {
                         m.stat_id(),
                         StatId::CritChance | StatId::ChaosDamage | StatId::ManaRegen
                     ) || (m.stat_id() == StatId::Speed && slot != ItemSlot::Gloves));
-                !(is_def_base || is_filler_inc)
-            });
-            let removed = u8::try_from(before.saturating_sub(item.global_mods.len())).unwrap_or(3);
+                if is_def_base || is_filler_inc {
+                    removed = removed.saturating_add(1);
+                } else {
+                    kept.push(m);
+                }
+            }
+            item.global_mods = kept;
             item.suffix_count = item.suffix_count.saturating_sub(removed);
         }
     }
@@ -1251,7 +1720,86 @@ fn count_free_armour_jewellery_suffix_slots(equipment: &EquipmentSet) -> u8 {
     free
 }
 
+/// Fill open suffix slots first with real IR affix suffixes, then with the
+/// stage template values as a fallback.
 fn fill_remaining_offensive_suffixes(
+    ir: &GameIr,
+    pruned: &PrunedSearchSpace,
+    candidate: &mut CandidateBuild,
+) {
+    let budget = StageBudget::for_stage(candidate.stage);
+    for slot in [
+        ItemSlot::Gloves,
+        ItemSlot::Amulet,
+        ItemSlot::Ring1,
+        ItemSlot::Ring2,
+        ItemSlot::Helmet,
+        ItemSlot::Belt,
+        ItemSlot::Boots,
+        ItemSlot::BodyArmour,
+        ItemSlot::Weapon2,
+    ] {
+        let (item_type, sub_type) = match candidate.calc_input.items.get(slot) {
+            Some(item) if !item.is_unique && item.suffix_count < 3 => {
+                (item.item_type.clone(), base_sub_type(ir, item))
+            }
+            _ => continue,
+        };
+        let pool = slot_pool(
+            ir,
+            &pruned.candidate_affix_indices,
+            slot,
+            &item_type,
+            &sub_type,
+            is_two_hand_weapon(&item_type),
+            &candidate.niche,
+        );
+        let picked_groups: Vec<String> = candidate
+            .affix_picks
+            .iter()
+            .filter(|p| p.slot == slot)
+            .filter_map(|p| ir.affixes.get(p.affix_index))
+            .map(|a| a.group.clone())
+            .collect();
+        for entry in pool.iter().filter(|e| !e.is_prefix).take(12) {
+            let item = slot_mut(&mut candidate.calc_input.items, slot)
+                .as_mut()
+                .expect("checked above");
+            if item.suffix_count >= 3 {
+                break;
+            }
+            let cand_mods = crate::affix_pool::affix_mods(ir, entry.index);
+            let conflict = cand_mods.iter().any(|m| {
+                item.local_mods
+                    .iter()
+                    .chain(&item.global_mods)
+                    .any(|e| e.stat == m.stat && e.mod_type == m.mod_type)
+            });
+            if conflict {
+                continue;
+            }
+            if let Some(affix) = ir.affixes.get(entry.index)
+                && !affix.group.is_empty()
+                && picked_groups.iter().any(|g| g == &affix.group)
+            {
+                continue;
+            }
+            let mut local = Vec::new();
+            let mut globals = Vec::new();
+            route_affix_mods(ir, slot, &item.item_type.clone(), entry.index, &mut local, &mut globals);
+            item.local_mods.extend(local);
+            item.global_mods.extend(globals);
+            item.suffix_count += 1;
+            candidate.affix_picks.push(AffixPick {
+                slot,
+                affix_index: entry.index,
+            });
+        }
+    }
+    fill_template_suffixes(&mut candidate.calc_input.items, &candidate.niche, &budget);
+}
+
+fn fill_template_suffixes(
     equipment: &mut EquipmentSet,
     niche: &NicheKey,
     budget: &StageBudget,
@@ -1416,7 +1964,7 @@ fn optimize_supports_sweep(
             .is_some_and(|s| s.is_lineage);
         let mut trial_input = candidate.calc_input.clone();
         let sup_lvl = clamp_skill_level_for_char(
-            find_active_skill(ir, sup_id),
+            find_any_skill(ir, sup_id),
             gem_level,
             budget.stage.level(),
         );
@@ -1515,7 +2063,7 @@ fn optimize_supports_sweep(
             .iter()
             .map(|id| {
                 let lvl = clamp_skill_level_for_char(
-                    find_active_skill(ir, id),
+                    find_any_skill(ir, id),
                     gem_level,
                     budget.stage.level(),
                 );
@@ -1538,7 +2086,7 @@ fn optimize_supports_sweep(
         .into_iter()
         .map(|id| {
             let lvl = clamp_skill_level_for_char(
-                find_active_skill(ir, &id),
+                find_any_skill(ir, &id),
                 gem_level,
                 budget.stage.level(),
             );
@@ -1609,6 +2157,17 @@ fn find_active_skill<'a>(ir: &'a GameIr, skill_id: &str) -> Option<&'a SkillIr> 
             && (s.id.eq_ignore_ascii_case(skill_id)
                 || s.name.eq_ignore_ascii_case(skill_id)
                 || s.gem_id.eq_ignore_ascii_case(skill_id))
+    })
+}
+
+/// Like [`find_active_skill`] but also matches support gems. Support level
+/// clamping must see the support's own (single-entry) level table instead
+/// of falling back to the main-gem level target.
+fn find_any_skill<'a>(ir: &'a GameIr, skill_id: &str) -> Option<&'a SkillIr> {
+    ir.skills.iter().find(|s| {
+        s.id.eq_ignore_ascii_case(skill_id)
+            || s.name.eq_ignore_ascii_case(skill_id)
+            || s.gem_id.eq_ignore_ascii_case(skill_id)
     })
 }
 
@@ -2413,174 +2972,6 @@ fn build_jewellery_item(
     item
 }
 
-#[allow(clippy::type_complexity)]
-fn build_weapon_presets(
-    ir: &GameIr,
-    weapon_type: &str,
-    skill_tag: &str,
-    niche: &NicheKey,
-    budget: &StageBudget,
-) -> Vec<(Vec<CompiledMod>, Vec<CompiledMod>, Vec<String>, u8)> {
-    let stage = budget.stage;
-    let is_2h = is_two_hand_weapon(weapon_type);
-    let runes = iron_runes_for_weapon(ir, weapon_type, stage);
-
-    let (
-        phys_lo,
-        phys_hi,
-        ipd,
-        hybrid_ipd,
-        hybrid_acc,
-        ele_lo,
-        ele_hi,
-        chaos_lo,
-        chaos_hi,
-        base_crit,
-        atk_spd,
-        crit_multi,
-        plus_lvl,
-    ) = match stage {
-        ProgressionStage::Early => (
-            8.0, 15.0, 52.0, 20.0, 45.0, 4.0, 42.0, 5.0, 12.0, 1.2, 10.0, 11.0, 1.0,
-        ),
-        ProgressionStage::Mid => (
-            if is_2h { 30.0 } else { 22.0 },
-            if is_2h { 52.0 } else { 38.0 },
-            125.0,
-            50.0,
-            120.0,
-            8.0,
-            145.0,
-            16.0,
-            34.0,
-            2.8,
-            18.0,
-            18.0,
-            3.0,
-        ),
-        ProgressionStage::Late => (
-            if is_2h { 48.0 } else { 35.0 },
-            if is_2h { 82.0 } else { 60.0 },
-            175.0,
-            75.0,
-            185.0,
-            15.0,
-            260.0,
-            26.0,
-            56.0,
-            4.5,
-            25.0,
-            25.0,
-            if is_2h && skill_tag == "melee" {
-                5.0
-            } else {
-                4.0
-            },
-        ),
-    };
-
-    let lvl_mod = gem_level_bonus_mod(ir, skill_tag, plus_lvl);
-
-    // Preset 1: Pure Phys + Hybrid IPD/Acc + Local Base Crit + Attack Speed + (+4/+5) Levels + Iron Rune x 2
-    let mut p1_global = vec![cmod(StatId::Accuracy, ModType::Base, hybrid_acc)];
-    let p1_suf = if let Some(m) = lvl_mod {
-        p1_global.push(m);
-        3
-    } else {
-        p1_global.push(cmod(StatId::CritMultiplier, ModType::Base, crit_multi));
-        3
-    };
-
-    // Preset 2: Pure Phys + Hybrid IPD/Acc + Local Base Crit + Attack Speed + Crit Damage Bonus + Iron Rune x 2
-    let p2_global = vec![
-        cmod(StatId::Accuracy, ModType::Base, hybrid_acc),
-        cmod(StatId::CritMultiplier, ModType::Base, crit_multi),
-    ];
-
-    // Preset 3: Flat Lightning + Phys/IPD + Local Base Crit + Attack Speed + (+4/+5) Levels + Iron Rune x 2
-    let mut p3_global = Vec::new();
-    let p3_suf = if let Some(m) = lvl_mod {
-        p3_global.push(m);
-        3
-    } else {
-        p3_global.push(cmod(StatId::CritMultiplier, ModType::Base, crit_multi));
-        3
-    };
-
-    // Preset 4: Chaos / Poison scaling + Phys + Attack Speed + (+4/+5) Levels + Iron Rune x 2
-    let mut p4_global = vec![
-        cmod(StatId::Accuracy, ModType::Base, hybrid_acc),
-        cmod(StatId::PoisonChance, ModType::Base, 30.0),
-    ];
-    let p4_suf = if let Some(m) = lvl_mod {
-        p4_global.push(m);
-        3
-    } else {
-        2
-    };
-
-    let mut presets = vec![
-        (
-            vec![
-                cmod(StatId::PhysicalMin, ModType::Base, phys_lo),
-                cmod(StatId::PhysicalMax, ModType::Base, phys_hi),
-                cmod(StatId::PhysicalDamage, ModType::Inc, ipd),
-                cmod(StatId::PhysicalDamage, ModType::Inc, hybrid_ipd),
-                cmod(StatId::CritChance, ModType::Base, base_crit),
-                cmod_flags(StatId::Speed, ModType::Inc, atk_spd, ModFlags::Attack),
-            ],
-            p1_global,
-            runes.clone(),
-            p1_suf,
-        ),
-        (
-            vec![
-                cmod(StatId::PhysicalMin, ModType::Base, phys_lo),
-                cmod(StatId::PhysicalMax, ModType::Base, phys_hi),
-                cmod(StatId::PhysicalDamage, ModType::Inc, ipd),
-                cmod(StatId::PhysicalDamage, ModType::Inc, hybrid_ipd),
-                cmod(StatId::CritChance, ModType::Base, base_crit),
-                cmod_flags(StatId::Speed, ModType::Inc, atk_spd, ModFlags::Attack),
-            ],
-            p2_global,
-            runes.clone(),
-            3,
-        ),
-        (
-            vec![
-                cmod(StatId::PhysicalMin, ModType::Base, phys_lo),
-                cmod(StatId::PhysicalMax, ModType::Base, phys_hi),
-                cmod(StatId::PhysicalDamage, ModType::Inc, ipd),
-                cmod(StatId::LightningMin, ModType::Base, ele_lo),
-                cmod(StatId::LightningMax, ModType::Base, ele_hi),
-                cmod(StatId::CritChance, ModType::Base, base_crit),
-                cmod_flags(StatId::Speed, ModType::Inc, atk_spd, ModFlags::Attack),
-            ],
-            p3_global,
-            runes.clone(),
-            p3_suf,
-        ),
-        (
-            vec![
-                cmod(StatId::PhysicalMin, ModType::Base, phys_lo),
-                cmod(StatId::PhysicalMax, ModType::Base, phys_hi),
-                cmod(StatId::PhysicalDamage, ModType::Inc, ipd),
-                cmod(StatId::ChaosMin, ModType::Base, chaos_lo),
-                cmod(StatId::ChaosMax, ModType::Base, chaos_hi),
-                cmod_flags(StatId::Speed, ModType::Inc, atk_spd, ModFlags::Attack),
-            ],
-            p4_global,
-            runes,
-            p4_suf,
-        ),
-    ];
-
-    if niche.offense == OffenseAxis::Poison {
-        presets.swap(0, 3);
-    }
-    presets
-}
-
 fn skill_compatible_with_weapon(skill: &SkillIr, weapon: Option<&ParsedItem>) -> bool {
     if skill.weapon_types.is_empty() {
         return true;
@@ -2614,46 +3005,6 @@ fn make_aux_skill_input(
     Some(input)
 }
 
-/// Boss-viable Freeze/Electrocute/Pin trigger present in equipped gear or tree.
-/// Combat Frenzy only earns Frenzy Charges when one of these actually occurs.
-fn has_boss_ailment_trigger(ir: &GameIr, candidate: &CandidateBuild) -> bool {
-    let is_trigger = |m: &CompiledMod| {
-        m.value > 0.0
-            && matches!(
-                m.stat_id(),
-                StatId::FreezeChance
-                    | StatId::ElectrocuteBuildup
-                    | StatId::AggravateBleedingOnPinChance
-            )
-    };
-    if candidate
-        .calc_input
-        .items
-        .iter()
-        .any(|(_, item)| item.local_mods.iter().chain(&item.global_mods).any(is_trigger))
-    {
-        return true;
-    }
-    candidate
-        .shared_nodes
-        .iter()
-        .chain(&candidate.weapon_set1_nodes)
-        .chain(&candidate.weapon_set2_nodes)
-        .chain(&candidate.ascendancy_nodes)
-        .copied()
-        .chain(candidate.disconnected.iter())
-        .filter_map(|nid| {
-            ir.passive_graph
-                .node_mod_range(nid, candidate.class_id, candidate.ascendancy_id)
-        })
-        .any(|(offset, len)| {
-            let start = offset as usize;
-            ir.mods
-                .get(start..start.saturating_add(len as usize))
-                .is_some_and(|mods| mods.iter().any(is_trigger))
-        })
-}
-
 fn sync_earned_conditions(ir: &GameIr, candidate: &mut CandidateBuild) {
     let has_aux = |id: &str| {
         candidate
@@ -2676,9 +3027,12 @@ fn sync_earned_conditions(ir: &GameIr, candidate: &mut CandidateBuild) {
         });
 
     // Sniper's Mark is consumed by the next crit (boss-viable at any real crit
-    // chance); Combat Frenzy requires an actual Freeze/Electrocute/Pin trigger.
+    // chance); Combat Frenzy requires a post-support ailment trigger: the
+    // main skill must actually be able to Freeze/Electrocute/Pin after its
+    // supports (e.g. Elemental Focus blocks Shattering Concoction entirely).
+    let ailment_capability = pob_calc::main_skill_ailment_capability(ir, &candidate.calc_input);
     let frenzy_producer = has_aux("SnipersMarkPlayer")
-        || (has_aux("CombatFrenzyPlayer") && has_boss_ailment_trigger(ir, candidate));
+        || (has_aux("CombatFrenzyPlayer") && ailment_capability.any());
     // Only on-hit Power Charge generation is assumed up vs a pinnacle boss;
     // dodge-/kill-/corpse-based producers are not boss-viable charge uptime.
     let power_producer = candidate.main_skill_id == "PowerSiphonPlayer"
@@ -2883,6 +3237,11 @@ fn slot_for_unique_type(item_type: &str) -> Option<ItemSlot> {
         "Amulet" => Some(ItemSlot::Amulet),
         "Ring" => Some(ItemSlot::Ring2),
         "Belt" => Some(ItemSlot::Belt),
+        "Bow" | "Crossbow" | "Staff" | "Wand" | "Sceptre" | "Spear" | "Talisman"
+        | "Quarterstaff" | "Dagger" | "Claw" | "Sword" | "Axe" | "Mace"
+        | "One Hand Mace" | "Two Hand Mace" | "Two Hand Sword" | "Two Hand Axe"
+        | "Flail" | "Warstaff" => Some(ItemSlot::Weapon1),
+        "Shield" | "Buckler" | "Focus" | "Quiver" => Some(ItemSlot::Weapon2),
         _ => None,
     }
 }
@@ -2912,14 +3271,26 @@ fn equip_ir_unique(
     let start = unique.mod_offset as usize;
     let end = start.saturating_add(unique.mod_len as usize);
     let mods = ir.mods.get(start..end).unwrap_or(&[]);
-    let is_armour = matches!(
-        unique.item_type.as_str(),
-        "Helmet" | "Body Armour" | "Gloves" | "Boots"
-    );
     let mut local_mods = Vec::new();
     let mut global_mods = Vec::new();
     for m in mods {
-        if is_armour && pob_calc::weapon::is_local_armour_stat(ir.stat_name(m.stat)) {
+        let stat_name = ir.stat_name(m.stat);
+        let local = match slot {
+            ItemSlot::Weapon1 => pob_calc::weapon::is_local_weapon_stat(stat_name),
+            ItemSlot::Weapon2 => {
+                if unique.item_type.eq_ignore_ascii_case("Quiver") {
+                    false
+                } else {
+                    pob_calc::weapon::is_local_armour_stat(stat_name)
+                }
+            }
+            ItemSlot::Helmet
+            | ItemSlot::BodyArmour
+            | ItemSlot::Gloves
+            | ItemSlot::Boots => pob_calc::weapon::is_local_armour_stat(stat_name),
+            _ => false,
+        };
+        if local {
             local_mods.push(*m);
         } else {
             global_mods.push(*m);
@@ -2930,7 +3301,11 @@ fn equip_ir_unique(
     item.item_type = unique.item_type.clone();
     item.is_unique = true;
     item.unique_name = unique.name.clone();
-    item.required_level = 1;
+    item.required_level = ir
+        .bases
+        .iter()
+        .find(|b| b.name.eq_ignore_ascii_case(&unique.base_name))
+        .map_or(1, |b| b.req_level);
     item.local_mods = local_mods;
     item.global_mods = global_mods;
 
@@ -2975,5 +3350,82 @@ fn cmod_flags(stat: StatId, mod_type: ModType, value: f32, flags: ModFlags) -> C
         keyword_flags: 0,
         tag_offset: 0,
         tag_len: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::SuffixPoolTax;
+    use std::path::Path;
+
+    fn concoction_candidate(with_elemental_focus: bool) -> CandidateBuild {
+        let mut calc_input = CalcBuildInput::new(95, 2);
+        calc_input.ascendancy_id = 2;
+        let mut main = ActiveSkillInput::new("ShatteringConcoctionPlayer", 20);
+        if with_elemental_focus {
+            main.supports
+                .push(SupportGemInput::new("SupportElementalFocusPlayer", 1));
+        }
+        calc_input.main_skill = main;
+        calc_input.auxiliary_skills = vec![ActiveSkillInput::new("CombatFrenzyPlayer", 20)];
+        CandidateBuild {
+            id: "test-concoction".to_string(),
+            stage: ProgressionStage::Late,
+            niche: NicheKey {
+                main_skill: "ShatteringConcoctionPlayer".to_string(),
+                class_id: 2,
+                ascendancy_id: 2,
+                offense: OffenseAxis::HitCrit,
+                defense: DefenseAxis::EvasionEs,
+            },
+            class_id: 2,
+            ascendancy_id: 2,
+            level: 95,
+            main_skill_id: "ShatteringConcoctionPlayer".to_string(),
+            main_skill_name: "Shattering Concoction".to_string(),
+            support_names: Vec::new(),
+            shared_nodes: Vec::new(),
+            weapon_set1_nodes: Vec::new(),
+            weapon_set2_nodes: Vec::new(),
+            ascendancy_nodes: Vec::new(),
+            auxiliary_skill_names: Vec::new(),
+            disconnected: DisconnectedAllocations::default(),
+            highway_pool: HighwayAttributePool::default(),
+            jewel_radii: Vec::new(),
+            affix_picks: Vec::new(),
+            unique_names: Vec::new(),
+            weapon_base: "Unarmed".to_string(),
+            suffix_tax: SuffixPoolTax::default(),
+            earned_sources: EarnedSources::default(),
+            calc_input,
+        }
+    }
+
+    #[test]
+    fn combat_frenzy_earns_zero_charges_with_elemental_focus() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let ir = pob_ir::loader::deserialize_ir(&root.join("data/ir.rkyv")).expect("IR");
+        let engine = CalcEngine::new();
+        let mut scratch = ScratchEval::new();
+
+        let mut blocked = concoction_candidate(true);
+        sync_earned_conditions(&ir, &mut blocked);
+        assert!(
+            !blocked.calc_input.earned_conditions.use_frenzy_charges,
+            "Combat Frenzy must not be earned when Elemental Focus blocks Freeze"
+        );
+        let calc = engine.evaluate(&ir, &blocked.calc_input, &mut scratch);
+        assert_eq!(calc.frenzy_charges, 0.0);
+        assert!(!calc.can_inflict_freeze);
+
+        let mut allowed = concoction_candidate(false);
+        sync_earned_conditions(&ir, &mut allowed);
+        assert!(
+            allowed.calc_input.earned_conditions.use_frenzy_charges,
+            "Combat Frenzy should be earned when the Cold Concoction can Freeze"
+        );
+        let calc = engine.evaluate(&ir, &allowed.calc_input, &mut scratch);
+        assert!(calc.frenzy_charges > 0.0);
     }
 }

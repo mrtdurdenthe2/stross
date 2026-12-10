@@ -93,6 +93,12 @@ enum CommandKind {
         /// Enable the modular Day-0 1.0.0 Shadow mechanics overlay.
         #[arg(long)]
         shadow_overlay: bool,
+        /// Restrict the sweep to one main skill (id or display name).
+        #[arg(long)]
+        main_skill: Option<String>,
+        /// Restrict the sweep to one progression stage (`early|mid|late`).
+        #[arg(long)]
+        stage: Option<String>,
         /// Optional output JSON file path (prints to stdout when omitted).
         #[arg(long)]
         out: Option<PathBuf>,
@@ -127,6 +133,25 @@ enum CommandKind {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Audit an externally authored build (share code or XML file) against
+    /// Headless PoB2, `pob-calc`, and `pob-sim`.
+    AuditBuild {
+        /// File containing a PoB2 share code or raw PoB2 XML.
+        #[arg(long)]
+        file: PathBuf,
+        /// Compiled IR archive.
+        #[arg(long, default_value = "data/ir.rkyv")]
+        ir: PathBuf,
+        /// Vendored PathOfBuilding-PoE2 checkout.
+        #[arg(long, default_value = "vendor/PathOfBuilding-PoE2")]
+        pob_dir: PathBuf,
+        /// Number of Headless PoB2 workers (clamped to 1..=4).
+        #[arg(long, default_value_t = 2)]
+        workers: usize,
+        /// Optional output JSON file path (prints to stdout when omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Export an optimized build back to Path of Building 2 share code.
     ExportPob {
         /// Compiled IR archive.
@@ -150,6 +175,10 @@ enum CommandKind {
         /// Enable the modular Day-0 1.0.0 Shadow mechanics overlay.
         #[arg(long)]
         shadow_overlay: bool,
+        /// Restrict the sweep to one main skill (id or display name), locked
+        /// to the requested stage (mirrors `optimize --main-skill --stage`).
+        #[arg(long)]
+        main_skill: Option<String>,
         /// Optional output file path (prints to stdout when omitted).
         #[arg(long)]
         out: Option<PathBuf>,
@@ -191,14 +220,18 @@ fn main() -> Result<()> {
             bcd_cycles,
             sa_iters,
             shadow_overlay,
+            main_skill,
+            stage,
             out,
-        } => optimize(
+        } => optimize_filtered(
             &ir,
             seed,
             threads,
             bcd_cycles,
             sa_iters,
             shadow_overlay,
+            main_skill.as_deref(),
+            stage.as_deref(),
             out.as_deref(),
         ),
         CommandKind::Audit {
@@ -222,6 +255,13 @@ fn main() -> Result<()> {
             shadow_overlay,
             out.as_deref(),
         ),
+        CommandKind::AuditBuild {
+            file,
+            ir,
+            pob_dir,
+            workers,
+            out,
+        } => audit_build(&ir, &pob_dir, workers, &file, out.as_deref()),
         CommandKind::ExportPob {
             ir,
             seed,
@@ -230,6 +270,7 @@ fn main() -> Result<()> {
             rank,
             raw,
             shadow_overlay,
+            main_skill,
             out,
         } => export_pob(
             &ir,
@@ -239,18 +280,22 @@ fn main() -> Result<()> {
             rank,
             raw,
             shadow_overlay,
+            main_skill.as_deref(),
             out.as_deref(),
         ),
     }
 }
 
-fn optimize(
+#[allow(clippy::too_many_arguments)]
+fn optimize_filtered(
     ir_path: &Path,
     seed: u64,
     threads: usize,
     bcd_cycles: usize,
     sa_iters: usize,
     shadow_overlay_enabled: bool,
+    main_skill_filter: Option<&str>,
+    stage_filter: Option<&str>,
     out_path: Option<&Path>,
 ) -> Result<()> {
     let ir = pob_ir::deserialize_ir(ir_path)
@@ -259,12 +304,21 @@ fn optimize(
         enabled: shadow_overlay_enabled,
         ..Default::default()
     };
+    let stage_filter = match stage_filter.map(str::to_ascii_lowercase).as_deref() {
+        Some("early") => Some(pob_opt::ProgressionStage::Early),
+        Some("mid") => Some(pob_opt::ProgressionStage::Mid),
+        Some("late") => Some(pob_opt::ProgressionStage::Late),
+        Some(other) => bail!("invalid --stage `{other}`; expected early|mid|late"),
+        None => None,
+    };
     let config = pob_opt::OptimizerConfig {
         seed,
         bcd_cycles: bcd_cycles.max(1),
         sa_iterations_per_cycle: sa_iters.max(1),
         threads: threads.clamp(1, 6),
         shadow_overlay,
+        main_skill_filter: main_skill_filter.map(str::to_string),
+        stage_filter,
         ..pob_opt::OptimizerConfig::default()
     };
     let result = pob_opt::optimize_shadow_builds(&ir, &config);
@@ -491,6 +545,33 @@ fn audit(
     Ok(())
 }
 
+fn audit_build(
+    ir_path: &Path,
+    pob_dir: &Path,
+    workers: usize,
+    file: &Path,
+    out_path: Option<&Path>,
+) -> Result<()> {
+    let report = pob_cli::reference_audit::run_reference_audit_file(
+        ir_path,
+        pob_dir,
+        workers.clamp(1, 4),
+        file,
+    )?;
+    let rendered = serde_json::to_string_pretty(&report)?;
+    if let Some(path) = out_path {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, &rendered)
+            .with_context(|| format!("failed to write audit output to {}", path.display()))?;
+    }
+    println!("{rendered}");
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn export_pob(
     ir_path: &Path,
@@ -500,6 +581,7 @@ fn export_pob(
     rank: usize,
     raw: bool,
     shadow_overlay_enabled: bool,
+    main_skill_filter: Option<&str>,
     out_path: Option<&Path>,
 ) -> Result<()> {
     let stage = match stage_str.to_ascii_lowercase().as_str() {
@@ -517,6 +599,10 @@ fn export_pob(
             enabled: shadow_overlay_enabled,
             ..Default::default()
         },
+        // A locked export (--main-skill) mirrors `optimize --main-skill
+        // --stage` exactly, including the stage-filtered task seeding.
+        main_skill_filter: main_skill_filter.map(str::to_string),
+        stage_filter: main_skill_filter.map(|_| stage),
         ..pob_opt::OptimizerConfig::default()
     };
     let result = pob_opt::optimize_shadow_builds(&ir, &config);

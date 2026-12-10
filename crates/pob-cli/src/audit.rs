@@ -206,6 +206,12 @@ pub struct BuildPerturbationCurve {
     pub kiting_downtime: ScenarioScore,
     pub combined_worst_case: ScenarioScore,
     pub worst_case_retention_pct: f64,
+    /// True when the build's damage is gated by flask charges (Concoctions):
+    /// charges bank through boss downtime, so 100% retention under the
+    /// downtime sweep is legitimate. Time-limited builds must strictly
+    /// degrade under the combined scenario.
+    #[serde(default)]
+    pub flask_charge_limited: bool,
 }
 
 /// Aggregate result for Suite (C): Adversarial Perturbation Audit.
@@ -787,13 +793,13 @@ fn run_blind_historical_sanity(opt: &pob_opt::OptimizationResult) -> BlindSanity
             cold_res: 75.0,
             lightning_res: 75.0,
             chaos_res: 50.0,
-            smooth_ehp: 20_000.0,
+            smooth_ehp: 12_000.0,
             phys_max_hit_continuous: 6_500.0,
             fire_max_hit_continuous: 14_500.0,
             cold_max_hit_continuous: 14_500.0,
             lightning_max_hit_continuous: 14_500.0,
             chaos_max_hit_continuous: 6_500.0,
-            recovery_per_sec: 320.0,
+            recovery_per_sec: 0.0,
             combined_dps: sim.sheet_dps,
             speed: 4.0,
             mana_cost: 10.0,
@@ -1131,6 +1137,7 @@ fn run_adversarial_perturbations(
                 kiting_downtime: scenario_score("kiting_downtime", base_dps, kiting_dps),
                 worst_case_retention_pct: combined.retention_pct,
                 combined_worst_case: combined,
+                flask_charge_limited: profile.main_skill.flask_charge_cost > 0.0,
             }
         })
         .collect();
@@ -1155,15 +1162,20 @@ fn run_adversarial_perturbations(
         .map(|c| c.worst_case_retention_pct)
         .fold(0.0_f64, f64::max);
 
-    // Every build must yield positive, finite worst-case DPS and exhibit non-zero
-    // perturbation degradation under kiting/combined scenarios.
+    // Every build must yield positive, finite worst-case DPS, and the combined
+    // perturbations must never *increase* DPS. Time-limited builds must
+    // strictly degrade (downtime always costs them casts). Equality is
+    // legitimate only for flask-charge-limited builds (Concoctions): charges
+    // bank during boss downtime and are spent after it, so a 3s phase pause
+    // inside a 12s fight costs them nothing when attack speed has slack.
     let passed = !curves.is_empty()
         && curves.iter().all(|c| {
             c.base_dps.is_finite()
                 && c.base_dps > 0.0
                 && c.combined_worst_case.dps.is_finite()
                 && c.combined_worst_case.dps > 0.0
-                && c.combined_worst_case.dps < c.base_dps
+                && c.combined_worst_case.dps <= c.base_dps
+                && (c.flask_charge_limited || c.combined_worst_case.dps < c.base_dps)
         });
 
     AdversarialPerturbationReport {

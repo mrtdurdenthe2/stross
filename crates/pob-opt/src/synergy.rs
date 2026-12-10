@@ -967,6 +967,7 @@ mod tests {
             disconnected: Default::default(),
             highway_pool: Default::default(),
             jewel_radii: vec![],
+            affix_picks: Vec::new(),
             unique_names: vec![],
             weapon_base: "Steelpoint Quarterstaff".to_string(),
             suffix_tax: Default::default(),

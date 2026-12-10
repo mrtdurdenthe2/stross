@@ -49,10 +49,20 @@ pub struct BuildSpec {
     pub attribute_int_nodes: Vec<u64>,
     #[serde(default)]
     pub items: Vec<ItemSpec>,
+    /// Jewels socketed into tree jewel sockets (`<Sockets>` in the tree spec).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jewel_sockets: Vec<JewelSocketSpec>,
     #[serde(default)]
     pub skill_groups: Vec<SkillGroupSpec>,
     #[serde(default)]
     pub config: Vec<ConfigInput>,
+}
+
+/// One socketed jewel: item id mapped to a passive-tree jewel socket node id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JewelSocketSpec {
+    pub item_id: u32,
+    pub node_id: u64,
 }
 
 /// A rare or unique item. `raw` is the item text PoB2 copies from the game.
@@ -238,6 +248,7 @@ pub fn generate_pob2_xml(spec: &BuildSpec) -> String {
     };
     let has_spec_children = !spec.weapon_set1_nodes.is_empty()
         || !spec.weapon_set2_nodes.is_empty()
+        || !spec.jewel_sockets.is_empty()
         || !spec.attribute_str_nodes.is_empty()
         || !spec.attribute_dex_nodes.is_empty()
         || !spec.attribute_int_nodes.is_empty();
@@ -267,6 +278,17 @@ pub fn generate_pob2_xml(spec: &BuildSpec) -> String {
                 "      <WeaponSet2 nodes=\"{}\"/>",
                 join_nodes(&spec.weapon_set2_nodes)
             );
+        }
+        if !spec.jewel_sockets.is_empty() {
+            xml.push_str("      <Sockets>\n");
+            for socket in &spec.jewel_sockets {
+                let _ = writeln!(
+                    xml,
+                    "        <Socket itemId=\"{}\" nodeId=\"{}\"/>",
+                    socket.item_id, socket.node_id
+                );
+            }
+            xml.push_str("      </Sockets>\n");
         }
         if !spec.attribute_str_nodes.is_empty()
             || !spec.attribute_dex_nodes.is_empty()
@@ -341,9 +363,15 @@ pub fn generate_pob2_xml(spec: &BuildSpec) -> String {
     xml.push_str(">\n");
     for item in &spec.items {
         if let Some(slot) = &item.slot {
+            // PoB2 only applies flask/charm items from slots marked active.
+            let active = if slot.starts_with("Flask") || slot.starts_with("Charm") {
+                " active=\"true\""
+            } else {
+                ""
+            };
             let _ = writeln!(
                 xml,
-                "      <Slot name=\"{}\" itemId=\"{}\"/>",
+                "      <Slot name=\"{}\" itemId=\"{}\"{active}/>",
                 escape_attr(slot),
                 item.id
             );
@@ -429,6 +457,7 @@ pub fn parse_pob2_xml(xml: &str) -> Result<BuildSpec> {
         attribute_dex_nodes: Vec::new(),
         attribute_int_nodes: Vec::new(),
         items: Vec::new(),
+        jewel_sockets: Vec::new(),
         skill_groups: Vec::new(),
         config: Vec::new(),
     };
@@ -497,6 +526,14 @@ pub fn parse_pob2_xml(xml: &str) -> Result<BuildSpec> {
                             .filter(|node| !node.is_empty())
                             .filter_map(|node| node.parse::<u64>().ok())
                             .collect();
+                    }
+                }
+                b"Socket" => {
+                    if let (Some(item_id), Some(node_id)) = (
+                        attr_u32(&element, b"itemId"),
+                        attr_value(&element, b"nodeId").and_then(|v| v.parse::<u64>().ok()),
+                    ) {
+                        spec.jewel_sockets.push(JewelSocketSpec { item_id, node_id });
                     }
                 }
                 b"AttributeOverride" => {
@@ -735,6 +772,7 @@ fn base_spec(
         attribute_dex_nodes: Vec::new(),
         attribute_int_nodes: Vec::new(),
         items,
+        jewel_sockets: Vec::new(),
         skill_groups,
         config,
     }
@@ -1908,6 +1946,7 @@ mod tests {
             attribute_dex_nodes: Vec::new(),
             attribute_int_nodes: Vec::new(),
             items: Vec::new(),
+            jewel_sockets: Vec::new(),
             skill_groups: Vec::new(),
             config: Vec::new(),
         };

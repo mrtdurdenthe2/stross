@@ -70,7 +70,35 @@ pub fn support_overlap(a: &CandidateBuild, b: &CandidateBuild) -> f64 {
 #[must_use]
 pub fn optimize_shadow_builds(ir: &GameIr, config: &OptimizerConfig) -> OptimizationResult {
     let started = Instant::now();
-    let niches = shadow_niche_grid(ir);
+    let mut niches = shadow_niche_grid(ir);
+    if let Some(filter) = &config.main_skill_filter {
+        niches.retain(|n| {
+            n.main_skill == *filter
+                || ir.skills
+                    .iter()
+                    .any(|s| s.id == n.main_skill && s.name.eq_ignore_ascii_case(filter))
+        });
+        if niches.is_empty()
+            && let Some(skill) = ir.skills.iter().find(|s| {
+                !s.is_support
+                    && (s.id == *filter || s.name.eq_ignore_ascii_case(filter))
+            })
+        {
+            // Locked skill outside the Shadow grid (e.g. a human reference
+            // caster): sweep it across every class/ascendancy pairing.
+            for class in &ir.passive_graph.classes {
+                for asc in class.ascendancies.iter().take(2) {
+                    niches.push(NicheKey {
+                        main_skill: skill.id.clone(),
+                        class_id: class.class_id,
+                        ascendancy_id: u32::from(asc.ascend_id),
+                        offense: OffenseAxis::HitCrit,
+                        defense: DefenseAxis::EvasionEs,
+                    });
+                }
+            }
+        }
+    }
 
     // 1. Pre-search 2-piece superadditive synergy screening.
     let screening_baseline = build_synergy_baseline(ir, niches.first());
@@ -84,11 +112,14 @@ pub fn optimize_shadow_builds(ir: &GameIr, config: &OptimizerConfig) -> Optimiza
         screen_synergy_pairs(ir, &screening_baseline, &late_budget, &sim_cfg, 0.05);
 
     // 2. Build deterministic task list across (niche, stage).
-    let stages = ProgressionStage::all();
+    let stages: Vec<ProgressionStage> = config.stage_filter.map_or_else(
+        || ProgressionStage::all().to_vec(),
+        |s| vec![s],
+    );
     let mut tasks: Vec<(usize, NicheKey, ProgressionStage)> =
         Vec::with_capacity(niches.len() * stages.len());
     for niche in &niches {
-        for stage in stages {
+        for &stage in &stages {
             let task_idx = tasks.len();
             tasks.push((task_idx, niche.clone(), stage));
         }
@@ -327,6 +358,22 @@ fn select_coupled_progression_plan(
         }
     }
 
+    // Stage-filtered sweeps (e.g. a locked `--stage late` run) leave some
+    // pools empty: fill missing slots with the best available candidate so
+    // the plan still surfaces the swept stage's winner.
+    if candidates.is_empty() {
+        let best_of = |pool: &[EvaluatedCandidate]| top_k_for_stage(pool, 1).into_iter().next();
+        if let Some(any) = best_of(early_pool)
+            .or_else(|| best_of(mid_pool))
+            .or_else(|| best_of(late_pool))
+        {
+            let e = best_of(early_pool).unwrap_or_else(|| any.clone());
+            let m = best_of(mid_pool).unwrap_or_else(|| any.clone());
+            let l = best_of(late_pool).unwrap_or_else(|| any.clone());
+            candidates.push(score_triple(&e, &m, &l, config));
+        }
+    }
+
     candidates
         .into_iter()
         .max_by(|a, b| {
@@ -476,6 +523,7 @@ fn build_synergy_baseline(ir: &GameIr, first_niche: Option<&NicheKey>) -> Candid
         disconnected: Default::default(),
         highway_pool: Default::default(),
         jewel_radii: Vec::new(),
+        affix_picks: Vec::new(),
         unique_names: Vec::new(),
         weapon_base: "Baseline Quarterstaff".to_string(),
         suffix_tax: Default::default(),
@@ -530,6 +578,7 @@ mod tests {
             disconnected: Default::default(),
             highway_pool: Default::default(),
             jewel_radii: Vec::new(),
+            affix_picks: Vec::new(),
             unique_names: Vec::new(),
             weapon_base: String::new(),
             suffix_tax: SuffixPoolTax::default(),

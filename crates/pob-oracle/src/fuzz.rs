@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use pob_calc::input::{ActiveSkillInput, CalcBuildInput, SupportGemInput};
+use pob_calc::input::{ActiveSkillInput, CalcBuildInput, SocketedJewel, SupportGemInput};
 use pob_calc::mod_db::ScratchEval;
 use pob_calc::pipeline::{CalcEngine, CalcOutput};
 use pob_calc::weapon::{EquipmentSet, ParsedItem, RuneSocket};
@@ -25,7 +25,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::worker::{OracleOutput, OraclePool};
 use crate::xml_builder::{
-    BuildSpec, ConfigInput, ItemSpec, SkillGemSpec, SkillGroupSpec, generate_pob2_xml,
+    BuildSpec, ConfigInput, ItemSpec, JewelSocketSpec, SkillGemSpec, SkillGroupSpec,
+    generate_pob2_xml,
 };
 
 /// Relative error of `actual` against `expected`.
@@ -527,6 +528,80 @@ fn generate_build(ir: &GameIr, index: usize, seed: u64, rng: &mut ChaCha8Rng) ->
         item_id += 1;
     }
 
+    // Socketed jewels in reachable allocated jewel sockets (plain rare jewels
+    // with global mods; exercised end-to-end through calc, XML, and PoB2).
+    let mut jewel_sockets: Vec<JewelSocketSpec> = Vec::new();
+    let mut socketed_jewels: Vec<SocketedJewel> = Vec::new();
+    let allocated_sockets: Vec<u32> = nodes
+        .iter()
+        .filter(|&&nid| {
+            ir.passive_graph
+                .node(nid as u32)
+                .is_some_and(|n| n.node_type == PassiveNodeType::JewelSocket)
+        })
+        .map(|&nid| nid as u32)
+        .collect();
+    for (socket_idx, &socket_node_id) in allocated_sockets.iter().take(3).enumerate() {
+        let base_name = ["Sapphire", "Ruby", "Emerald", "Diamond"][socket_idx % 4];
+        let mut templates = vec![
+            Template::CritChance,
+            Template::CritDamage,
+            Template::AttackSpeed,
+            Template::CastSpeed,
+            Template::Life,
+            Template::EnergyShield,
+            Template::LifeInc,
+            Template::Accuracy,
+        ];
+        templates.shuffle(rng);
+        let mod_count = rng.gen_range(2..=4_usize);
+        let mut mod_lines = Vec::new();
+        let mut jewel_mods: Vec<CompiledMod> = Vec::new();
+        for template in templates.into_iter().take(mod_count) {
+            let (line, mods) = roll_mod(template, rng, level);
+            mod_lines.push(line);
+            for (stat, mod_type, value, flags) in mods {
+                jewel_mods.push(CompiledMod {
+                    stat: stat.as_u16(),
+                    mod_type,
+                    value,
+                    flags: flags.bits(),
+                    keyword_flags: 0,
+                    tag_offset: 0,
+                    tag_len: 0,
+                });
+            }
+        }
+        let raw = item_text(
+            &format!("{base_name} of the Forge"),
+            base_name,
+            level,
+            0,
+            0,
+            &[],
+            &mod_lines,
+        );
+        items.push(ItemSpec {
+            id: item_id,
+            raw,
+            slot: None,
+        });
+        jewel_sockets.push(JewelSocketSpec {
+            item_id,
+            node_id: u64::from(socket_node_id),
+        });
+        socketed_jewels.push(SocketedJewel {
+            node_id: socket_node_id,
+            name: format!("{base_name} of the Forge"),
+            base_name: base_name.to_string(),
+            mods: jewel_mods,
+            radius_small_mods: Vec::new(),
+            radius_notable_mods: Vec::new(),
+            radius: 0.0,
+        });
+        item_id += 1;
+    }
+
     let gem = SkillGemSpec {
         name_spec: skill_name(ir, skill_id),
         skill_id: skill_id.to_string(),
@@ -581,6 +656,7 @@ fn generate_build(ir: &GameIr, index: usize, seed: u64, rng: &mut ChaCha8Rng) ->
         attribute_dex_nodes: Vec::new(),
         attribute_int_nodes: Vec::new(),
         items,
+        jewel_sockets,
         skill_groups: vec![SkillGroupSpec {
             label: skill_name(ir, skill_id),
             enabled: true,
@@ -598,6 +674,7 @@ fn generate_build(ir: &GameIr, index: usize, seed: u64, rng: &mut ChaCha8Rng) ->
     input.ascendancy_id = u32::from(ascendancy.ascend_id);
     input.shared_nodes = nodes.iter().map(|node| *node as u32).collect();
     input.active_weapon_set = if use_second_set { 2 } else { 1 };
+    input.jewels = socketed_jewels;
     input.items = parsed;
     let mut active = ActiveSkillInput::new(skill_id, gem_level);
     for support in &supports {
@@ -766,6 +843,17 @@ fn grow_tree(ir: &GameIr, start_node_id: u32, level: u32, rng: &mut ChaCha8Rng) 
         let Some(node) = graph.node(candidate) else {
             continue;
         };
+        if node.node_type == PassiveNodeType::JewelSocket {
+            if !rng.gen_bool(0.4) {
+                continue;
+            }
+            visited.insert(candidate);
+            selected.insert(candidate);
+            let mut neighbours = graph.neighbours(candidate).to_vec();
+            neighbours.shuffle(rng);
+            frontier.extend(neighbours);
+            continue;
+        }
         if !node_is_safe(ir, node) {
             continue;
         }
@@ -816,6 +904,7 @@ enum Template {
     AllElementalResist,
     ChaosResist,
     AttackSpeed,
+    CastSpeed,
     CritChance,
     CritDamage,
     Accuracy,
@@ -1064,6 +1153,13 @@ fn roll_mod(
             (
                 format!("{value:.0}% increased Attack Speed"),
                 vec![(StatId::Speed, ModType::Inc, value, ModFlags::Attack)],
+            )
+        }
+        Template::CastSpeed => {
+            let value = roll_range(rng, 4.0, 16.0, level);
+            (
+                format!("{value:.0}% increased Cast Speed"),
+                vec![(StatId::Speed, ModType::Inc, value, ModFlags::Spell)],
             )
         }
         Template::CritChance => {

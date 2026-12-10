@@ -3,6 +3,8 @@
 
 use pob_calc::{CalcBuildInput, CalcOutput};
 use pob_ir::{DisconnectedAllocations, HighwayAttributePool};
+
+use crate::affix_pool::AffixPick;
 use pob_sim::{ClearProxyReport, EarnedSources, ShadowOverlayConfig, SimReport};
 use serde::{Deserialize, Serialize};
 
@@ -175,6 +177,15 @@ pub struct JewelRadiusMod {
 /// A compact defensive suffix-pool accounting summary.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SuffixPoolTax {
+    /// Per-element defensive suffix counts from the calc-side deficits
+    /// (tree resists included), so materialization never starves the
+    /// element the tree does not cover.
+    #[serde(default)]
+    pub fire_res_suffixes_needed: u8,
+    #[serde(default)]
+    pub cold_res_suffixes_needed: u8,
+    #[serde(default)]
+    pub lightning_res_suffixes_needed: u8,
     pub ele_res_suffixes_needed: u8,
     pub chaos_res_suffixes_needed: u8,
     pub attribute_suffixes_needed: u8,
@@ -207,6 +218,10 @@ pub struct CandidateBuild {
     pub disconnected: DisconnectedAllocations,
     pub highway_pool: HighwayAttributePool,
     pub jewel_radii: Vec<JewelRadiusMod>,
+    /// IR affixes currently picked per equipment slot (prefix-suffix state
+    /// for the gear BCD swap trials).
+    #[serde(default)]
+    pub affix_picks: Vec<AffixPick>,
     pub unique_names: Vec<String>,
     pub weapon_base: String,
     pub suffix_tax: SuffixPoolTax,
@@ -283,6 +298,10 @@ pub struct OptimizerConfig {
     pub support_discontinuity_penalty: f64,
     pub shadow_overlay: ShadowOverlayConfig,
     pub threads: usize,
+    /// Restrict the sweep to niches whose main skill id/name matches.
+    pub main_skill_filter: Option<String>,
+    /// Restrict the sweep to a single progression stage.
+    pub stage_filter: Option<ProgressionStage>,
 }
 
 impl Default for OptimizerConfig {
@@ -297,6 +316,8 @@ impl Default for OptimizerConfig {
             support_discontinuity_penalty: 0.03,
             shadow_overlay: ShadowOverlayConfig::default(),
             threads: 4,
+            main_skill_filter: None,
+            stage_filter: None,
         }
     }
 }

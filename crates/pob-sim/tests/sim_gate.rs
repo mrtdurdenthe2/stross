@@ -50,6 +50,7 @@ fn base_skill(name: &str, tags: &[&str]) -> SkillActionSpec {
         hit_chance: 1.0,
         crit_chance: 0.20,
         crit_chance_is_final: false,
+        flask_charge_cost: 0.0,
         crit_multiplier: 2.0,
         poison_chance: 0.0,
         poison_duration_s: 4.0,
@@ -675,6 +676,10 @@ fn gate3_from_calc_output_bridge_runs_simulation() {
         persistent_spirit_ws2: 0.0,
         auxiliary_spirit_reserved: 0.0,
         active_life_flask_recovery_per_sec: 0.0,
+        mana_flask_max_charges: 0.0,
+        mana_flask_charges_per_use: 0.0,
+        mana_flask_recovery: 0.0,
+        flask_charges_per_s_base: 0.0,
         enemy_debuffs: Default::default(),
         ignore_non_neg_ele_res_on_crit: false,
         earned_charges: Default::default(),
@@ -806,4 +811,42 @@ fn gate3_simulate_boss_flask_charm_combo_meta_and_profile_bridge() {
     assert!(rep1.effective_dps > 0.0);
     assert!(rep1.poison_damage_total > 0.0);
     assert!(rep1.impale_damage_total > 0.0);
+}
+
+#[test]
+fn gate3_flask_charge_cost_gates_concoction_casts() {
+    use pob_sim::simulate_boss;
+    let mut main = base_skill("Shattering Concoction", &["Attack", "Projectile"]);
+    main.mana_cost = 0.0;
+    main.flask_charge_cost = 5.0;
+    main.attacks_per_second = 4.0;
+
+    let mut starved = base_profile(main.clone(), EarnedSources::default());
+    starved.mana_flask_max_charges = 20.0;
+    starved.mana_flask_charges_per_use = 10.0;
+    starved.mana_flask_recovery = 0.0;
+    starved.flask_charges_per_s = 1.0;
+    let starved_rep = simulate_boss(&starved, &SimConfig::default());
+    assert!(starved_rep.flask_starved_casts > 0, "pool must starve casts");
+    assert!(
+        starved_rep.casts_completed < 15,
+        "expected flask-gated casts, got {}",
+        starved_rep.casts_completed
+    );
+    assert!(starved_rep.flask_charges_consumed > 0.0);
+    assert!(starved_rep.min_flask_charges_observed >= 0.0);
+    assert!(starved_rep.effective_dps < starved_rep.sheet_dps * 0.5);
+
+    let mut sustained = base_profile(main, EarnedSources::default());
+    sustained.mana_flask_max_charges = 80.0;
+    sustained.mana_flask_charges_per_use = 10.0;
+    sustained.mana_flask_recovery = 0.0;
+    sustained.flask_charges_per_s = 25.0;
+    let sustained_rep = simulate_boss(&sustained, &SimConfig::default());
+    assert_eq!(sustained_rep.flask_starved_casts, 0);
+    assert!(
+        sustained_rep.casts_completed > 40,
+        "expected near-full cadence, got {}",
+        sustained_rep.casts_completed
+    );
 }

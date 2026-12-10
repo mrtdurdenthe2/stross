@@ -47,6 +47,7 @@ fn bare_monk_spec() -> BuildSpec {
         attribute_dex_nodes: Vec::new(),
         attribute_int_nodes: Vec::new(),
         items: Vec::new(),
+        jewel_sockets: Vec::new(),
         skill_groups: Vec::new(),
         config: Vec::new(),
     }

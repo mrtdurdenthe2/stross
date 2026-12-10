@@ -116,6 +116,7 @@ struct RuntimeSkill {
     consumes: Vec<CombatResource>,
     next_ready_s: f64,
     oom_hold: bool,
+    flask_hold: bool,
 }
 
 /// Discrete-event Pinnacle Boss simulator.
@@ -179,6 +180,7 @@ impl BossSimulator {
                 consumes,
                 next_ready_s: 0.0,
                 oom_hold: false,
+                flask_hold: false,
             });
         }
 
@@ -225,7 +227,10 @@ impl BossSimulator {
             resource_active_until: Vec::new(),
             earned_resources: earned,
             missing_producers,
-            report: SimReport::default(),
+            report: SimReport {
+                min_flask_charges_observed: flask_charges,
+                ..SimReport::default()
+            },
             poison_stack_samples: 0.0,
             poison_stack_sample_count: 0,
             expected_crits: 0.0,
@@ -529,6 +534,29 @@ impl BossSimulator {
 
         self.mana -= cost;
         self.min_mana = self.min_mana.min(self.mana);
+
+        // Flask-charge-cost skills (Concoction throws) additionally gate on
+        // the Mana Flask charge pool; the cast is delayed tick-by-tick until
+        // passive generation refills the pool, exactly like an OOM hold.
+        let flask_cost = spec.flask_charge_cost.max(0.0);
+        if flask_cost > 0.0 {
+            if self.flask_charges + TIME_EPS < flask_cost {
+                if !self.skills[index].flask_hold {
+                    self.report.flask_starved_casts =
+                        self.report.flask_starved_casts.saturating_add(1);
+                    self.skills[index].flask_hold = true;
+                }
+                return false;
+            }
+            self.flask_charges = (self.flask_charges - flask_cost).max(0.0);
+            self.report.flask_charges_consumed += flask_cost;
+            self.report.min_flask_charges_observed = self
+                .report
+                .min_flask_charges_observed
+                .min(self.flask_charges);
+            self.skills[index].flask_hold = false;
+        }
+
         self.report.casts_attempted = self.report.casts_attempted.saturating_add(1);
         self.report.casts_completed = self.report.casts_completed.saturating_add(1);
         self.skills[index].oom_hold = false;
@@ -1168,9 +1196,12 @@ pub fn profile_from_calc_output(
         input.main_skill.skill_id.clone()
     };
     let lower = name.to_ascii_lowercase();
-    let is_trap = lower.contains("trap");
+    // Concoction skills are thrown projectiles, not traps or melee skills.
+    let is_concoction = lower.contains("concoction");
+    let is_trap = !is_concoction && lower.contains("trap");
     let is_engulf_trigger = lower.contains("engulf");
-    let is_melee = !is_trap && !lower.contains("bow") && !lower.contains("spell");
+    let is_melee =
+        !is_trap && !is_concoction && !lower.contains("bow") && !lower.contains("spell");
 
     let hit_chance = (output.hit_chance / 100.0).clamp(0.0, 1.0);
     let crit_chance = (output.crit_chance / 100.0).clamp(0.0, 1.0);
@@ -1227,6 +1258,9 @@ pub fn profile_from_calc_output(
     if is_trap {
         tags.push(String::from("Trap"));
     }
+    if is_concoction {
+        tags.push(String::from("Projectile"));
+    }
 
     let main_skill = SkillActionSpec {
         name,
@@ -1242,6 +1276,7 @@ pub fn profile_from_calc_output(
         }
         .max(0.0),
         mana_cost: output.mana_cost.max(0.0),
+        flask_charge_cost: output.flask_charge_cost_per_cast.max(0.0),
         cooldown_s: 0.0,
         setup_delay_s: if is_trap { 0.4 } else { 0.0 },
         overlap_count: 1,
@@ -1277,6 +1312,10 @@ pub fn profile_from_calc_output(
         chains_or_pierces: 0,
         earned_sources: earned,
         weapon_swap_time_s: 0.25,
+        mana_flask_max_charges: output.mana_flask_max_charges.max(0.0),
+        mana_flask_charges_per_use: output.mana_flask_charges_per_use.max(0.0),
+        mana_flask_recovery: output.mana_flask_recovery.max(0.0),
+        flask_charges_per_s: output.flask_charges_per_s.max(0.0),
         ..SimBuildProfile::default()
     }
 }
@@ -1371,6 +1410,7 @@ impl SimBuildProfile {
         }
         .max(0.0),
             mana_cost: output.mana_cost.max(0.0),
+            flask_charge_cost: output.flask_charge_cost_per_cast.max(0.0),
             cooldown_s: 0.0,
             setup_delay_s: if is_trap {
                 snapshot.skill.cast_time.max(0.0)
@@ -1410,6 +1450,10 @@ impl SimBuildProfile {
             chains_or_pierces: 0,
             earned_sources,
             weapon_swap_time_s: 0.25,
+            mana_flask_max_charges: output.mana_flask_max_charges.max(0.0),
+            mana_flask_charges_per_use: output.mana_flask_charges_per_use.max(0.0),
+            mana_flask_recovery: output.mana_flask_recovery.max(0.0),
+            flask_charges_per_s: output.flask_charges_per_s.max(0.0),
             ..Self::default()
         }
     }

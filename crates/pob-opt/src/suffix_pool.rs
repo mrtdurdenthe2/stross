@@ -161,6 +161,9 @@ pub fn compute_suffix_tax(
         total_armour_suffix_slots.saturating_sub(total_defensive_suffix_slots);
 
     SuffixPoolTax {
+        fire_res_suffixes_needed: fire_slots,
+        cold_res_suffixes_needed: cold_slots,
+        lightning_res_suffixes_needed: light_slots,
         ele_res_suffixes_needed,
         chaos_res_suffixes_needed,
         attribute_suffixes_needed,
@@ -196,7 +199,7 @@ pub fn materialize_legal_suffixes(
     apply_highway_assignments_within_capacity(input, tax);
 
     let values = StageSuffixValues::for_stage(budget.stage);
-    let (mut fire_res, mut cold_res, mut light_res, mut str_cur, mut dex_cur, mut int_cur) =
+    let (fire_res, cold_res, light_res, mut str_cur, mut dex_cur, mut int_cur) =
         estimate_resists_and_attrs(input);
     let (req_str, req_dex, req_int) = max_attribute_requirements(&input.items);
 
@@ -206,18 +209,44 @@ pub fn materialize_legal_suffixes(
             + usize::from(tax.attribute_suffixes_needed),
     );
 
-    for _ in 0..tax.ele_res_suffixes_needed {
-        let stat = if fire_res <= cold_res && fire_res <= light_res {
-            fire_res += f64::from(values.ele_res);
-            StatId::FireResist
-        } else if cold_res <= light_res {
-            cold_res += f64::from(values.ele_res);
-            StatId::ColdResist
-        } else {
-            light_res += f64::from(values.ele_res);
-            StatId::LightningResist
-        };
-        suffix_mods.push(flat_base_mod(stat, values.ele_res));
+    // Per-element counts come from the calc-side deficits (tree resists
+    // included); round-robin across elements so a slot shortage is spread
+    // over deficits instead of starving the last element.
+    let mut ele_counts = [
+        (StatId::FireResist, tax.fire_res_suffixes_needed),
+        (StatId::ColdResist, tax.cold_res_suffixes_needed),
+        (StatId::LightningResist, tax.lightning_res_suffixes_needed),
+    ];
+    // Fallback for legacy tax values with no per-element split: derive the
+    // split from the items-only estimate.
+    if ele_counts.iter().all(|&(_, n)| n == 0) && tax.ele_res_suffixes_needed > 0 {
+        let mut remaining = tax.ele_res_suffixes_needed;
+        let mut est = [fire_res, cold_res, light_res];
+        while remaining > 0 {
+            let idx = if est[0] <= est[1] && est[0] <= est[2] {
+                0
+            } else if est[1] <= est[2] {
+                1
+            } else {
+                2
+            };
+            est[idx] += f64::from(values.ele_res);
+            ele_counts[idx].1 = ele_counts[idx].1.saturating_add(1);
+            remaining -= 1;
+        }
+    }
+    loop {
+        let mut placed_any = false;
+        for (stat, count) in &mut ele_counts {
+            if *count > 0 {
+                *count -= 1;
+                suffix_mods.push(flat_base_mod(*stat, values.ele_res));
+                placed_any = true;
+            }
+        }
+        if !placed_any {
+            break;
+        }
     }
 
     for _ in 0..tax.chaos_res_suffixes_needed {

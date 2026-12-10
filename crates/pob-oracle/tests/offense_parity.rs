@@ -42,6 +42,7 @@ fn shattering_concoction_flat_damage_is_not_counted_twice() {
             attribute_dex_nodes: vec![],
             attribute_int_nodes: vec![],
             items: vec![],
+            jewel_sockets: vec![],
             skill_groups: vec![SkillGroupSpec {
                 label: "Shattering Concoction".into(),
                 enabled: true,
@@ -199,6 +200,7 @@ fn bow_damage_more_sources_are_rounded_separately() {
                 passive_nodes: nodes.iter().copied().map(u64::from).collect(),
                 weapon_set1_nodes: vec![], weapon_set2_nodes: vec![], ascendancy_nodes: vec![],
                 attribute_str_nodes: vec![], attribute_dex_nodes: vec![], attribute_int_nodes: vec![],
+                jewel_sockets: vec![],
                 items: vec![ItemSpec {
                     id: 1, slot: Some("Weapon 1".into()),
                     raw: "Rarity: RARE\nTest Bow\nObliterator Bow\n--------\nItem Level: 95\nQuality: 20\n--------\nAdds 43 to 84 Physical Damage\n216% increased Physical Damage\n51% increased Critical Hit Chance\n".into(),

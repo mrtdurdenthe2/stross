@@ -153,6 +153,8 @@ pub struct SkillActionSpec {
     pub is_engulf_trigger: bool,
     pub attacks_per_second: f64,
     pub mana_cost: f64,
+    /// Mana Flask charges consumed per cast (Concoction throws; 0 otherwise).
+    pub flask_charge_cost: f64,
     pub cooldown_s: f64,
     pub setup_delay_s: f64,
     pub overlap_count: u32,
@@ -231,6 +233,7 @@ impl Default for SkillActionSpec {
             is_engulf_trigger: false,
             attacks_per_second: 1.5,
             mana_cost: 10.0,
+            flask_charge_cost: 0.0,
             cooldown_s: 0.0,
             setup_delay_s: 0.0,
             overlap_count: 1,
@@ -440,6 +443,12 @@ pub struct SimReport {
     pub trap_detonations: u32,
     pub weapon_swaps: u32,
     pub flask_uses: u32,
+    /// Casts delayed because the Mana Flask charge pool was insufficient.
+    pub flask_starved_casts: u32,
+    /// Lowest Mana Flask charge pool observed during the fight.
+    pub min_flask_charges_observed: f64,
+    /// Total Mana Flask charges consumed by flask-cost skills.
+    pub flask_charges_consumed: f64,
     pub charm_procs: u32,
     pub meta_triggers: u32,
     pub combo_finisher_triggers: u32,

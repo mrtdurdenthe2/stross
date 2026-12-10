@@ -8,6 +8,7 @@
 //! MAP-Elites quality-diversity archiving, and coupled Early -> Mid -> Late
 //! progression solving.
 
+pub mod affix_pool;
 pub mod bcd;
 pub mod contract;
 pub mod map_elites;

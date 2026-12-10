@@ -100,14 +100,22 @@ fn gate5_audit_suite_passes() {
         assert!(
             curve.combined_worst_case.dps.is_finite()
                 && curve.combined_worst_case.dps > 0.0
-                && curve.combined_worst_case.dps < curve.base_dps,
+                // Equality is legitimate only for flask-charge-limited builds
+                // (Concoctions bank charges through boss downtime);
+                // time-limited builds must strictly degrade, and no build
+                // may gain DPS from perturbations.
+                && curve.combined_worst_case.dps <= curve.base_dps
+                && (curve.flask_charge_limited
+                    || curve.combined_worst_case.dps < curve.base_dps),
             "build {} perturbation curve invalid: base={}, combined={}",
             curve.build_id,
             curve.base_dps,
             curve.combined_worst_case.dps
         );
         assert!(
-            curve.worst_case_retention_pct > 0.0 && curve.worst_case_retention_pct < 100.0,
+            curve.worst_case_retention_pct > 0.0
+                && curve.worst_case_retention_pct <= 100.0
+                && (curve.flask_charge_limited || curve.worst_case_retention_pct < 100.0),
             "unexpected retention {} for {}",
             curve.worst_case_retention_pct,
             curve.build_id
@@ -184,5 +192,93 @@ fn gate5_export_pob_cli_produces_valid_share_code() {
         )),
         "exported config contains unexpected settings: {:?}",
         spec.config
+    );
+}
+
+#[test]
+fn gate5_combat_frenzy_not_exported_with_elemental_focus() {
+    use pob_calc::input::{ActiveSkillInput, CalcBuildInput, SupportGemInput};
+    use pob_calc::HighwayAttributePool;
+    use pob_cli::export::export_candidate_to_pob;
+    use pob_ir::loader::deserialize_ir;
+    use pob_ir::DisconnectedAllocations;
+    use pob_opt::types::{
+        CandidateBuild, DefenseAxis, NicheKey, OffenseAxis, ProgressionStage, SuffixPoolTax,
+    };
+    use pob_sim::EarnedSources;
+
+    let root = workspace_root();
+    let ir = deserialize_ir(&root.join("data/ir.rkyv")).expect("compiled IR");
+
+    let make_candidate = |with_elemental_focus: bool| -> CandidateBuild {
+        let mut calc_input = CalcBuildInput::new(95, 2);
+        calc_input.ascendancy_id = 2;
+        calc_input.earned_conditions.use_frenzy_charges = true;
+        let mut main = ActiveSkillInput::new("ShatteringConcoctionPlayer", 20);
+        main.quality = 20;
+        if with_elemental_focus {
+            main.supports
+                .push(SupportGemInput::new("SupportElementalFocusPlayer", 1));
+        }
+        calc_input.main_skill = main;
+        let mut frenzy = ActiveSkillInput::new("CombatFrenzyPlayer", 20);
+        frenzy.quality = 20;
+        calc_input.auxiliary_skills = vec![frenzy];
+        CandidateBuild {
+            id: "gate5-concoction".to_string(),
+            stage: ProgressionStage::Late,
+            niche: NicheKey {
+                main_skill: "ShatteringConcoctionPlayer".to_string(),
+                class_id: 2,
+                ascendancy_id: 2,
+                offense: OffenseAxis::HitCrit,
+                defense: DefenseAxis::EvasionEs,
+            },
+            class_id: 2,
+            ascendancy_id: 2,
+            level: 95,
+            main_skill_id: "ShatteringConcoctionPlayer".to_string(),
+            main_skill_name: "Shattering Concoction".to_string(),
+            support_names: Vec::new(),
+            shared_nodes: Vec::new(),
+            weapon_set1_nodes: Vec::new(),
+            weapon_set2_nodes: Vec::new(),
+            ascendancy_nodes: Vec::new(),
+            auxiliary_skill_names: vec!["CombatFrenzyPlayer".to_string()],
+            disconnected: DisconnectedAllocations::default(),
+            highway_pool: HighwayAttributePool::default(),
+            jewel_radii: Vec::new(),
+            affix_picks: Vec::new(),
+            unique_names: Vec::new(),
+            weapon_base: "Unarmed".to_string(),
+            suffix_tax: SuffixPoolTax::default(),
+            earned_sources: EarnedSources::default(),
+            calc_input,
+        }
+    };
+
+    let blocked = export_candidate_to_pob(&ir, &make_candidate(true), None)
+        .expect("export blocked concoction");
+    assert!(
+        !blocked
+            .spec
+            .config
+            .iter()
+            .any(|c| c.name == "useFrenzyCharges"),
+        "Elemental Focus build must export zero Combat Frenzy charges: {:?}",
+        blocked.spec.config
+    );
+    assert!(!blocked.calc_input.earned_conditions.use_frenzy_charges);
+
+    let allowed = export_candidate_to_pob(&ir, &make_candidate(false), None)
+        .expect("export unfocused concoction");
+    assert!(
+        allowed
+            .spec
+            .config
+            .iter()
+            .any(|c| c.name == "useFrenzyCharges" && c.boolean == Some(true)),
+        "Cold Concoction without Elemental Focus should export earned Frenzy Charges: {:?}",
+        allowed.spec.config
     );
 }

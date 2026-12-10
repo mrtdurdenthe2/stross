@@ -290,6 +290,11 @@ pub struct CalcSnapshot {
     pub auxiliary_spirit_reserved: f64,
     /// Sustained life recovery per second from active life flasks.
     pub active_life_flask_recovery_per_sec: f64,
+    /// Equipped Mana Flask capacity / use cost / recovery / passive generation.
+    pub mana_flask_max_charges: f64,
+    pub mana_flask_charges_per_use: f64,
+    pub mana_flask_recovery: f64,
+    pub flask_charges_per_s_base: f64,
     /// Active enemy curse/mark debuffs resolved from `auxiliary_skills`.
     pub enemy_debuffs: EnemyDebuffs,
     /// Whether `IgnoreNonNegativeEleRes` is active on critical strikes (`Invoker: Sunder my Enemies...`).
@@ -429,6 +434,26 @@ pub struct CalcOutput {
     pub mana_cost: f64,
     /// Mana regeneration per second.
     pub mana_regen: f64,
+    /// Whether the main skill (after supports) can inflict Freeze.
+    pub can_inflict_freeze: bool,
+    /// Whether the main skill (after supports) can inflict Electrocute.
+    pub can_inflict_electrocute: bool,
+    /// Whether the main skill (after supports) can inflict Pin.
+    pub can_inflict_pin: bool,
+    /// Current Power/Frenzy/Endurance charge counts used by the calculation.
+    pub power_charges: f64,
+    pub frenzy_charges: f64,
+    pub endurance_charges: f64,
+    /// Mana Flask charges consumed per main-skill cast (Concoctions; 0 otherwise).
+    pub flask_charge_cost_per_cast: f64,
+    /// Equipped Mana Flask maximum charges (scaled by build mods).
+    pub mana_flask_max_charges: f64,
+    /// Charges consumed per Mana Flask use.
+    pub mana_flask_charges_per_use: f64,
+    /// Mana restored per Mana Flask use.
+    pub mana_flask_recovery: f64,
+    /// Passive Mana Flask charge generation per second (scaled by build mods).
+    pub flask_charges_per_s: f64,
     /// Legality report.
     pub legality: LegalityReport,
     /// Keystone state.
@@ -533,6 +558,86 @@ impl CalcEngine {
         if has_companion {
             conditions.set_name(ir, "HaveCompanion", true);
             conditions.set_name(ir, "CompanionInPresence", true);
+        }
+        // PoB2 CalcPerform auto-conditions for the main skill: a hitting
+        // skill sets HitRecently (and HitSpellRecently for spells); totem /
+        // mine / trap skills set their own recently conditions instead.
+        // Supports can add the trap/mine/totem tags to the active skill.
+        {
+            let support_tags: Vec<String> = input
+                .main_skill
+                .supports
+                .iter()
+                .filter_map(|s| find_skill(ir, &s.skill_id))
+                .flat_map(|s| s.tags.iter().map(|t| t.to_ascii_lowercase()))
+                .collect();
+            let has_support_tag = |name: &str| support_tags.iter().any(|t| t == name);
+            let is_totem = skill_meta
+                .keyword_flags
+                .contains(KeywordFlags::Totem)
+                || has_support_tag("totem");
+            let is_trap = skill_meta.is_trap || has_support_tag("trap");
+            let is_mine = skill_meta.is_mine || has_support_tag("mine");
+            let set_cond = |conditions: &mut ConditionTable, name: &str| {
+                conditions.set_name(ir, name, true);
+                conditions.set_name(ir, &format!("Condition:{name}"), true);
+            };
+            if skill_meta.is_hit && !is_trap && !is_mine && !is_totem {
+                set_cond(&mut conditions, "HitRecently");
+                if skill_meta.is_spell {
+                    set_cond(&mut conditions, "HitSpellRecently");
+                }
+            }
+            if is_totem {
+                set_cond(&mut conditions, "HaveTotem");
+                set_cond(&mut conditions, "SummonedTotemRecently");
+                if skill_meta.is_hit {
+                    set_cond(&mut conditions, "TotemsHitRecently");
+                    if skill_meta.is_spell {
+                        set_cond(&mut conditions, "TotemsSpellHitRecently");
+                    }
+                }
+            }
+            if is_mine {
+                set_cond(&mut conditions, "DetonatedMinesRecently");
+            }
+            if is_trap {
+                set_cond(&mut conditions, "TriggeredTrapsRecently");
+            }
+        }
+        // PoB2 CalcDefence: Chaos Inoculation sets Life = 1 (== max life), so
+        // FullLife is always true for CI builds. Pre-scan allocated tree
+        // nodes and gear for the CI flag so life-conditional mods (e.g.
+        // Pain Attunement) classify correctly in this single pass.
+        {
+            let grants_ci = |m: &CompiledMod| {
+                m.stat_id() == StatId::ChaosInoculation
+                    && m.mod_type == ModType::Flag
+                    && m.value != 0.0
+            };
+            let mut has_ci = equipment.global_mods.iter().any(grants_ci);
+            if !has_ci {
+                let mut node_ids = input.nodes_for_set(set);
+                node_ids.extend(input.disconnected_allocations.iter());
+                has_ci = node_ids.iter().any(|&node_id| {
+                    let Some((off, len)) = ir.passive_graph.node_mod_range(
+                        node_id,
+                        input.class_id,
+                        input.ascendancy_id,
+                    ) else {
+                        return false;
+                    };
+                    let start = off as usize;
+                    let end = start.saturating_add(len as usize);
+                    ir.mods
+                        .get(start..end)
+                        .is_some_and(|mods| mods.iter().any(grants_ci))
+                });
+            }
+            if has_ci {
+                conditions.set_name(ir, "FullLife", true);
+                conditions.set_name(ir, "Condition:FullLife", true);
+            }
         }
         for condition in &input.earned_conditions.conditions {
             conditions.set_name(ir, condition, true);
@@ -640,6 +745,54 @@ impl CalcEngine {
             }
             db.add_mod_with_enemy(ir, *compiled, ctx, &mut conditions, Some(&enemy_conditions));
         }
+        // Socketed jewels: unconditional mods always apply; radius mods apply
+        // once per allocated passive inside the jewel radius (snapshot-time
+        // allocation; tree-delta evaluation keeps this fixed, matching the
+        // optimizer's frozen-gear tree-SA contract for plain jewels). A jewel
+        // socketed into a node that is not allocated grants nothing (PoB2
+        // ignores it), so stale jewels left behind by tree changes are inert.
+        let allocated_nodes = input.nodes_for_set(set);
+        for jewel in &input.jewels {
+            if !allocated_nodes.contains(&jewel.node_id) {
+                continue;
+            }
+            for compiled in &jewel.mods {
+                db.add_mod_with_enemy(ir, *compiled, ctx, &mut conditions, Some(&enemy_conditions));
+            }
+            if jewel.radius > 0.0
+                && (!jewel.radius_small_mods.is_empty() || !jewel.radius_notable_mods.is_empty())
+                && let Some(socket) = ir.passive_graph.node(jewel.node_id)
+            {
+                let (sx, sy) = (f64::from(socket.x), f64::from(socket.y));
+                for nid in input.nodes_for_set(set) {
+                    if nid == jewel.node_id {
+                        continue;
+                    }
+                    let Some(node) = ir.passive_graph.node(nid) else {
+                        continue;
+                    };
+                    let dx = f64::from(node.x) - sx;
+                    let dy = f64::from(node.y) - sy;
+                    if (dx * dx + dy * dy).sqrt() > f64::from(jewel.radius) {
+                        continue;
+                    }
+                    let mods = match node.node_type {
+                        pob_ir::PassiveNodeType::Small => &jewel.radius_small_mods,
+                        pob_ir::PassiveNodeType::Notable => &jewel.radius_notable_mods,
+                        _ => continue,
+                    };
+                    for compiled in mods {
+                        db.add_mod_with_enemy(
+                            ir,
+                            *compiled,
+                            ctx,
+                            &mut conditions,
+                            Some(&enemy_conditions),
+                        );
+                    }
+                }
+            }
+        }
         add_loadout_1_0_mods(
             ir,
             &mut db,
@@ -737,6 +890,30 @@ impl CalcEngine {
             .iter()
             .filter(|flask| flask.kind == FlaskKind::Life && flask.active)
             .map(crate::input::FlaskInput::recovery_per_sec)
+            .sum();
+        let mana_flask_max_charges: f64 = input
+            .flasks
+            .iter()
+            .filter(|flask| flask.kind == FlaskKind::Mana)
+            .map(|flask| flask.max_charges.max(0.0))
+            .fold(0.0_f64, f64::max);
+        let mana_flask_charges_per_use: f64 = input
+            .flasks
+            .iter()
+            .filter(|flask| flask.kind == FlaskKind::Mana)
+            .map(|flask| flask.charges_per_use.max(0.0))
+            .fold(0.0_f64, f64::max);
+        let mana_flask_recovery: f64 = input
+            .flasks
+            .iter()
+            .filter(|flask| flask.kind == FlaskKind::Mana && flask.active)
+            .map(|flask| flask.recovery_amount.max(0.0))
+            .sum();
+        let flask_charges_per_s_base: f64 = input
+            .flasks
+            .iter()
+            .filter(|flask| flask.kind == FlaskKind::Mana)
+            .map(|flask| flask.charges_per_s.max(0.0))
             .sum();
 
         let conversion = build_conversion(ir, &db.arrays);
@@ -837,6 +1014,10 @@ impl CalcEngine {
             persistent_spirit_ws2,
             auxiliary_spirit_reserved,
             active_life_flask_recovery_per_sec,
+            mana_flask_max_charges,
+            mana_flask_charges_per_use,
+            mana_flask_recovery,
+            flask_charges_per_s_base,
             enemy_debuffs,
             ignore_non_neg_ele_res_on_crit,
             earned_charges,
@@ -2268,6 +2449,206 @@ fn resolve_skill(
     }
 }
 
+/// Post-support ailment capability of a build's main skill.
+///
+/// Mirrors the calculator's effective flags without a full evaluation:
+/// support mods such as Elemental Focus (`CannotFreeze`) block the supported
+/// skill even when the base skill deals Cold damage or gear grants freeze
+/// chance. Used by the optimizer/exporter to gate ailment-earned buffs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AilmentCapability {
+    pub can_freeze: bool,
+    pub can_electrocute: bool,
+    pub can_pin: bool,
+}
+
+impl AilmentCapability {
+    #[must_use]
+    pub const fn any(self) -> bool {
+        self.can_freeze || self.can_electrocute || self.can_pin
+    }
+}
+
+/// Scan skill/support/gear/tree mods for post-support ailment capability.
+#[must_use]
+pub fn main_skill_ailment_capability(ir: &GameIr, input: &CalcBuildInput) -> AilmentCapability {
+    let mut cannot_freeze = false;
+    let mut cannot_electrocute = false;
+    let mut cannot_pin = false;
+    let mut cold_damage = false;
+    let mut lightning_damage = false;
+    let mut phys_damage = false;
+    let mut freeze_trigger = false;
+    let mut electrocute_trigger = false;
+    let mut pin_trigger = false;
+
+    let scan = |mods: &[CompiledMod],
+                cannot_freeze: &mut bool,
+                cannot_electrocute: &mut bool,
+                cannot_pin: &mut bool,
+                cold_damage: &mut bool,
+                lightning_damage: &mut bool,
+                phys_damage: &mut bool,
+                freeze_trigger: &mut bool,
+                electrocute_trigger: &mut bool,
+                pin_trigger: &mut bool| {
+        for m in mods {
+            if m.value <= 0.0 && m.mod_type != ModType::Flag {
+                continue;
+            }
+            match m.stat_id() {
+                StatId::CannotFreeze | StatId::ColdCannotFreeze => *cannot_freeze = true,
+                StatId::CannotElectrocute => *cannot_electrocute = true,
+                StatId::CannotPin => *cannot_pin = true,
+                StatId::ColdMin | StatId::ColdMax => *cold_damage = true,
+                StatId::LightningMin | StatId::LightningMax => *lightning_damage = true,
+                StatId::PhysicalMin | StatId::PhysicalMax => *phys_damage = true,
+                StatId::FreezeChance => *freeze_trigger = true,
+                StatId::ElectrocuteBuildup => *electrocute_trigger = true,
+                StatId::AggravateBleedingOnPinChance => *pin_trigger = true,
+                _ => {}
+            }
+        }
+    };
+    let slice = |offset: u32, len: u16| -> &[CompiledMod] {
+        let start = offset as usize;
+        ir.mods
+            .get(start..start.saturating_add(len as usize))
+            .unwrap_or(&[])
+    };
+
+    if let Some(skill) = find_skill(ir, &input.main_skill.skill_id) {
+        scan(
+            slice(skill.mod_offset, skill.mod_len),
+            &mut cannot_freeze,
+            &mut cannot_electrocute,
+            &mut cannot_pin,
+            &mut cold_damage,
+            &mut lightning_damage,
+            &mut phys_damage,
+            &mut freeze_trigger,
+            &mut electrocute_trigger,
+            &mut pin_trigger,
+        );
+        if let Some(ss) = skill.stat_sets.get(input.main_skill.stat_set_idx) {
+            scan(
+                slice(ss.mod_offset, ss.mod_len),
+                &mut cannot_freeze,
+                &mut cannot_electrocute,
+                &mut cannot_pin,
+                &mut cold_damage,
+                &mut lightning_damage,
+                &mut phys_damage,
+                &mut freeze_trigger,
+                &mut electrocute_trigger,
+                &mut pin_trigger,
+            );
+            if let Some(level) = find_level(ss, input.main_skill.level) {
+                cold_damage |= level.flat_cold_max > 0.0;
+                lightning_damage |= level.flat_lightning_max > 0.0;
+                phys_damage |= level.flat_phys_max > 0.0;
+                scan(
+                    slice(level.mod_offset, level.mod_len),
+                    &mut cannot_freeze,
+                    &mut cannot_electrocute,
+                    &mut cannot_pin,
+                    &mut cold_damage,
+                    &mut lightning_damage,
+                    &mut phys_damage,
+                    &mut freeze_trigger,
+                    &mut electrocute_trigger,
+                    &mut pin_trigger,
+                );
+            }
+        }
+    }
+    // Supports (post-support effective flags live here).
+    for support in &input.main_skill.supports {
+        let Some(sup) = find_skill(ir, &support.skill_id) else {
+            continue;
+        };
+        scan(
+            slice(sup.mod_offset, sup.mod_len),
+            &mut cannot_freeze,
+            &mut cannot_electrocute,
+            &mut cannot_pin,
+            &mut cold_damage,
+            &mut lightning_damage,
+            &mut phys_damage,
+            &mut freeze_trigger,
+            &mut electrocute_trigger,
+            &mut pin_trigger,
+        );
+        if let Some(ss) = sup.stat_sets.first() {
+            scan(
+                slice(ss.mod_offset, ss.mod_len),
+                &mut cannot_freeze,
+                &mut cannot_electrocute,
+                &mut cannot_pin,
+                &mut cold_damage,
+                &mut lightning_damage,
+                &mut phys_damage,
+                &mut freeze_trigger,
+                &mut electrocute_trigger,
+                &mut pin_trigger,
+            );
+            if let Some(level) = find_level(ss, support.level) {
+                scan(
+                    slice(level.mod_offset, level.mod_len),
+                    &mut cannot_freeze,
+                    &mut cannot_electrocute,
+                    &mut cannot_pin,
+                    &mut cold_damage,
+                    &mut lightning_damage,
+                    &mut phys_damage,
+                    &mut freeze_trigger,
+                    &mut electrocute_trigger,
+                    &mut pin_trigger,
+                );
+            }
+        }
+    }
+    // Gear/tree trigger chances (forced ailment rolls) — still subject to the
+    // support blocks above.
+    for (_, item) in input.items.iter() {
+        for mods in [&item.local_mods, &item.global_mods] {
+            for m in mods.iter() {
+                if m.value > 0.0 {
+                    match m.stat_id() {
+                        StatId::FreezeChance => freeze_trigger = true,
+                        StatId::ElectrocuteBuildup => electrocute_trigger = true,
+                        StatId::AggravateBleedingOnPinChance => pin_trigger = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    for nid in input.nodes_for_set(input.effective_weapon_set()) {
+        if let Some((offset, len)) =
+            ir.passive_graph
+                .node_mod_range(nid, input.class_id, input.ascendancy_id)
+        {
+            for m in slice(offset, len) {
+                if m.value > 0.0 {
+                    match m.stat_id() {
+                        StatId::FreezeChance => freeze_trigger = true,
+                        StatId::ElectrocuteBuildup => electrocute_trigger = true,
+                        StatId::AggravateBleedingOnPinChance => pin_trigger = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    AilmentCapability {
+        can_freeze: !cannot_freeze && (cold_damage || freeze_trigger),
+        can_electrocute: !cannot_electrocute && (lightning_damage || electrocute_trigger),
+        can_pin: !cannot_pin && phys_damage && pin_trigger,
+    }
+}
+
 fn build_context(skill: &SkillSnapshot, weapons: &WeaponSetResolution, set: u8) -> EvalContext {
     let mut flags = ModFlags::Hit | weapons.main_hand.flags | weapons.off_hand.flags;
     let mut keywords = skill.keyword_flags;
@@ -2942,7 +3323,14 @@ fn hit_mitigation(
     (1.0 - effective / 100.0).max(0.0) * taken_mult.max(0.0)
 }
 
-fn resistance(arrays: &ModDbArrays, resist: StatId, max_resist: StatId, element: bool) -> f64 {
+/// Uncapped resistance total and over-cap amount (PoB2 `ResistTotal` /
+/// `ResistOverCap`).
+fn resist_total_overcap(
+    arrays: &ModDbArrays,
+    resist: StatId,
+    max_resist: StatId,
+    element: bool,
+) -> (f64, f64) {
     let base = arrays.base(resist)
         + if element {
             arrays.base(StatId::ElementalResist)
@@ -2968,7 +3356,72 @@ fn resistance(arrays: &ModDbArrays, resist: StatId, max_resist: StatId, element:
             0.0
         };
     max = max.min(MAX_RESIST);
+    (total, (total - max).max(0.0))
+}
+
+fn resistance(arrays: &ModDbArrays, resist: StatId, max_resist: StatId, element: bool) -> f64 {
+    let (total, _) = resist_total_overcap(arrays, resist, max_resist, element);
+    let mut max = arrays.base(max_resist)
+        + if element {
+            arrays.base(StatId::ElementalResistMax)
+        } else {
+            0.0
+        };
+    max = max.min(MAX_RESIST);
     total.clamp(RESIST_FLOOR, max)
+}
+
+/// Resist-scaled defence INC from PoB2 flag mods
+/// (`ArmourIncreasedByUncappedFireRes`, `EvasionRatingIncreasedByOvercappedColdRes`,
+/// ...): returns extra INC for [Armour, Evasion, EnergyShield, Ward].
+fn resist_scaled_defence_inc(arrays: &ModDbArrays) -> [f64; 4] {
+    let (fire_total, fire_over) = resist_total_overcap(
+        arrays,
+        StatId::FireResist,
+        StatId::FireResistMax,
+        true,
+    );
+    let (cold_total, cold_over) = resist_total_overcap(
+        arrays,
+        StatId::ColdResist,
+        StatId::ColdResistMax,
+        true,
+    );
+    let (lightning_total, lightning_over) = resist_total_overcap(
+        arrays,
+        StatId::LightningResist,
+        StatId::LightningResistMax,
+        true,
+    );
+    let flag = |name: &str| {
+        StatId::from_name(name).is_some_and(|s| arrays.flag(s))
+    };
+    let mut extra = [0.0_f64; 4];
+    if flag("ArmourIncreasedByUncappedFireRes") {
+        extra[0] += fire_total;
+    }
+    if flag("ArmourIncreasedByOvercappedFireRes") {
+        extra[0] += fire_over;
+    }
+    if flag("EvasionRatingIncreasedByUncappedColdRes") {
+        extra[1] += cold_total;
+    }
+    if flag("EvasionRatingIncreasedByOvercappedColdRes") {
+        extra[1] += cold_over;
+    }
+    if flag("EvasionRatingIncreasedByUncappedLightningRes") {
+        extra[1] += lightning_total;
+    }
+    if flag("EvasionRatingIncreasedByOvercappedLightningRes") {
+        extra[1] += lightning_over;
+    }
+    if flag("EnergyShieldIncreasedByUncappedColdRes") {
+        extra[2] += cold_total;
+    }
+    if flag("EnergyShieldIncreasedByOvercappedColdRes") {
+        extra[2] += cold_over;
+    }
+    extra
 }
 
 /// Round like PoB2's Lua `round` (doubles), avoiding f32 artifacts at .5.
@@ -2998,17 +3451,23 @@ fn evaluate_defences_per_slot(
     global_conv: [f64; 6],
 ) -> (f64, f64, f64, f64, f64, f64) {
     // Global inc/more per defence index: 0=Armour, 1=Evasion, 2=EnergyShield, 3=Ward.
+    // PoB2's resource lists include the shared `Defences` stat for every
+    // defence, plus resist-scaled INC from flag mods.
+    let resistive = resist_scaled_defence_inc(arrays);
+    let def_stat = StatId::from_name("Defences");
+    let def_inc = def_stat.map_or(0.0, |s| arrays.inc(s));
+    let def_more = def_stat.map_or(1.0, |s| arrays.raw_more(s));
     let g_inc = [
-        arrays.inc(StatId::Armour) + arrays.inc(StatId::ArmourAndEvasion),
-        arrays.inc(StatId::Evasion) + arrays.inc(StatId::ArmourAndEvasion),
-        arrays.inc(StatId::EnergyShield),
-        arrays.inc(StatId::Ward),
+        arrays.inc(StatId::Armour) + arrays.inc(StatId::ArmourAndEvasion) + def_inc + resistive[0],
+        arrays.inc(StatId::Evasion) + arrays.inc(StatId::ArmourAndEvasion) + def_inc + resistive[1],
+        arrays.inc(StatId::EnergyShield) + def_inc + resistive[2],
+        arrays.inc(StatId::Ward) + def_inc + resistive[3],
     ];
     let g_more = [
-        arrays.raw_more(StatId::Armour) * arrays.raw_more(StatId::ArmourAndEvasion),
-        arrays.raw_more(StatId::Evasion) * arrays.raw_more(StatId::ArmourAndEvasion),
-        arrays.raw_more(StatId::EnergyShield),
-        arrays.raw_more(StatId::Ward),
+        arrays.raw_more(StatId::Armour) * arrays.raw_more(StatId::ArmourAndEvasion) * def_more,
+        arrays.raw_more(StatId::Evasion) * arrays.raw_more(StatId::ArmourAndEvasion) * def_more,
+        arrays.raw_more(StatId::EnergyShield) * def_more,
+        arrays.raw_more(StatId::Ward) * def_more,
     ];
 
     let mut totals = [
@@ -3568,6 +4027,55 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
     let duration_mult = (1.0 + arrays.inc(StatId::Duration) / 100.0)
         * lua_round_dec(arrays.raw_more(StatId::Duration), 2);
 
+    // Post-support ailment capability: support flags such as Elemental Focus
+    // (`CannotFreeze` etc.) block the supported skill from inflicting the
+    // ailment regardless of base tags or gear chance mods.
+    let cannot_freeze = arrays.flag(StatId::CannotFreeze) || arrays.flag(StatId::ColdCannotFreeze);
+    let cannot_electrocute = arrays.flag(StatId::CannotElectrocute);
+    let cannot_pin = StatId::from_name("CannotPin").is_some_and(|s| arrays.flag(s));
+    let cold_hit = stored_hit_avg[DamageType::Cold.index()];
+    let lightning_hit = stored_hit_avg[DamageType::Lightning.index()];
+    let can_inflict_freeze = !cannot_freeze
+        && (cold_hit > 0.0
+            || arrays.base(StatId::FreezeChance) > 0.0
+            || arrays.inc(StatId::FreezeChance) > 0.0);
+    let can_inflict_electrocute = !cannot_electrocute
+        && (lightning_hit > 0.0 || arrays.base(StatId::ElectrocuteBuildup) > 0.0);
+    let pin_buildup = arrays.base(StatId::AggravateBleedingOnPinChance)
+        + StatId::from_name("PinChance").map_or(0.0, |s| arrays.base(s));
+    let can_inflict_pin =
+        !cannot_pin && phys_non_crit_hit > 0.0 && pin_buildup > 0.0;
+    let power_charges = arrays.override_value(StatId::PowerCharges).unwrap_or(0.0);
+    let frenzy_charges = arrays.override_value(StatId::FrenzyCharges).unwrap_or(0.0);
+    let endurance_charges = arrays
+        .override_value(StatId::EnduranceCharges)
+        .unwrap_or(0.0);
+    // Flask-charge economy (Concoction throws): per-cast charge cost comes
+    // from the skill stat set (`flask_throw_base_charges_used`, supports may
+    // add to it); generation scales with increased charges gained mods.
+    let flask_charge_cost_per_cast: f64 = StatId::from_name("flask_throw_base_charges_used")
+        .map_or(0.0, |s| arrays.base(s).max(0.0));
+    // PoB2 `CalcPerform`: flat generation is BASE charges/sec
+    // (`FlaskChargesGenerated` + `ManaFlaskChargesGenerated`), scaled by
+    // the "% increased Flask Charges gained" inc/more modifiers.
+    let flask_gain_inc = arrays.inc(StatId::FlaskChargesGained)
+        + arrays.inc(StatId::ManaFlaskChargesGained);
+    let flask_generated_base = arrays.base(StatId::FlaskChargesGenerated)
+        + arrays.base(StatId::ManaFlaskChargesGenerated);
+    let flask_charges_per_s = (snapshot.flask_charges_per_s_base + flask_generated_base)
+        * (1.0 + flask_gain_inc / 100.0)
+        * lua_round_dec(
+            arrays.raw_more(StatId::FlaskChargesGained)
+                * arrays.raw_more(StatId::ManaFlaskChargesGained),
+            2,
+        )
+        .max(0.0);
+    let mana_flask_max_charges = snapshot.mana_flask_max_charges
+        * (1.0
+            + StatId::from_name("ManaFlaskMaxChargesPercent")
+                .map_or(0.0, |s| arrays.inc(s))
+                / 100.0);
+
     CalcOutput {
         life,
         mana,
@@ -3627,6 +4135,17 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
         duration_mult,
         mana_cost,
         mana_regen,
+        can_inflict_freeze,
+        can_inflict_electrocute,
+        can_inflict_pin,
+        power_charges,
+        frenzy_charges,
+        endurance_charges,
+        flask_charge_cost_per_cast,
+        mana_flask_max_charges,
+        mana_flask_charges_per_use: snapshot.mana_flask_charges_per_use,
+        mana_flask_recovery: snapshot.mana_flask_recovery,
+        flask_charges_per_s,
         legality,
         keystones,
     }
@@ -5012,6 +5531,9 @@ mod tests {
             recovery_amount: 900.0,
             duration_s: 3.0,
             instant_fraction: 0.0,
+            max_charges: 50.0,
+            charges_per_use: 10.0,
+            charges_per_s: 0.0,
             mods: Vec::new(),
         }];
 

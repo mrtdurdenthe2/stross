@@ -5,14 +5,20 @@ use std::collections::BTreeMap;
 
 use pob_ir::GameIr;
 
-use crate::types::{DefenseAxis, EliteCell, EvaluatedCandidate, NicheKey, OffenseAxis};
+use crate::types::{
+    DefenseAxis, EliteCell, EvaluatedCandidate, NicheKey, OffenseAxis, ProgressionStage,
+};
 
 const MAX_PARETO_POOL: usize = 128;
 
-/// Quality-diversity MAP-Elites archive keyed by [`NicheKey`].
+/// Quality-diversity MAP-Elites archive keyed by ([`NicheKey`], stage).
+///
+/// Scalars are stage-relative (each stage scores against its own reference
+/// DPS/EHP), so stages must not compete for the same cell: an Early winner
+/// would otherwise always evict the Late winner of its niche.
 #[derive(Debug, Clone, Default)]
 pub struct MapElitesArchive {
-    cells: BTreeMap<NicheKey, EvaluatedCandidate>,
+    cells: BTreeMap<(NicheKey, ProgressionStage), EvaluatedCandidate>,
     pareto_pool: Vec<EvaluatedCandidate>,
 }
 
@@ -37,19 +43,25 @@ impl MapElitesArchive {
 
     /// Read-only view of all occupied cells in deterministic key order.
     #[must_use]
-    pub fn cells(&self) -> &BTreeMap<NicheKey, EvaluatedCandidate> {
+    pub fn cells(&self) -> &BTreeMap<(NicheKey, ProgressionStage), EvaluatedCandidate> {
         &self.cells
     }
 
-    /// Iterate over `(NicheKey, EvaluatedCandidate)` pairs in deterministic order.
-    pub fn iter(&self) -> impl Iterator<Item = (&NicheKey, &EvaluatedCandidate)> {
+    /// Iterate over `((NicheKey, ProgressionStage), EvaluatedCandidate)` pairs in deterministic order.
+    pub fn iter(
+        &self,
+    ) -> impl Iterator<Item = (&(NicheKey, ProgressionStage), &EvaluatedCandidate)> {
         self.cells.iter()
     }
 
-    /// Look up the winning candidate for a specific niche.
+    /// Look up the winning candidate for a specific niche and stage.
     #[must_use]
-    pub fn best_for_niche(&self, niche: &NicheKey) -> Option<&EvaluatedCandidate> {
-        self.cells.get(niche)
+    pub fn best_for_niche_stage(
+        &self,
+        niche: &NicheKey,
+        stage: ProgressionStage,
+    ) -> Option<&EvaluatedCandidate> {
+        self.cells.get(&(niche.clone(), stage))
     }
 
     /// Export all occupied cells as sorted [`EliteCell`] records.
@@ -57,7 +69,7 @@ impl MapElitesArchive {
     pub fn into_elite_cells(&self) -> Vec<EliteCell> {
         self.cells
             .iter()
-            .map(|(niche, winner)| EliteCell {
+            .map(|((niche, _stage), winner)| EliteCell {
                 niche: niche.clone(),
                 winner: winner.clone(),
             })
@@ -75,7 +87,7 @@ impl MapElitesArchive {
             self.record_pareto_candidate(&eval_cand);
         }
 
-        let key = eval_cand.candidate.niche.clone();
+        let key = (eval_cand.candidate.niche.clone(), eval_cand.candidate.stage);
         match self.cells.get_mut(&key) {
             None => {
                 self.cells.insert(key, eval_cand);
@@ -254,17 +266,15 @@ pub fn shadow_niche_grid(ir: &GameIr) -> Vec<NicheKey> {
         (&["WhirlingSlashPlayer", "Whirling Slash"], OffenseAxis::HitCrit),
         (&["LightningArrowPlayer", "Lightning Arrow"], OffenseAxis::HitCrit),
         (&["SnipePlayer", "FallingThunderPlayer", "IceStrikePlayer"], OffenseAxis::HitCrit),
+        // Concoctions are thrown projectiles (Attack/Projectile), not traps:
+        // they fight at 4.5m and must not collect melee/trap ramp bonuses.
+        (&["ShatteringConcoctionPlayer"], OffenseAxis::HitCrit),
         (
             &["PoisonBurstArrowPlayer", "PoisonburstArrowPlayer", "GasArrowPlayer"],
             OffenseAxis::Poison,
         ),
         (
-            &[
-                "ShatteringConcoctionPlayer",
-                "ToxicGrowthPlayer",
-                "IceStrikePlayer",
-                "TempestFlurryPlayer",
-            ],
+            &["ToxicGrowthPlayer", "IceStrikePlayer", "TempestFlurryPlayer"],
             OffenseAxis::Trap,
         ),
     ];
@@ -440,6 +450,7 @@ mod tests {
                 disconnected: DisconnectedAllocations::default(),
                 highway_pool: HighwayAttributePool::default(),
                 jewel_radii: Vec::new(),
+                affix_picks: Vec::new(),
                 unique_names: Vec::new(),
                 weapon_base: String::new(),
                 suffix_tax: SuffixPoolTax::default(),
@@ -490,13 +501,16 @@ mod tests {
         assert!(archive.insert(feas_a));
         assert_eq!(
             archive
-                .best_for_niche(&NicheKey {
-                    main_skill: "TempestFlurryPlayer".to_string(),
-                    class_id: 10,
-                    ascendancy_id: 1,
-                    offense: OffenseAxis::HitCrit,
-                    defense: DefenseAxis::EvasionEs,
-                })
+                .best_for_niche_stage(
+                    &NicheKey {
+                        main_skill: "TempestFlurryPlayer".to_string(),
+                        class_id: 10,
+                        ascendancy_id: 1,
+                        offense: OffenseAxis::HitCrit,
+                        defense: DefenseAxis::EvasionEs,
+                    },
+                    ProgressionStage::Late,
+                )
                 .expect("niche winner")
                 .candidate
                 .id,

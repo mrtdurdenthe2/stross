@@ -178,11 +178,28 @@ fn calc_feasibility_penalty(calc: &CalcOutput, budget: &StageBudget) -> f64 {
 #[inline]
 fn mana_sustain_seconds(calc: &CalcOutput) -> f64 {
     let mana_drain = calc.mana_cost.max(0.0) * calc.speed.max(0.0);
-    let net_drain = (mana_drain - calc.mana_regen.max(0.0)).max(0.0);
+    // Credit the banked Mana Flask charges (full flask at fight start, as in
+    // the sim) plus passive flask-charge income, mirroring the flask credit
+    // in `score_from_calc_and_sim`. Without this, the sustain penalty rewards
+    // arbitrarily slow skills (e.g. cooldown-granting supports) far more than
+    // their DPS loss, because drain scales with attack/cast rate.
+    let flask_uses_banked = if calc.mana_flask_charges_per_use > 0.0 {
+        calc.mana_flask_max_charges.max(0.0) / calc.mana_flask_charges_per_use
+    } else {
+        0.0
+    };
+    let banked_mana = flask_uses_banked * calc.mana_flask_recovery.max(0.0);
+    let flask_income_per_s = if calc.mana_flask_charges_per_use > 0.0 {
+        (calc.flask_charges_per_s.max(0.0) / calc.mana_flask_charges_per_use)
+            * calc.mana_flask_recovery.max(0.0)
+    } else {
+        0.0
+    };
+    let net_drain = (mana_drain - calc.mana_regen.max(0.0) - flask_income_per_s).max(0.0);
     if net_drain <= 1e-9 {
         f64::INFINITY
     } else {
-        calc.mana.max(0.0) / net_drain
+        (calc.mana.max(0.0) + banked_mana) / net_drain
     }
 }
 
@@ -214,8 +231,38 @@ pub fn fast_scalar_score_from_calc(calc: &CalcOutput, budget: &StageBudget) -> f
             (budget.min_mana_sustain_s - sustain_s.max(0.0)) / budget.min_mana_sustain_s.max(1.0);
         penalty += 4.0 + 8.0 * ratio;
     }
+    // Flask-charge sustain (Concoctions): casts consume flask charges, so a
+    // build whose charge income cannot sustain full-rate casts past the
+    // opening bank stalls long before the sustain floor — the flask-bearing
+    // analogue of running out of mana. Penalized symmetrically.
+    if let Some(bank_s) = flask_sustain_seconds(calc)
+        && bank_s < budget.min_mana_sustain_s
+    {
+        let ratio =
+            (budget.min_mana_sustain_s - bank_s.max(0.0)) / budget.min_mana_sustain_s.max(1.0);
+        penalty += 5.0 + 8.0 * ratio;
+    }
 
     post_floor_objective_core(dps, smooth_ehp, min_max_hit, recovery, budget, &refs) - penalty
+}
+
+/// Seconds the opening flask-charge bank sustains full-rate casts for
+/// flask-consuming skills (Concoctions): `None` when the skill costs no
+/// flask charges, `INFINITY` when passive generation alone covers the
+/// full-rate charge cost.
+#[inline]
+fn flask_sustain_seconds(calc: &CalcOutput) -> Option<f64> {
+    let cost = calc.flask_charge_cost_per_cast.max(0.0);
+    if cost <= 0.0 {
+        return None;
+    }
+    let needed_rate = calc.speed.max(0.0) * cost;
+    let income = calc.flask_charges_per_s.max(0.0);
+    if needed_rate <= income {
+        Some(f64::INFINITY)
+    } else {
+        Some(calc.mana_flask_max_charges.max(0.0) / (needed_rate - income))
+    }
 }
 
 /// Score a fully evaluated build across `pob-calc`, `pob-sim`, and the
@@ -315,6 +362,19 @@ pub fn score_from_calc_and_sim(
         }
     }
 
+    // Flask-charge starvation is the Concoction analogue of going OOM: the
+    // sim ran casts dry before the fight ended because passive charge
+    // generation cannot sustain full-rate throws past the opening bank.
+    // Hard gate + steep penalty, symmetric with the mana gate above — a
+    // 12s burst on a full flask is not sustained boss DPS.
+    let flask_starved = calc.flask_charge_cost_per_cast > 0.0 && sim.flask_starved_casts > 0;
+    if flask_starved {
+        violations.push(format!(
+            "Flask-starved during boss sim ({} casts); charge income cannot sustain full-rate casts",
+            sim.flask_starved_casts
+        ));
+    }
+
     let mut penalty = calc_feasibility_penalty(calc, budget);
     if !mana_sustained {
         let ratio = if sim.is_oom {
@@ -323,6 +383,18 @@ pub fn score_from_calc_and_sim(
             (budget.min_mana_sustain_s - sustain_s.max(0.0)) / budget.min_mana_sustain_s.max(1.0)
         };
         penalty += 5.0 + 8.0 * ratio + 0.5 * f64::from(sim.oom_events.min(10));
+    }
+    if flask_starved {
+        let ratio = flask_sustain_seconds(calc).map_or(1.0, |bank_s| {
+            if bank_s.is_infinite() {
+                0.0
+            } else {
+                ((budget.min_mana_sustain_s - bank_s.max(0.0))
+                    / budget.min_mana_sustain_s.max(1.0))
+                    .clamp(0.0, 1.0)
+            }
+        });
+        penalty += 5.0 + 8.0 * ratio + 0.5 * f64::from(sim.flask_starved_casts.min(10));
     }
 
     let refs = ObjectiveRefs::for_stage(budget.stage);
@@ -518,6 +590,76 @@ mod tests {
     }
 
     #[test]
+    fn fast_score_credits_banked_flask_mana_and_rejects_slow_cooldown_farming() {
+        let budget = StageBudget::for_stage(ProgressionStage::Late);
+
+        // Fast build: drain 200/s vs regen 50/s on an 800 mana pool would
+        // sustain only ~5s, but a full banked flask (80 charges / 10 per use
+        // x 480 mana) extends sustain past the 30s floor.
+        let mut fast = base_calc(40_000.0, 30_000.0, 7_000.0, 16_000.0);
+        fast.speed = 2.0;
+        fast.mana_cost = 100.0;
+        fast.mana_regen = 50.0;
+        let no_flask_score = fast_scalar_score_from_calc(&fast, &budget);
+        fast.mana_flask_max_charges = 80.0;
+        fast.mana_flask_charges_per_use = 10.0;
+        fast.mana_flask_recovery = 480.0;
+        let flask_score = fast_scalar_score_from_calc(&fast, &budget);
+        assert!(
+            flask_score > no_flask_score,
+            "banked flask mana must credit sustain: {flask_score} vs {no_flask_score}"
+        );
+
+        // Cooldown-capped build: 10x less DPS at 0.1 attacks/s (Hourglass-style)
+        // must not outscore the fast build merely by dodging mana drain.
+        let mut slow = fast.clone();
+        slow.combined_dps = 4_000.0;
+        slow.speed = 0.1;
+        let slow_score = fast_scalar_score_from_calc(&slow, &budget);
+        assert!(
+            flask_score > slow_score,
+            "fast build {flask_score} must beat cooldown-capped twin {slow_score}"
+        );
+    }
+
+    #[test]
+    fn objective_gates_flask_starved_concoction_builds() {
+        let budget = StageBudget::for_stage(ProgressionStage::Late);
+        let mut calc = base_calc(30_000.0, 30_000.0, 7_000.0, 16_000.0);
+        calc.flask_charge_cost_per_cast = 5.0;
+        calc.speed = 2.5;
+        calc.mana_flask_max_charges = 80.0;
+        calc.mana_flask_charges_per_use = 10.0;
+        calc.mana_flask_recovery = 480.0;
+        calc.flask_charges_per_s = 0.15;
+
+        let mut starved_sim = base_sim(30_000.0, false);
+        starved_sim.flask_starved_casts = 4;
+        let starved_eval =
+            score_from_calc_and_sim(&calc, &starved_sim, &base_clear(140.0), &budget);
+        assert!(!starved_eval.feasible);
+        assert!(
+            starved_eval
+                .feasibility_violations
+                .iter()
+                .any(|v| v.contains("Flask-starved")),
+            "violations: {:?}",
+            starved_eval.feasibility_violations
+        );
+
+        // Fast score mirrors the gate: the 80-charge bank at 2.5 casts/s x 5
+        // charges sustains only ~6.5s at 0.15/s income, far under the 30s floor.
+        let mut invested = calc.clone();
+        let starved_fast = fast_scalar_score_from_calc(&calc, &budget);
+        invested.flask_charges_per_s = 12.5; // fully sustained income
+        let invested_fast = fast_scalar_score_from_calc(&invested, &budget);
+        assert!(
+            invested_fast > starved_fast,
+            "charge-invested build {invested_fast} must beat starved build {starved_fast}"
+        );
+    }
+
+    #[test]
     fn objective_is_strictly_monotone_in_smooth_ehp() {
         let budget = StageBudget::for_stage(ProgressionStage::Mid);
         let sim = base_sim(80_000.0, false);
@@ -669,6 +811,7 @@ mod tests {
             disconnected: Default::default(),
             highway_pool: Default::default(),
             jewel_radii: Vec::new(),
+            affix_picks: Vec::new(),
             unique_names: Vec::new(),
             weapon_base: "Test Dagger".to_string(),
             suffix_tax: Default::default(),
