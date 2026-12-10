@@ -42,6 +42,7 @@ fn bare_monk_spec() -> BuildSpec {
         passive_nodes: Vec::new(),
         weapon_set1_nodes: Vec::new(),
         weapon_set2_nodes: Vec::new(),
+        ascendancy_nodes: Vec::new(),
         attribute_str_nodes: Vec::new(),
         attribute_dex_nodes: Vec::new(),
         attribute_int_nodes: Vec::new(),

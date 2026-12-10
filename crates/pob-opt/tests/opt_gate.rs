@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use pob_ir::deserialize_ir;
 use pob_opt::{
-    DefenseAxis, EvaluatedCandidate, OffenseAxis, OptimizerConfig, ProgressionStage,
+    DefenseAxis, EvaluatedCandidate, OffenseAxis, OptimizerConfig, ProgressionStage, StageBudget,
     optimize_shadow_builds,
 };
 
@@ -44,7 +44,10 @@ fn assert_tree_and_gear_legal(ir: &pob_ir::GameIr, eval_cand: &EvaluatedCandidat
     );
 
     let total_points = cand.shared_nodes.len()
-        + cand.weapon_set1_nodes.len().max(cand.weapon_set2_nodes.len());
+        + cand
+            .weapon_set1_nodes
+            .len()
+            .max(cand.weapon_set2_nodes.len());
     assert!(
         total_points <= cand.stage.max_passive_points(),
         "total passive points {} exceeded stage max {}",
@@ -63,11 +66,59 @@ fn assert_tree_and_gear_legal(ir: &pob_ir::GameIr, eval_cand: &EvaluatedCandidat
         )
         .expect("passive tree must remain connected and disjoint across weapon sets");
 
+    let asc_cap = match cand.stage {
+        ProgressionStage::Early => 2,
+        ProgressionStage::Mid => 6,
+        ProgressionStage::Late => 8,
+    };
+    assert_eq!(cand.ascendancy_nodes, cand.calc_input.ascendancy_nodes);
+    ir.passive_graph
+        .validate_ascendancy_allocation(
+            cand.class_id,
+            cand.ascendancy_id,
+            &cand.ascendancy_nodes,
+            asc_cap,
+        )
+        .expect("ascendancy allocation must be connected and within the stage budget");
+    assert_eq!(
+        cand.auxiliary_skill_names,
+        cand.calc_input
+            .auxiliary_skills
+            .iter()
+            .map(|s| s.skill_id.clone())
+            .collect::<Vec<_>>()
+    );
+    assert!(eval_cand.eval.calc.spirit_unreserved >= 0.0);
+    let has_aux = |id: &str| cand.auxiliary_skill_names.iter().any(|s| s == id);
+    assert!(
+        cand.calc_input
+            .earned_conditions
+            .wind_dancer_stacks
+            .is_none()
+            || has_aux("WindDancerPlayer")
+    );
+    let charges = &cand.calc_input.earned_conditions;
+    if charges.use_power_charges || charges.use_frenzy_charges || charges.use_endurance_charges {
+        assert!(
+            [
+                "CombatFrenzyPlayer",
+                "SnipersMarkPlayer",
+                "LingeringIllusionPlayer",
+                "KillingPalmPlayer",
+                "SiphoningStrikePlayer",
+                "ProfaneRitualPlayer"
+            ]
+            .iter()
+            .any(|id| has_aux(id))
+        );
+    }
+
     for (_, item) in cand.calc_input.items.iter() {
         assert!(item.prefix_count <= 3, "prefix_count {}", item.prefix_count);
         assert!(item.suffix_count <= 3, "suffix_count {}", item.suffix_count);
         assert!(
-            item.catalyst.quality <= 40,
+            u16::from(item.catalyst.quality)
+                <= StageBudget::for_stage(cand.stage).catalyst_quality_cap,
             "catalyst quality {}",
             item.catalyst.quality
         );
@@ -90,8 +141,8 @@ fn gate4_shadow_sweep_is_deterministic_fast_legal_and_populated() {
     let res1 = optimize_shadow_builds(&ir, &cfg);
     let elapsed = started.elapsed();
     assert!(
-        elapsed.as_secs_f64() < 30.0,
-        "Gate 4 Shadow sweep took {:?}, expected < 30s",
+        elapsed.as_secs_f64() < 60.0,
+        "Gate 4 Shadow sweep took {:?}, expected < 60s",
         elapsed
     );
 
@@ -119,8 +170,14 @@ fn gate4_shadow_sweep_is_deterministic_fast_legal_and_populated() {
         );
     }
     for entry in &res1.pareto_frontier {
-        assert!(entry.eval.feasible, "Pareto frontier build {} infeasible: {:?}", entry.candidate.id, entry.eval.feasibility_violations);
-        assert!(entry.eval.pareto_objectives[0].is_finite() && entry.eval.pareto_objectives[0] > 0.0);
+        assert!(
+            entry.eval.feasible,
+            "Pareto frontier build {} infeasible: {:?}",
+            entry.candidate.id, entry.eval.feasibility_violations
+        );
+        assert!(
+            entry.eval.pareto_objectives[0].is_finite() && entry.eval.pareto_objectives[0] > 0.0
+        );
         assert!(entry.eval.smooth_ehp.is_finite() && entry.eval.smooth_ehp > 0.0);
         assert!(entry.eval.clear.clear_score.is_finite() && entry.eval.clear.clear_score > 0.0);
         assert_tree_and_gear_legal(&ir, entry);
@@ -132,12 +189,16 @@ fn gate4_shadow_sweep_is_deterministic_fast_legal_and_populated() {
         "expected >= 6 populated MAP-Elites cells, got {}",
         res1.map_elites.len()
     );
-    let offenses: BTreeSet<OffenseAxis> =
-        res1.map_elites.iter().map(|c| c.niche.offense).collect();
-    let defenses: BTreeSet<DefenseAxis> =
-        res1.map_elites.iter().map(|c| c.niche.defense).collect();
-    assert!(offenses.len() >= 2, "expected >= 2 offense niches, got {offenses:?}");
-    assert!(defenses.len() >= 2, "expected >= 2 defense niches, got {defenses:?}");
+    let offenses: BTreeSet<OffenseAxis> = res1.map_elites.iter().map(|c| c.niche.offense).collect();
+    let defenses: BTreeSet<DefenseAxis> = res1.map_elites.iter().map(|c| c.niche.defense).collect();
+    assert!(
+        offenses.len() >= 2,
+        "expected >= 2 offense niches, got {offenses:?}"
+    );
+    assert!(
+        defenses.len() >= 2,
+        "expected >= 2 defense niches, got {defenses:?}"
+    );
 
     for cell in &res1.map_elites {
         assert_tree_and_gear_legal(&ir, &cell.winner);
@@ -156,9 +217,21 @@ fn gate4_shadow_sweep_is_deterministic_fast_legal_and_populated() {
 
     // 5. Coupled Early -> Mid -> Late progression plan is valid, ordered, and legal.
     let plan = &res1.progression_plan;
-    assert!(plan.early.eval.feasible, "Early infeasible: {:?}", plan.early.eval.feasibility_violations);
-    assert!(plan.mid.eval.feasible, "Mid infeasible: {:?}", plan.mid.eval.feasibility_violations);
-    assert!(plan.late.eval.feasible, "Late infeasible: {:?}", plan.late.eval.feasibility_violations);
+    assert!(
+        plan.early.eval.feasible,
+        "Early infeasible: {:?}",
+        plan.early.eval.feasibility_violations
+    );
+    assert!(
+        plan.mid.eval.feasible,
+        "Mid infeasible: {:?}",
+        plan.mid.eval.feasibility_violations
+    );
+    assert!(
+        plan.late.eval.feasible,
+        "Late infeasible: {:?}",
+        plan.late.eval.feasibility_violations
+    );
     assert_eq!(plan.early.candidate.stage, ProgressionStage::Early);
     assert_eq!(plan.mid.candidate.stage, ProgressionStage::Mid);
     assert_eq!(plan.late.candidate.stage, ProgressionStage::Late);

@@ -438,9 +438,20 @@ fn build_synergy_baseline(ir: &GameIr, first_niche: Option<&NicheKey>) -> Candid
         cmod(StatId::Life, ModType::Base, 550.0),
     ];
 
+    let ascendancy_nodes = crate::contract::select_best_ascendancy_nodes(
+        ir,
+        class_id,
+        niche.ascendancy_id,
+        &niche,
+        8,
+    );
+
     let mut input = CalcBuildInput::new(95, class_id);
+    input.ascendancy_id = niche.ascendancy_id;
+    input.ascendancy_nodes = ascendancy_nodes.clone();
     input.quest_rewards = QuestRewards::campaign();
     input.main_skill = ActiveSkillInput::new(&niche.main_skill, 20);
+    input.main_skill.quality = 20;
     input.items = EquipmentSet {
         weapon1: Some(weapon),
         body_armour: Some(body),
@@ -460,6 +471,8 @@ fn build_synergy_baseline(ir: &GameIr, first_niche: Option<&NicheKey>) -> Candid
         shared_nodes: Vec::new(),
         weapon_set1_nodes: Vec::new(),
         weapon_set2_nodes: Vec::new(),
+        ascendancy_nodes,
+        auxiliary_skill_names: Vec::new(),
         disconnected: Default::default(),
         highway_pool: Default::default(),
         jewel_radii: Vec::new(),
@@ -512,6 +525,8 @@ mod tests {
             shared_nodes: nodes,
             weapon_set1_nodes: Vec::new(),
             weapon_set2_nodes: Vec::new(),
+            ascendancy_nodes: Vec::new(),
+            auxiliary_skill_names: Vec::new(),
             disconnected: Default::default(),
             highway_pool: Default::default(),
             jewel_radii: Vec::new(),

@@ -223,6 +223,17 @@ pub enum Tag {
         /// Maximum multiplier.
         limit: f32,
     },
+    /// Scale the value by a percentage of a stat (`PercentStat`).
+    PercentStat {
+        /// Discriminant of the scaling stat.
+        stat: u16,
+        /// Percentage applied to the stat (`percent / 100.0`).
+        percent: f32,
+        /// Maximum multiplier (`0.0` = unlimited).
+        limit: f32,
+        /// Whether to floor the intermediate multiplier (`percent / 100 * stat`).
+        floor: bool,
+    },
     /// Scale the value by a multiplier variable.
     Multiplier {
         /// Interned multiplier name.
@@ -231,6 +242,8 @@ pub enum Tag {
         div: f32,
         /// Maximum multiplier.
         limit: f32,
+        /// Optional interned multiplier variable providing the limit (`u32::MAX` = none).
+        limit_var_id: u32,
     },
     /// Gate the modifier on a multiplier threshold (`MultiplierThreshold`).
     MultiplierThreshold {

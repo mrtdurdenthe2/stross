@@ -135,6 +135,9 @@ local function is_bad_number(value)
 end
 
 local function norm(value)
+	if type(value) == "string" then
+		value = tonumber(value)
+	end
 	if is_bad_number(value) then
 		return 0
 	end
@@ -226,9 +229,10 @@ local function encode_tag(tag, source_kind, source_id, line)
 	local out = {
 		tag_type = "Unsupported",
 		var = "",
+		limit_var = "",
 		neg = tag.neg == true,
 		div = norm(tag.div or 1),
-		limit = norm(tag.limit or 0),
+		limit = norm(tag.limit or tag.globalLimit or 0),
 		threshold = norm(tag.threshold or 0),
 		flags = norm(tag.modFlags or tag.flags or 0),
 		skill_type = norm(tag.skillType or 0),
@@ -284,12 +288,26 @@ local function encode_tag(tag, source_kind, source_id, line)
 			out.var = tag_var(tag)
 			out.neg = tag.upper == true
 		end
+	elseif tag_type == "PercentStat" then
+		if tag.percentVar or tag.statList then
+			out.var = tostring(tag_type or "")
+			add_unparsed(source_kind, source_id, line, "unsupported_tag:PercentStat_complex")
+		else
+			out.tag_type = "PercentStat"
+			out.var = tag_var(tag)
+			out.threshold = norm(tag.percent or 0)
+			out.neg = tag.floor == true
+		end
 	elseif tag_type == "PerStat" then
 		out.tag_type = "PerStat"
 		out.var = tag_var(tag)
 	elseif tag_type == "Multiplier" then
 		out.tag_type = "Multiplier"
 		out.var = tag_var(tag)
+		out.limit_var = tag.limitVar or ""
+	elseif tag_type == "GemTag" then
+		out.tag_type = "Condition"
+		out.var = "GemTag:" .. string.lower(tostring(tag.gemTag or ""))
 	elseif tag_type == "MultiplierThreshold" then
 		if tag.thresholdVar or tag.equals then
 			out.var = tostring(tag_type or "")
@@ -322,6 +340,7 @@ local function encode_tag(tag, source_kind, source_id, line)
 
 	return '{"tag_type":' .. jstr(out.tag_type)
 		.. ',"var":' .. jstr(out.var)
+		.. ',"limit_var":' .. jstr(out.limit_var)
 		.. ',"neg":' .. (out.neg and "true" or "false")
 		.. ',"div":' .. jnum(out.div)
 		.. ',"limit":' .. jnum(out.limit)
@@ -373,9 +392,43 @@ end
 
 -- override / has_override are used by skill statMap resolution where PoB stores
 -- `value = nil` and expects the stat's value to be supplied from the level table.
-local function encode_raw_mod(mod, source_kind, source_id, line, override, has_override, div)
+local function encode_raw_mod(mod, source_kind, source_id, line, override, has_override, div, mult, base)
 	div = div or 1
+	mult = mult or 1
+	base = base or 0
 	local mod_type = mod.type or "BASE"
+	local mod_name = mod.name or ""
+
+	if (mod_name == "GemProperty" or mod_name == "SupportedGemProperty")
+		and mod_type == "LIST"
+		and type(mod.value) == "table"
+		and (mod.value.key == "level" or mod.value.key == "quality") then
+		local bonus_val = has_override and norm(override) or (type(mod.value.value) == "number" and norm(mod.value.value) or nil)
+		if bonus_val ~= nil then
+			local prefix = (mod_name == "SupportedGemProperty") and "Supported" or ""
+			local mapped_name = prefix .. ((mod.value.key == "level") and "GemLevelBonus" or "GemQualityBonus")
+			local tags = {}
+			for _, tag in ipairs(mod) do
+				if type(tag) == "table" and tag.type ~= "Global" then
+					tags[#tags + 1] = encode_tag(tag, source_kind, source_id, line)
+				end
+			end
+			local kw_list = mod.value.keywordList or (mod.value.keyword and { mod.value.keyword } or {})
+			for _, kw in ipairs(kw_list) do
+				if type(kw) == "string" and kw ~= "" then
+					tags[#tags + 1] = encode_tag({ type = "Condition", var = "GemTag:" .. string.lower(kw) }, source_kind, source_id, line)
+				end
+			end
+			mod_count = mod_count + 1
+			return '{"name":' .. jstr(mapped_name)
+				.. ',"mod_type":"BASE"'
+				.. ',"value":' .. jnum(bonus_val * mult / div + base)
+				.. ',"flags":' .. jnum(norm(mod.flags or 0))
+				.. ',"keyword_flags":' .. jnum(norm(mod.keywordFlags or 0))
+				.. ',"tags":[' .. table.concat(tags, ",") .. "]}"
+		end
+	end
+
 	if not ALLOWED_MOD_TYPES[mod_type] then
 		add_unparsed(source_kind, source_id, line, "unsupported_mod_type:" .. tostring(mod_type))
 		mod_type = "BASE"
@@ -387,8 +440,8 @@ local function encode_raw_mod(mod, source_kind, source_id, line, override, has_o
 	else
 		value = raw_mod_value(mod)
 	end
-	if div ~= 1 then
-		value = value / div
+	if mod_type ~= "FLAG" and mod_type ~= "LIST" then
+		value = value * mult / div + base
 	end
 
 	local tags = {}
@@ -399,7 +452,7 @@ local function encode_raw_mod(mod, source_kind, source_id, line, override, has_o
 	end
 
 	mod_count = mod_count + 1
-	return '{"name":' .. jstr(mod.name or "")
+	return '{"name":' .. jstr(mod_name)
 		.. ',"mod_type":' .. jstr(mod_type)
 		.. ',"value":' .. jnum(value)
 		.. ',"flags":' .. jnum(norm(mod.flags or 0))
@@ -533,27 +586,39 @@ local function constant_stat_map(container)
 	return map
 end
 
-local function add_mod_entry(mods, entry, stat_name, values, constants, source_kind, source_id, div)
+local function add_mod_entry(mods, entry, stat_name, val, has_val, source_kind, source_id, div, mult, base)
 	if type(entry) ~= "table" then
 		return
 	end
 	if entry.name then
+		local eff_div = entry.div or div or 1
+		local eff_mult = entry.mult or mult or 1
+		local eff_base = entry.base or base or 0
 		local override
 		local has_override = false
-		if entry.value == nil then
-			if constants[stat_name] ~= nil then
-				override = constants[stat_name]
-				has_override = true
-			elseif values[stat_name] and values[stat_name][1] ~= nil then
-				override = values[stat_name][1]
-				has_override = true
-			end
+		if entry.value == nil and has_val then
+			override = val
+			has_override = true
 		end
-		mods[#mods + 1] = encode_raw_mod(entry, source_kind, source_id, stat_name, override, has_override, div)
+		mods[#mods + 1] = encode_raw_mod(entry, source_kind, source_id, stat_name, override, has_override, eff_div, eff_mult, eff_base)
 	else
+		local sub_div = entry.div or div
+		local sub_mult = entry.mult or mult
+		local sub_base = entry.base or base
+		local sub_val = entry.value ~= nil and entry.value or val
+		local sub_has = entry.value ~= nil or has_val
 		for _, nested in ipairs(entry) do
-			add_mod_entry(mods, nested, stat_name, values, constants, source_kind, source_id, div)
+			add_mod_entry(mods, nested, stat_name, sub_val, sub_has, source_kind, source_id, sub_div, sub_mult, sub_base)
 		end
+	end
+end
+
+local function emit_stat_from_map(mods, map, stat_name, val, has_val, source_kind, source_id, skip_base)
+	local m_val = map.value ~= nil and map.value or val
+	local m_has = map.value ~= nil or has_val
+	local m_base = skip_base and 0 or map.base
+	for _, entry in ipairs(map) do
+		add_mod_entry(mods, entry, stat_name, m_val, m_has, source_kind, source_id, map.div, map.mult, m_base)
 	end
 end
 
@@ -568,23 +633,27 @@ local function sorted_map_keys(map)
 	return keys
 end
 
-local function collect_container_mods(container, source_kind, source_id)
+local function collect_container_mods(container, source_kind, source_id, exclude_stats)
 	local mods = {}
 	local values = stat_value_arrays(container)
 	local constants = constant_stat_map(container)
 	local seen = {}
 
 	local function process_stat(stat_name)
-		if type(stat_name) ~= "string" or seen[stat_name] then
+		if type(stat_name) ~= "string" or seen[stat_name] or (exclude_stats and exclude_stats[stat_name]) then
 			return
 		end
 		seen[stat_name] = true
 
+		local has_val = constants[stat_name] ~= nil or (values[stat_name] and values[stat_name][1] ~= nil)
+		local val = constants[stat_name] ~= nil and constants[stat_name] or (values[stat_name] and values[stat_name][1] or nil)
+		if not has_val then
+			return
+		end
+
 		local map = container.statMap and container.statMap[stat_name]
 		if map then
-			for _, entry in ipairs(map) do
-				add_mod_entry(mods, entry, stat_name, values, constants, source_kind, source_id, map.div)
-			end
+			emit_stat_from_map(mods, map, stat_name, val, true, source_kind, source_id, false)
 		elseif constants[stat_name] ~= nil then
 			mods[#mods + 1] = encode_literal_mod(stat_name, "BASE", constants[stat_name], source_kind, source_id, stat_name)
 		end
@@ -595,13 +664,6 @@ local function collect_container_mods(container, source_kind, source_id)
 	end
 	for _, stat_name in ipairs(sorted_map_keys(constants)) do
 		process_stat(stat_name)
-	end
-	if container.statMap then
-		for _, stat_name in ipairs(sorted_map_keys(container.statMap)) do
-			if stat_name:sub(1, 1) ~= "_" then
-				process_stat(stat_name)
-			end
-		end
 	end
 
 	for _, key in ipairs({ "baseMods", "qualityMods", "levelMods" }) do
@@ -1071,28 +1133,74 @@ for si, skill_id in ipairs(skill_ids) do
 		if level_count == 0 then
 			level_count = #ss_levels
 		end
+
+		local per_level_stat_set = {}
+		if level_count > 0 then
+			for _, stat_name in ipairs(ss_stats) do
+				if type(stat_name) == "string" then
+					per_level_stat_set[stat_name] = true
+				end
+			end
+		end
+
+		local function read_inst_damage(inst_stats, idx)
+			if not idx then
+				return 0
+			end
+			local sname = ss_stats[idx]
+			if not sname then
+				return 0
+			end
+			return norm(inst_stats[sname] or 0)
+		end
+
 		local level_parts = {}
+		local level_inst_stats = {}
 		for level_index = 1, level_count do
 			local level = skill_levels[level_index] or {}
-			local stat_level = ss_levels[level_index] or {}
 			local cost = level.cost or {}
+			local ok_stats, inst_stats = pcall(calcLib.buildSkillInstanceStats, { level = level_index, quality = 0 }, skill, stat_set, false)
+			if not ok_stats or type(inst_stats) ~= "table" then
+				inst_stats = {}
+			end
+			level_inst_stats[level_index] = inst_stats
+
+			local level_mods = {}
+			local seen_lvl_stat = {}
+			for _, stat_name in ipairs(ss_stats) do
+				if type(stat_name) == "string" and not seen_lvl_stat[stat_name] then
+					seen_lvl_stat[stat_name] = true
+					local stat_val = inst_stats[stat_name]
+					if stat_val ~= nil then
+						local map = stat_set.statMap and stat_set.statMap[stat_name]
+						if map then
+							emit_stat_from_map(level_mods, map, stat_name, stat_val, true, "skill_level", skill_id .. ":" .. tostring(level_index), false)
+						else
+							level_mods[#level_mods + 1] = encode_literal_mod(stat_name, "BASE", stat_val, "skill_level", skill_id .. ":" .. tostring(level_index), stat_name)
+						end
+					end
+				end
+			end
+
 			level_parts[#level_parts + 1] = '{"level":' .. jnum(level_index)
 				.. ',"req_level":' .. jnum(level.levelRequirement or 0)
 				.. ',"damage_multiplier":' .. jnum(level.baseMultiplier or 0)
 				.. ',"mana_cost":' .. jnum(cost.Mana or 0)
+				.. ',"spirit_cost":' .. jnum(level.spiritReservationFlat or 0)
+				.. ',"reservation_multiplier":' .. jnum(level.reservationMultiplier or 0)
 				.. ',"crit_chance":' .. jnum(level.critChance or 0)
 				.. ',"mana_multiplier":' .. jnum(level.manaMultiplier or 0)
-				.. ',"flat_phys_min":' .. jnum(read_level_stat(stat_level, flat_indices.phys_min))
-				.. ',"flat_phys_max":' .. jnum(read_level_stat(stat_level, flat_indices.phys_max))
-				.. ',"flat_chaos_min":' .. jnum(read_level_stat(stat_level, flat_indices.chaos_min))
-				.. ',"flat_chaos_max":' .. jnum(read_level_stat(stat_level, flat_indices.chaos_max))
-				.. ',"flat_fire_min":' .. jnum(read_level_stat(stat_level, flat_indices.fire_min))
-				.. ',"flat_fire_max":' .. jnum(read_level_stat(stat_level, flat_indices.fire_max))
-				.. ',"flat_cold_min":' .. jnum(read_level_stat(stat_level, flat_indices.cold_min))
-				.. ',"flat_cold_max":' .. jnum(read_level_stat(stat_level, flat_indices.cold_max))
-				.. ',"flat_lightning_min":' .. jnum(read_level_stat(stat_level, flat_indices.lightning_min))
-				.. ',"flat_lightning_max":' .. jnum(read_level_stat(stat_level, flat_indices.lightning_max))
-				.. ',"mods":[]}'
+				.. ',"flat_phys_min":' .. jnum(read_inst_damage(inst_stats, flat_indices.phys_min))
+				.. ',"flat_phys_max":' .. jnum(read_inst_damage(inst_stats, flat_indices.phys_max))
+				.. ',"flat_chaos_min":' .. jnum(read_inst_damage(inst_stats, flat_indices.chaos_min))
+				.. ',"flat_chaos_max":' .. jnum(read_inst_damage(inst_stats, flat_indices.chaos_max))
+				.. ',"flat_fire_min":' .. jnum(read_inst_damage(inst_stats, flat_indices.fire_min))
+				.. ',"flat_fire_max":' .. jnum(read_inst_damage(inst_stats, flat_indices.fire_max))
+				.. ',"flat_cold_min":' .. jnum(read_inst_damage(inst_stats, flat_indices.cold_min))
+				.. ',"flat_cold_max":' .. jnum(read_inst_damage(inst_stats, flat_indices.cold_max))
+				.. ',"flat_lightning_min":' .. jnum(read_inst_damage(inst_stats, flat_indices.lightning_min))
+				.. ',"flat_lightning_max":' .. jnum(read_inst_damage(inst_stats, flat_indices.lightning_max))
+				.. ',"mods":' .. mods_array(level_mods) .. "}"
 		end
 
 		local function constant_stat_val(set, name)
@@ -1106,7 +1214,48 @@ for si, skill_id in ipairs(skill_ids) do
 			return 0
 		end
 
-		local stat_set_mods = collect_container_mods(stat_set, "skill_stat_set", skill_id)
+		local quality_stat_parts = {}
+		local constants_map = constant_stat_map(stat_set)
+		for _, q in ipairs(skill.qualityStats or {}) do
+			if type(q) == "table" and type(q[1]) == "string" and type(q[2]) == "number" then
+				local qname = q[1]
+				local qper = q[2]
+				local map = (stat_set.statMap and stat_set.statMap[qname]) or (data.skillStatMap and data.skillStatMap[qname])
+				local qmods = {}
+				if map then
+					emit_stat_from_map(qmods, map, qname, 1, true, "skill_quality", skill_id, true)
+				else
+					qmods[#qmods + 1] = encode_literal_mod(qname, "BASE", 1, "skill_quality", skill_id, qname)
+				end
+				local has_more = false
+				if map then
+					for _, e in ipairs(map) do
+						local m = e.name and e or e[1]
+						if type(m) == "table" and m.type == "MORE" then
+							has_more = true
+							break
+						end
+					end
+				end
+				local base_vals_parts = {}
+				if has_more and (per_level_stat_set[qname] or constants_map[qname] ~= nil) then
+					if per_level_stat_set[qname] and level_count > 0 then
+						for li = 1, level_count do
+							local v = level_inst_stats[li] and level_inst_stats[li][qname] or 0
+							base_vals_parts[#base_vals_parts + 1] = jnum(v)
+						end
+					elseif constants_map[qname] ~= nil then
+						base_vals_parts[1] = jnum(constants_map[qname])
+					end
+				end
+				quality_stat_parts[#quality_stat_parts + 1] = '{"per_quality":' .. jnum(qper)
+					.. ',"mods":' .. mods_array(qmods)
+					.. ',"base_stat_values":[' .. table.concat(base_vals_parts, ",") .. "]}"
+			end
+		end
+
+		local stat_set_mods = collect_container_mods(stat_set, "skill_stat_set", skill_id, per_level_stat_set)
+		local is_area = stat_set.baseFlags and stat_set.baseFlags.area == true
 		local is_channel_release = stat_set.baseFlags and stat_set.baseFlags.channelRelease == true
 		local channel_end_pct = constant_stat_val(stat_set, "channel_end_duration_as_%_of_attack_time")
 		local hit_time_mult = 0
@@ -1128,10 +1277,12 @@ for si, skill_id in ipairs(skill_ids) do
 			.. ',"min_channel_time":' .. jnum(min_channel_time)
 			.. ',"mana_cost":' .. jnum(first_cost.Mana or 0)
 			.. ',"spirit_cost":' .. jnum(first_level.spiritReservationFlat or 0)
+			.. ',"is_area":' .. (is_area and "true" or "false")
 			.. ',"cannot_be_evaded":' .. ((has_stat(stat_set, "global_always_hit") and has_skill_data_flag(stat_set, "global_always_hit", "cannotBeEvaded")) and "true" or "false")
 			.. ',"can_cull":false'
 			.. ',"show_average":' .. ((has_stat(stat_set, "base_skill_show_average_damage_instead_of_dps") and has_skill_data_flag(stat_set, "base_skill_show_average_damage_instead_of_dps", "showAverage")) and "true" or "false")
 			.. ',"levels":[' .. table.concat(level_parts, ",") .. "]"
+			.. ',"quality_stats":[' .. table.concat(quality_stat_parts, ",") .. "]"
 			.. ',"mods":' .. mods_array(stat_set_mods) .. "}"
 	end
 

@@ -32,8 +32,13 @@ fn gate5_audit_suite_passes() {
     let report = run_audit(&options).expect("Gate 5 audit completes cleanly");
     assert!(
         report.all_passed,
-        "Gate 5 audit failed: zero_drift={:?}, blind_sanity={:?}, adversarial={:?}",
-        report.zero_drift_export.passed,
+        "Gate 5 audit failed: exports={:?}, blind_sanity={:?}, adversarial={:?}",
+        report
+            .zero_drift_export
+            .builds
+            .iter()
+            .filter(|b| !b.passed)
+            .collect::<Vec<_>>(),
         report.blind_historical_sanity.diagnostics,
         report.adversarial_perturbations.passed
     );
@@ -50,16 +55,37 @@ fn gate5_audit_suite_passes() {
     );
     assert_eq!(z.builds.len(), 10);
     for b in &z.builds {
-        assert!(b.passed, "build {} failed zero-drift export: {:?}", b.build_id, b.drifted_metrics);
+        assert!(
+            b.passed,
+            "build {} failed zero-drift export: {:?}",
+            b.build_id, b.drifted_metrics
+        );
         assert!(b.all_legal, "build {} failed legality", b.build_id);
-        assert!(b.config_clean, "build {} had unearned config entries", b.build_id);
-        assert!(b.share_code_len > 0, "build {} had empty share code", b.build_id);
-        assert!(b.max_drift < 0.0001, "build {} drift {} >= 0.0001", b.build_id, b.max_drift);
+        assert!(
+            b.config_clean,
+            "build {} had unearned config entries",
+            b.build_id
+        );
+        assert!(
+            b.share_code_len > 0,
+            "build {} had empty share code",
+            b.build_id
+        );
+        assert!(
+            b.max_drift < 0.0001,
+            "build {} drift {} >= 0.0001",
+            b.build_id,
+            b.max_drift
+        );
     }
 
     // (B) Blind historical sanity on PoE 2 0_5 + cadence/OOM/glass-cannon traps.
     let blind = &report.blind_historical_sanity;
-    assert!(blind.passed, "blind sanity diagnostics: {:?}", blind.diagnostics);
+    assert!(
+        blind.passed,
+        "blind sanity diagnostics: {:?}",
+        blind.diagnostics
+    );
     assert!(blind.feasible_winners > 0);
     assert!(blind.distinct_skills >= 2);
     assert!(blind.traps_tested >= 3);
@@ -131,14 +157,31 @@ fn gate5_export_pob_cli_produces_valid_share_code() {
     let spec = parse_pob2_xml(&xml).expect("decoded XML parses cleanly as BuildSpec");
     assert!(!spec.items.is_empty(), "exported build must contain items");
     assert!(
-        !spec.skill_groups.is_empty(),
-        "exported build must contain skill groups"
+        spec.skill_groups.len() > 1
+            && spec.skill_groups[0].include_in_full_dps
+            && spec.skill_groups[1..]
+                .iter()
+                .all(|g| !g.include_in_full_dps),
+        "late export must include its auxiliary skill groups outside Full DPS"
+    );
+    assert_ne!(
+        spec.ascend_class_id, 0,
+        "late export must have an Ascendancy"
     );
     assert!(
-        spec.config
-            .iter()
-            .all(|c| c.name == "enemyLevel" || c.name == "enemyIsBoss"),
-        "exported config must contain only clean baseline enemy settings, got {:?}",
+        spec.config.iter().all(|c| matches!(
+            c.name.as_str(),
+            "enemyLevel"
+                | "enemyIsBoss"
+                | "usePowerCharges"
+                | "overridePowerCharges"
+                | "useFrenzyCharges"
+                | "overrideFrenzyCharges"
+                | "useEnduranceCharges"
+                | "overrideEnduranceCharges"
+                | "windDancerStacks"
+        )),
+        "exported config contains unexpected settings: {:?}",
         spec.config
     );
 }

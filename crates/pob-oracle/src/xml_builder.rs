@@ -40,6 +40,8 @@ pub struct BuildSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub weapon_set2_nodes: Vec<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ascendancy_nodes: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attribute_str_nodes: Vec<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attribute_dex_nodes: Vec<u64>,
@@ -217,6 +219,7 @@ pub fn generate_pob2_xml(spec: &BuildSpec) -> String {
     let node_list = spec
         .passive_nodes
         .iter()
+        .chain(&spec.ascendancy_nodes)
         .filter(|node| seen_nodes.insert(**node))
         .map(u64::to_string)
         .collect::<Vec<_>>()
@@ -414,6 +417,7 @@ pub fn parse_pob2_xml(xml: &str) -> Result<BuildSpec> {
         passive_nodes: Vec::new(),
         weapon_set1_nodes: Vec::new(),
         weapon_set2_nodes: Vec::new(),
+        ascendancy_nodes: Vec::new(),
         attribute_str_nodes: Vec::new(),
         attribute_dex_nodes: Vec::new(),
         attribute_int_nodes: Vec::new(),
@@ -718,6 +722,7 @@ fn base_spec(
         passive_nodes,
         weapon_set1_nodes: Vec::new(),
         weapon_set2_nodes: Vec::new(),
+        ascendancy_nodes: Vec::new(),
         attribute_str_nodes: Vec::new(),
         attribute_dex_nodes: Vec::new(),
         attribute_int_nodes: Vec::new(),
@@ -1890,6 +1895,7 @@ mod tests {
             passive_nodes: Vec::new(),
             weapon_set1_nodes: Vec::new(),
             weapon_set2_nodes: Vec::new(),
+            ascendancy_nodes: Vec::new(),
             attribute_str_nodes: Vec::new(),
             attribute_dex_nodes: Vec::new(),
             attribute_int_nodes: Vec::new(),

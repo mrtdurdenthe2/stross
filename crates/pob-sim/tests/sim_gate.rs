@@ -667,10 +667,17 @@ fn gate3_from_calc_output_bridge_runs_simulation() {
         item_requirements: Vec::new(),
         supports: Vec::new(),
         support_mana_multiplier: 1.0,
+        skill_damage_more: [1.0; 7],
         patch: PatchConstantsIr::default(),
         persistent_spirit_ws1: 0.0,
         persistent_spirit_ws2: 0.0,
+        auxiliary_spirit_reserved: 0.0,
         active_life_flask_recovery_per_sec: 0.0,
+        enemy_debuffs: Default::default(),
+        ignore_non_neg_ele_res_on_crit: false,
+        earned_charges: Default::default(),
+        mult_ids: Default::default(),
+        multiplier_stat_links: Vec::new(),
         static_legality: LegalityReport::default(),
     };
 

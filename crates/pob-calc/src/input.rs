@@ -261,6 +261,22 @@ impl Default for QuestRewards {
 pub struct EarnedConditions {
     /// Condition names, matched against the IR's interned tag strings.
     pub conditions: Vec<String>,
+    /// Whether the build generates and uses Power Charges (`false` by default).
+    pub use_power_charges: bool,
+    /// Whether the build generates and uses Frenzy Charges (`false` by default).
+    pub use_frenzy_charges: bool,
+    /// Whether the build generates and uses Endurance Charges (`false` by default).
+    pub use_endurance_charges: bool,
+    /// Optional explicit Power Charge count override when `use_power_charges` is true.
+    pub power_charges_override: Option<u32>,
+    /// Optional explicit Frenzy Charge count override when `use_frenzy_charges` is true.
+    pub frenzy_charges_override: Option<u32>,
+    /// Optional explicit Endurance Charge count override when `use_endurance_charges` is true.
+    pub endurance_charges_override: Option<u32>,
+    /// Whether an Elemental Infusion was consumed recently (`false` by default).
+    pub infusion_consumed_recently: bool,
+    /// Optional explicit Wind Dancer stage count (`None` -> 0 stages by default).
+    pub wind_dancer_stacks: Option<u32>,
 }
 
 impl EarnedConditions {
@@ -306,6 +322,8 @@ pub struct CalcBuildInput {
     pub weapon_set1_nodes: Vec<u32>,
     /// Passive nodes only active with weapon set 2.
     pub weapon_set2_nodes: Vec<u32>,
+    /// Ascendancy subtree node ids allocated for `(class_id, ascendancy_id)`.
+    pub ascendancy_nodes: Vec<u32>,
     /// Flexible `+5 STR/DEX/INT` highway attribute node assignments.
     pub attribute_pool: HighwayAttributePool,
     /// Disconnected allocations (anoints, From Nothing, Controlled Metamorphosis, Megalomaniac).
@@ -322,6 +340,8 @@ pub struct CalcBuildInput {
     pub persistent_spirit_skills: Vec<PersistentSpiritSkill>,
     /// Main skill.
     pub main_skill: ActiveSkillInput,
+    /// Auxiliary active/buff/herald/curse/mark skills (Spirit buffs, Charge Regulation, Curses, Marks).
+    pub auxiliary_skills: Vec<ActiveSkillInput>,
     /// Enemy configuration.
     pub enemy_config: EnemyConfig,
     /// Campaign quest rewards.
@@ -355,7 +375,7 @@ impl CalcBuildInput {
         if self.active_weapon_set == 2 { 2 } else { 1 }
     }
 
-    /// Return the passive node ids active for a weapon set.
+    /// Return the passive node ids active for a weapon set (including ascendancy nodes).
     #[must_use]
     pub fn nodes_for_set(&self, set: u8) -> Vec<u32> {
         let mut nodes = self.shared_nodes.clone();
@@ -363,6 +383,11 @@ impl CalcBuildInput {
             nodes.extend_from_slice(&self.weapon_set2_nodes);
         } else {
             nodes.extend_from_slice(&self.weapon_set1_nodes);
+        }
+        for &node_id in &self.ascendancy_nodes {
+            if !nodes.contains(&node_id) {
+                nodes.push(node_id);
+            }
         }
         nodes
     }

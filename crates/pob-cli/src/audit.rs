@@ -15,8 +15,8 @@ use pob_calc::mod_db::ScratchEval;
 use pob_calc::pipeline::{CalcEngine, CalcOutput};
 use pob_ir::{GameIr, deserialize_ir};
 use pob_opt::{
-    CandidateBuild, DefenseAxis, EvaluatedCandidate, OffenseAxis, OptimizerConfig,
-    ProgressionStage, StageBudget, optimize_shadow_builds, score_from_calc_and_sim,
+    CandidateBuild, EvaluatedCandidate, OptimizerConfig, ProgressionStage, StageBudget,
+    optimize_shadow_builds, score_from_calc_and_sim,
 };
 use pob_oracle::{OracleOutput, OraclePool, decode_share_code, parse_pob2_xml};
 use pob_sim::{
@@ -25,7 +25,7 @@ use pob_sim::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::export::export_candidate_to_pob;
+use crate::export::{detect_earned_producers, export_candidate_to_pob};
 
 /// Allowed `<Config>` keys in exported PoB2 XML (baseline enemy config only).
 const ALLOWED_CONFIG_KEYS: &[&str] = &["enemyLevel", "enemyIsBoss"];
@@ -258,8 +258,7 @@ pub fn select_top_k_winners(
             .feasible
             .cmp(&a.eval.feasible)
             .then_with(|| {
-                b.eval
-                    .pareto_objectives[0]
+                b.eval.pareto_objectives[0]
                     .partial_cmp(&a.eval.pareto_objectives[0])
                     .unwrap_or(Ordering::Equal)
             })
@@ -441,15 +440,90 @@ fn run_zero_drift_export(
             "export supports mismatch for {}",
             candidate.id
         );
+        let expected_ascendancy = if candidate.ascendancy_nodes.is_empty() {
+            &candidate.calc_input.ascendancy_nodes
+        } else {
+            &candidate.ascendancy_nodes
+        };
+        assert_eq!(
+            exported.spec.ascendancy_nodes,
+            expected_ascendancy
+                .iter()
+                .copied()
+                .map(u64::from)
+                .collect::<Vec<_>>(),
+            "export ascendancy nodes mismatch for {}",
+            candidate.id
+        );
+        let expected_aux_count = if candidate.calc_input.auxiliary_skills.is_empty() {
+            candidate.auxiliary_skill_names.len()
+        } else {
+            candidate.calc_input.auxiliary_skills.len()
+        };
+        assert_eq!(
+            exported.calc_input.auxiliary_skills.len(),
+            expected_aux_count,
+            "export auxiliary skills mismatch for {}",
+            candidate.id
+        );
+        assert_eq!(
+            exported.spec.skill_groups.len(),
+            expected_aux_count + 1,
+            "export auxiliary skill groups mismatch for {}",
+            candidate.id
+        );
+        if !candidate.calc_input.auxiliary_skills.is_empty() {
+            for (actual, expected) in exported
+                .calc_input
+                .auxiliary_skills
+                .iter()
+                .zip(&candidate.calc_input.auxiliary_skills)
+            {
+                assert_eq!(
+                    actual.skill_id, expected.skill_id,
+                    "export auxiliary skill identity mismatch for {}",
+                    candidate.id
+                );
+            }
+        }
+        for (group, skill) in exported
+            .spec
+            .skill_groups
+            .iter()
+            .skip(1)
+            .zip(&exported.calc_input.auxiliary_skills)
+        {
+            assert!(
+                !group.include_in_full_dps
+                    && group
+                        .gems
+                        .first()
+                        .is_some_and(|gem| gem.skill_id == skill.skill_id),
+                "export auxiliary skill group mismatch for {}",
+                candidate.id
+            );
+        }
 
         // 1. Round-trip share-code decode + XML parse validation.
         let round_trip_ok = match decode_share_code(&exported.share_code) {
             Ok(decoded_xml) => match parse_pob2_xml(&decoded_xml) {
                 Ok(parsed) => {
+                    let expected_xml_nodes: BTreeSet<_> = exported
+                        .spec
+                        .passive_nodes
+                        .iter()
+                        .chain(&exported.spec.ascendancy_nodes)
+                        .copied()
+                        .collect();
                     let ok = parsed.level == exported.spec.level
                         && parsed.class_id == exported.spec.class_id
+                        && parsed.ascend_class_id == exported.spec.ascend_class_id
+                        && parsed.passive_nodes.into_iter().collect::<BTreeSet<_>>()
+                            == expected_xml_nodes
+                        && parsed.weapon_set1_nodes == exported.spec.weapon_set1_nodes
+                        && parsed.weapon_set2_nodes == exported.spec.weapon_set2_nodes
                         && parsed.items.len() == exported.spec.items.len()
-                        && parsed.skill_groups.len() == exported.spec.skill_groups.len();
+                        && parsed.skill_groups == exported.spec.skill_groups;
                     if !ok {
                         violations.push("round-trip XML mismatch".to_string());
                     }
@@ -492,8 +566,45 @@ fn run_zero_drift_export(
         }
 
         let mut config_clean = true;
+        let producers = detect_earned_producers(ir, &exported.spec);
+        let earned = &exported.calc_input.earned_conditions;
         for cfg in &exported.spec.config {
-            if !ALLOWED_CONFIG_KEYS.contains(&cfg.name.as_str()) {
+            let allowed = ALLOWED_CONFIG_KEYS.contains(&cfg.name.as_str())
+                || match cfg.name.as_str() {
+                    "usePowerCharges" => {
+                        producers.power && earned.use_power_charges && cfg.boolean == Some(true)
+                    }
+                    "overridePowerCharges" => {
+                        producers.power
+                            && earned.use_power_charges
+                            && cfg.number == earned.power_charges_override.map(f64::from)
+                    }
+                    "useFrenzyCharges" => {
+                        producers.frenzy && earned.use_frenzy_charges && cfg.boolean == Some(true)
+                    }
+                    "overrideFrenzyCharges" => {
+                        producers.frenzy
+                            && earned.use_frenzy_charges
+                            && cfg.number == earned.frenzy_charges_override.map(f64::from)
+                    }
+                    "useEnduranceCharges" => {
+                        producers.endurance
+                            && earned.use_endurance_charges
+                            && cfg.boolean == Some(true)
+                    }
+                    "overrideEnduranceCharges" => {
+                        producers.endurance
+                            && earned.use_endurance_charges
+                            && cfg.number == earned.endurance_charges_override.map(f64::from)
+                    }
+                    "windDancerStacks" => {
+                        producers.wind_dancer
+                            && earned.wind_dancer_stacks.is_some()
+                            && cfg.number == earned.wind_dancer_stacks.map(f64::from)
+                    }
+                    _ => false,
+                };
+            if !allowed {
                 config_clean = false;
                 violations.push(format!("unearned PoB config input: {}", cfg.name));
             }
@@ -529,8 +640,7 @@ fn run_zero_drift_export(
         }
 
         max_drift_overall = max_drift_overall.max(build_max_drift);
-        let passed =
-            round_trip_ok && all_legal && config_clean && drifted_metrics.is_empty();
+        let passed = round_trip_ok && all_legal && config_clean && drifted_metrics.is_empty();
         if passed {
             passed_builds += 1;
         }
@@ -577,8 +687,7 @@ fn run_blind_historical_sanity(opt: &pob_opt::OptimizationResult) -> BlindSanity
             .partial_cmp(&a.eval.scalar_score)
             .unwrap_or(Ordering::Equal)
             .then_with(|| {
-                b.eval
-                    .pareto_objectives[0]
+                b.eval.pareto_objectives[0]
                     .partial_cmp(&a.eval.pareto_objectives[0])
                     .unwrap_or(Ordering::Equal)
             })
@@ -864,7 +973,8 @@ fn run_blind_historical_sanity(opt: &pob_opt::OptimizationResult) -> BlindSanity
         let eval = score_from_calc_and_sim(&bad_calc, &sim, &clear, &late_budget);
         let outranked = !eval.feasible && winner_score > eval.scalar_score;
         if !outranked {
-            diagnostics.push("negative spirit / uncapped resist trap was not outranked".to_string());
+            diagnostics
+                .push("negative spirit / uncapped resist trap was not outranked".to_string());
         }
         traps.push(TrapCheckResult {
             name: "uncapped_resist_negative_spirit".to_string(),
@@ -902,55 +1012,22 @@ fn run_blind_historical_sanity(opt: &pob_opt::OptimizationResult) -> BlindSanity
     }
 }
 
-fn eval_perturbation_dps(
+fn perturbation_profile(
     ir: &GameIr,
     engine: &CalcEngine,
     cand: &CandidateBuild,
-    sim_cfg: &SimConfig,
     scratch: &mut ScratchEval,
-) -> f64 {
+) -> SimBuildProfile {
     let snapshot = engine.prepare_snapshot(ir, &cand.calc_input);
     let calc = engine.evaluate_tree_delta(ir, &snapshot, &[], &[], scratch);
 
-    let mut earned = cand.earned_sources.clone();
-    if cand.niche.offense == OffenseAxis::Trap {
-        earned.has_null_trap = true;
-        earned.has_engulf_in_darkness = true;
-        earned.produces_darkness = true;
-        earned.has_dark_fortune = true;
-        earned.immobilise_buildup_per_hit = earned.immobilise_buildup_per_hit.max(15.0);
-    }
-    if matches!(cand.niche.defense, DefenseAxis::EvasionEs | DefenseAxis::Ci) {
-        earned.has_shroud = true;
-        earned.produces_stealth = true;
-        earned.produces_shades = true;
-    }
-
-    let mut profile = SimBuildProfile::from_calc_output(&snapshot, &calc, earned.clone());
+    let mut profile =
+        SimBuildProfile::from_calc_output(&snapshot, &calc, cand.earned_sources.clone());
     if profile.main_skill.name.is_empty() {
         profile.main_skill.name = cand.main_skill_name.clone();
     }
     profile.main_skill.weapon_set = cand.calc_input.effective_weapon_set();
-    if cand.niche.offense == OffenseAxis::Trap {
-        profile.main_skill.is_trap = true;
-        profile.main_skill.overlap_count = 3;
-        let mut engulf = SkillActionSpec::default();
-        engulf.name = "Engulf in Darkness".to_string();
-        engulf.is_main_skill = false;
-        engulf.is_melee = false;
-        engulf.is_ambush_capable = false;
-        engulf.is_engulf_trigger = true;
-        engulf.cooldown_s = 1.5;
-        engulf.attacks_per_second = 2.0;
-        engulf.mana_cost = 10.0;
-        engulf.pre_mitigation_phys_hit = 0.0;
-        engulf.pre_mitigation_chaos_hit = profile.main_skill.effective_base_hit() * 0.3;
-        engulf.post_mitigation_hit_damage = engulf.pre_mitigation_chaos_hit;
-        profile.auxiliary_skills.push(engulf);
-    }
-
-    let sim = simulate_boss(&profile, sim_cfg);
-    sim.effective_dps
+    profile
 }
 
 fn run_adversarial_perturbations(
@@ -981,29 +1058,31 @@ fn run_adversarial_perturbations(
     let mut no_immob_cfg = base_cfg.clone();
     no_immob_cfg.shadow_overlay.immobilise_enabled = false;
 
-    let mut kiting_cfg = base_cfg.clone();
-    kiting_cfg.downtime_windows = vec![
-        DowntimeWindow {
-            start_s: 2.0,
-            end_s: 3.0,
-        },
-        DowntimeWindow {
-            start_s: 6.0,
-            end_s: 7.0,
-        },
-        DowntimeWindow {
-            start_s: 10.0,
-            end_s: 11.0,
-        },
-    ];
-
     let mut combined_cfg = base_cfg.clone();
     combined_cfg.strict_single_hit = true;
     combined_cfg.shadow_overlay.strict_single_hit = true;
     combined_cfg.shadow_overlay.shade_uptime_scale = 0.5;
     combined_cfg.shadow_overlay.darkness_uptime_scale = 0.5;
     combined_cfg.shadow_overlay.immobilise_enabled = false;
-    combined_cfg.downtime_windows = kiting_cfg.downtime_windows.clone();
+    // Move the same 25% downtime through all phases of the four-second
+    // cycle so the stress test does not depend on a single timing alignment.
+    let downtime_dps = |profile: &SimBuildProfile, config: &SimConfig| {
+        let mut config = config.clone();
+        (0..4)
+            .map(|phase| {
+                config.downtime_windows = (0..3)
+                    .map(|cycle| {
+                        let start_s = f64::from(4 * cycle + phase);
+                        DowntimeWindow {
+                            start_s,
+                            end_s: start_s + 1.0,
+                        }
+                    })
+                    .collect();
+                simulate_boss(profile, &config).effective_dps
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
 
     let scenario_score = |name: &str, base_dps: f64, dps: f64| -> ScenarioScore {
         let retention_pct = if base_dps > 0.0 {
@@ -1023,13 +1102,14 @@ fn run_adversarial_perturbations(
         .enumerate()
         .map(|(idx, w)| {
             let cand = &w.candidate;
-            let base_dps = eval_perturbation_dps(ir, &engine, cand, &base_cfg, &mut scratch);
-            let strict_dps = eval_perturbation_dps(ir, &engine, cand, &strict_cfg, &mut scratch);
-            let half_dps = eval_perturbation_dps(ir, &engine, cand, &half_uptime_cfg, &mut scratch);
-            let immob_dps = eval_perturbation_dps(ir, &engine, cand, &no_immob_cfg, &mut scratch);
-            let kiting_dps = eval_perturbation_dps(ir, &engine, cand, &kiting_cfg, &mut scratch);
-            let combined_dps =
-                eval_perturbation_dps(ir, &engine, cand, &combined_cfg, &mut scratch);
+            let profile = perturbation_profile(ir, &engine, cand, &mut scratch);
+            let dps = |config| simulate_boss(&profile, config).effective_dps;
+            let base_dps = dps(&base_cfg);
+            let strict_dps = dps(&strict_cfg);
+            let half_dps = dps(&half_uptime_cfg);
+            let immob_dps = dps(&no_immob_cfg);
+            let kiting_dps = downtime_dps(&profile, &base_cfg);
+            let combined_dps = downtime_dps(&profile, &combined_cfg);
 
             let combined = scenario_score("combined_worst_case", base_dps, combined_dps);
             BuildPerturbationCurve {

@@ -419,6 +419,8 @@ pub struct StatSetIr {
     pub mana_cost: f32,
     /// Base spirit cost.
     pub spirit_cost: f32,
+    /// Whether the stat set deals area damage.
+    pub is_area: bool,
     /// Whether the skill always hits (`global_always_hit`).
     pub cannot_be_evaded: bool,
     /// Whether the skill can cull enemies (`kill_enemy_on_hit_if_under_10%_life`).
@@ -431,10 +433,27 @@ pub struct StatSetIr {
     pub mod_len: u16,
     /// Per-level data.
     pub levels: Vec<SkillLevelIr>,
+    /// Per-1%-quality stats for this stat set.
+    pub quality_stats: Vec<QualityStatIr>,
+}
+
+/// One per-quality stat entry compiled for a skill stat set.
+#[derive(Debug, Clone, Default, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct QualityStatIr {
+    /// Stat increment per 1% gem quality.
+    pub per_quality: f32,
+    /// Start index in `GameIr::mods` (unit mods at `statValue = 1.0`).
+    pub mod_offset: u32,
+    /// Number of unit mods in `GameIr::mods`.
+    pub mod_len: u16,
+    /// Optional base stat values (empty unless this quality stat overlaps a
+    /// `MORE` mod in `stats` or `constantStats`; indexed by `level - 1`, or
+    /// length 1 for `constantStats`).
+    pub base_stat_values: Vec<f32>,
 }
 
 /// One level of a skill stat set.
-#[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct SkillLevelIr {
     /// Gem level.
     pub level: u16,
@@ -444,6 +463,10 @@ pub struct SkillLevelIr {
     pub damage_multiplier: f64,
     /// Mana cost at this level.
     pub mana_cost: f32,
+    /// Spirit reservation at this level.
+    pub spirit_cost: f32,
+    /// Support reservation multiplier at this level (100 = no change, e.g. 20 = +20%).
+    pub reservation_multiplier: f32,
     /// Critical strike chance at this level.
     pub crit_chance: f32,
     /// Support mana-cost multiplier at this level (100 = no change).
@@ -716,8 +739,10 @@ fn collect_stat_names(raw: &RawIrDump) -> Vec<String> {
         }
     });
     visit_tags(raw, &mut |tag| {
-        if matches!(tag.tag_type.as_str(), "StatThreshold" | "PerStat")
-            && !tag.var.is_empty()
+        if matches!(
+            tag.tag_type.as_str(),
+            "StatThreshold" | "PerStat" | "PercentStat"
+        ) && !tag.var.is_empty()
             && tag.var != "Unknown"
         {
             for part in tag.var.split(',') {
@@ -762,6 +787,9 @@ fn collect_tag_strings(raw: &RawIrDump) -> Vec<String> {
         }
         "Multiplier" => {
             interned.insert(tag.var.clone());
+            if !tag.limit_var.is_empty() {
+                interned.insert(tag.limit_var.clone());
+            }
         }
         "MultiplierThreshold" => {
             if !tag.actor.is_empty() {
@@ -976,10 +1004,21 @@ fn compile_tag(
             }
             Tag::DistanceRamp { dists, mults, len }
         }
+        "PercentStat" => Tag::PercentStat {
+            stat: stat_id(stat_lookup, &raw_tag.var),
+            percent: sanitize_float(raw_tag.threshold),
+            limit: sanitize_float(raw_tag.limit),
+            floor: raw_tag.neg,
+        },
         "Multiplier" => Tag::Multiplier {
             var_id: tag_id(tag_lookup, &raw_tag.var),
             div: sanitize_float(raw_tag.div),
             limit: sanitize_float(raw_tag.limit),
+            limit_var_id: if raw_tag.limit_var.is_empty() {
+                u32::MAX
+            } else {
+                tag_id(tag_lookup, &raw_tag.limit_var)
+            },
         },
         "MultiplierThreshold" => Tag::MultiplierThreshold {
             actor_id: if raw_tag.actor.is_empty() {
@@ -1158,6 +1197,8 @@ fn compile_skills(
                                 req_level: level.req_level,
                                 damage_multiplier: sanitize_float64(level.damage_multiplier),
                                 mana_cost: sanitize_float(level.mana_cost),
+                                spirit_cost: sanitize_float(level.spirit_cost),
+                                reservation_multiplier: sanitize_float(level.reservation_multiplier),
                                 crit_chance: sanitize_float(level.crit_chance),
                                 mana_multiplier: sanitize_float(level.mana_multiplier),
                                 flat_phys_min: sanitize_float(level.flat_phys_min),
@@ -1175,7 +1216,27 @@ fn compile_skills(
                             }
                         })
                         .collect();
+                    let quality_stats = stat_set
+                        .quality_stats
+                        .iter()
+                        .map(|q| {
+                            let (q_offset, q_len) =
+                                compile_mods(&q.mods, stat_lookup, tag_lookup, mods, tags);
+                            QualityStatIr {
+                                per_quality: sanitize_float(q.per_quality),
+                                mod_offset: q_offset,
+                                mod_len: q_len,
+                                base_stat_values: q
+                                    .base_stat_values
+                                    .iter()
+                                    .copied()
+                                    .map(sanitize_float)
+                                    .collect(),
+                            }
+                        })
+                        .collect();
                     StatSetIr {
+                        is_area: stat_set.is_area,
                         label: stat_set.label.clone(),
                         base_effectiveness: sanitize_float(stat_set.base_effectiveness),
                         crit_chance: sanitize_float(stat_set.crit_chance),
@@ -1194,6 +1255,7 @@ fn compile_skills(
                         mod_offset: set_mod_offset,
                         mod_len: set_mod_len,
                         levels,
+                        quality_stats,
                     }
                 })
                 .collect();
@@ -1363,6 +1425,11 @@ fn visit_mods(raw: &RawIrDump, visitor: &mut impl FnMut(&RawMod)) {
             }
             for level in &stat_set.levels {
                 for raw_mod in &level.mods {
+                    visitor(raw_mod);
+                }
+            }
+            for q in &stat_set.quality_stats {
+                for raw_mod in &q.mods {
                     visitor(raw_mod);
                 }
             }
@@ -1568,6 +1635,8 @@ pub struct RawStatSet {
     pub mana_cost: f32,
     /// Spirit cost.
     pub spirit_cost: f32,
+    /// Whether the stat set deals area damage.
+    pub is_area: bool,
     /// Whether the skill always hits.
     pub cannot_be_evaded: bool,
     /// Whether the skill can cull enemies.
@@ -1576,8 +1645,22 @@ pub struct RawStatSet {
     pub show_average: bool,
     /// Per-level rows.
     pub levels: Vec<RawSkillLevel>,
+    /// Quality stats.
+    pub quality_stats: Vec<RawQualityStat>,
     /// Stat set mods.
     pub mods: Vec<RawMod>,
+}
+
+/// A raw per-quality stat entry.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RawQualityStat {
+    /// Value per 1% quality.
+    pub per_quality: f32,
+    /// Unit mods.
+    pub mods: Vec<RawMod>,
+    /// Base stat values if overlapping a `MORE` stat.
+    pub base_stat_values: Vec<f32>,
 }
 
 /// A raw skill level row.
@@ -1592,6 +1675,10 @@ pub struct RawSkillLevel {
     pub damage_multiplier: f64,
     /// Mana cost.
     pub mana_cost: f32,
+    /// Spirit reservation.
+    pub spirit_cost: f32,
+    /// Support reservation multiplier.
+    pub reservation_multiplier: f32,
     /// Critical strike chance.
     pub crit_chance: f32,
     /// Support mana-cost multiplier at this level (100 = no change).
@@ -1750,6 +1837,8 @@ pub struct RawTag {
     pub tag_type: String,
     /// Primary interned string (usually a condition or stat name).
     pub var: String,
+    /// Optional multiplier variable name supplying the limit.
+    pub limit_var: String,
     /// Whether the condition is negated.
     pub neg: bool,
     /// Divisor.

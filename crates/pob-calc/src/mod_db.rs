@@ -618,10 +618,25 @@ impl Default for EvalContext {
     }
 }
 
+/// Look up an interned `tag_strings` id by name.
+#[must_use]
+pub fn tag_string_id(ir: &GameIr, name: &str) -> Option<u32> {
+    let id = ir
+        .tag_strings
+        .binary_search_by(|candidate| candidate.as_str().cmp(name))
+        .ok()
+        .or_else(|| {
+            (ir.tag_strings.len() <= 16)
+                .then(|| ir.tag_strings.iter().position(|candidate| candidate == name))
+                .flatten()
+        })?;
+    u32::try_from(id).ok()
+}
+
 /// A reusable condition lookup table indexed by interned tag string id.
 #[derive(Debug, Clone)]
 pub struct ConditionTable {
-    values: Box<[u8]>,
+    values: Vec<u8>,
 }
 
 impl ConditionTable {
@@ -629,7 +644,15 @@ impl ConditionTable {
     #[must_use]
     pub fn new(len: usize) -> Self {
         Self {
-            values: vec![0; len].into_boxed_slice(),
+            values: vec![0; len],
+        }
+    }
+
+    /// Pre-allocate an empty table with fixed capacity for zero-alloc copies.
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            values: Vec::with_capacity(capacity),
         }
     }
 
@@ -670,18 +693,17 @@ impl ConditionTable {
         self.set(id, value);
     }
 
-    /// Copy from another table.
+    /// Copy from another table (reuses pre-allocated capacity).
     pub fn copy_from(&mut self, other: &Self) {
-        if self.values.len() == other.values.len() {
-            self.values.copy_from_slice(&other.values);
-        }
+        self.values.resize(other.values.len(), 0);
+        self.values.copy_from_slice(&other.values);
     }
 }
 
 /// A reusable multiplier lookup table indexed by interned tag string id.
 #[derive(Debug, Clone)]
 pub struct MultiplierTable {
-    values: Box<[f64]>,
+    values: Vec<f64>,
 }
 
 impl MultiplierTable {
@@ -689,7 +711,15 @@ impl MultiplierTable {
     #[must_use]
     pub fn new(len: usize) -> Self {
         Self {
-            values: vec![0.0; len].into_boxed_slice(),
+            values: vec![0.0; len],
+        }
+    }
+
+    /// Pre-allocate an empty table with fixed capacity for zero-alloc copies.
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            values: Vec::with_capacity(capacity),
         }
     }
 
@@ -710,29 +740,15 @@ impl MultiplierTable {
 
     /// Set a multiplier by name.
     pub fn set_name(&mut self, ir: &GameIr, name: &str, value: f64) {
-        let id = ir
-            .tag_strings
-            .binary_search_by(|candidate| candidate.as_str().cmp(name))
-            .ok()
-            .or_else(|| {
-                (ir.tag_strings.len() <= 16)
-                    .then(|| ir.tag_strings.iter().position(|candidate| candidate == name))
-                    .flatten()
-            });
-        let Some(id) = id else {
-            return;
-        };
-        let Ok(id) = u32::try_from(id) else {
-            return;
-        };
-        self.set(id, value);
+        if let Some(id) = tag_string_id(ir, name) {
+            self.set(id, value);
+        }
     }
 
-    /// Copy from another table.
+    /// Copy from another table (reuses pre-allocated capacity).
     pub fn copy_from(&mut self, other: &Self) {
-        if self.values.len() == other.values.len() {
-            self.values.copy_from_slice(&other.values);
-        }
+        self.values.resize(other.values.len(), 0.0);
+        self.values.copy_from_slice(&other.values);
     }
 }
 
@@ -760,6 +776,17 @@ pub enum ScaleTag {
         /// Maximum multiplier (zero means unlimited).
         limit: f64,
     },
+    /// Scale by a percentage of a stat (`PercentStat`).
+    PercentStat {
+        /// Driver stat.
+        stat: u16,
+        /// Percentage applied (`percent / 100.0`).
+        percent: f64,
+        /// Maximum multiplier (`0.0` = unlimited).
+        limit: f64,
+        /// Whether to floor the intermediate multiplier.
+        floor: bool,
+    },
     /// Scale by a multiplier variable.
     Multiplier {
         /// Interned multiplier name.
@@ -768,6 +795,8 @@ pub enum ScaleTag {
         div: f64,
         /// Maximum multiplier (zero means unlimited).
         limit: f64,
+        /// Optional interned multiplier variable providing the limit (`u32::MAX` = none).
+        limit_var_id: u32,
     },
     /// Gate the modifier on a stat threshold.
     Threshold {
@@ -863,12 +892,36 @@ impl DynamicMod {
                     }
                     value *= mult;
                 }
-                ScaleTag::Multiplier { var_id, div, limit } => {
+                ScaleTag::PercentStat {
+                    stat,
+                    percent,
+                    limit,
+                    floor,
+                } => {
+                    let base = arrays.total_index(stat as usize);
+                    let mut mult = base * (percent / 100.0);
+                    if floor {
+                        mult = mult.floor();
+                    }
+                    if limit > 0.0 {
+                        mult = mult.min(limit);
+                    }
+                    value = (value * mult).ceil();
+                }
+                ScaleTag::Multiplier {
+                    var_id,
+                    div,
+                    limit,
+                    limit_var_id,
+                } => {
                     let base = multipliers.get(var_id);
                     let divisor = if div == 0.0 { 1.0 } else { div };
                     let mut mult = (base / divisor + 0.0001).floor();
                     if limit > 0.0 {
                         mult = mult.min(limit);
+                    }
+                    if limit_var_id != u32::MAX {
+                        mult = mult.min(multipliers.get(limit_var_id));
                     }
                     value *= mult;
                 }
@@ -938,6 +991,8 @@ pub struct ModApplier<'a> {
     pub conditions: &'a ConditionTable,
     /// Active enemy conditions (for `ActorCondition` with `actor = "enemy"`).
     pub enemy_conditions: Option<&'a ConditionTable>,
+    /// Allowed `GlobalEffect` interned effect type ids (`u32::MAX` = unused).
+    pub global_effect_ids: [u32; 4],
 }
 
 impl<'a> ModApplier<'a> {
@@ -948,7 +1003,15 @@ impl<'a> ModApplier<'a> {
             ctx,
             conditions,
             enemy_conditions: None,
+            global_effect_ids: [u32::MAX; 4],
         }
+    }
+
+    /// Allow matching `GlobalEffect` tags (used for auxiliary buffs, auras, curses, marks).
+    #[must_use]
+    pub fn with_global_effect_ids(mut self, ids: [u32; 4]) -> Self {
+        self.global_effect_ids = ids;
+        self
     }
 
     /// Attach enemy conditions for evaluating `ActorCondition` with `actor = "enemy"`.
@@ -1152,11 +1215,31 @@ impl<'a> ModApplier<'a> {
                     compiled.value *= factor;
                     dynamic.value *= f64::from(factor);
                 }
-                Tag::Multiplier { var_id, div, limit } => {
+                Tag::PercentStat {
+                    stat,
+                    percent,
+                    limit,
+                    floor,
+                } => {
+                    dynamic.push_scale(ScaleTag::PercentStat {
+                        stat,
+                        percent: f64::from(percent),
+                        limit: f64::from(limit),
+                        floor,
+                    });
+                    needs_dynamic = true;
+                }
+                Tag::Multiplier {
+                    var_id,
+                    div,
+                    limit,
+                    limit_var_id,
+                } => {
                     dynamic.push_scale(ScaleTag::Multiplier {
                         var_id,
                         div: f64::from(div),
                         limit: f64::from(limit),
+                        limit_var_id,
                     });
                     needs_dynamic = true;
                 }
@@ -1179,8 +1262,13 @@ impl<'a> ModApplier<'a> {
                         return ModDisposition::Skip;
                     }
                 }
-                Tag::GlobalEffect { .. } | Tag::Unsupported { .. } => {
-                    // Do not pretend to support a buff or tag we cannot honour.
+                Tag::GlobalEffect { effect_type_id } => {
+                    if !self.global_effect_ids.contains(&effect_type_id) {
+                        return ModDisposition::Skip;
+                    }
+                }
+                Tag::Unsupported { .. } => {
+                    // Do not pretend to support a tag we cannot honour.
                     return ModDisposition::Skip;
                 }
             }
@@ -1273,7 +1361,36 @@ impl ModDb {
         if let Some(enemy) = enemy_conditions {
             applier = applier.with_enemy_conditions(enemy);
         }
-        match applier.classify(ir, compiled) {
+        let disposition = applier.classify(ir, compiled);
+        self.apply_disposition(ir, disposition, conditions);
+    }
+
+    /// Add a compiled modifier allowing matching `GlobalEffect` tags (used for auxiliary buffs/auras).
+    pub fn add_mod_with_global_effects(
+        &mut self,
+        ir: &GameIr,
+        compiled: CompiledMod,
+        ctx: EvalContext,
+        conditions: &mut ConditionTable,
+        enemy_conditions: Option<&ConditionTable>,
+        global_effect_ids: [u32; 4],
+    ) {
+        let mut applier =
+            ModApplier::new(ctx, conditions).with_global_effect_ids(global_effect_ids);
+        if let Some(enemy) = enemy_conditions {
+            applier = applier.with_enemy_conditions(enemy);
+        }
+        let disposition = applier.classify(ir, compiled);
+        self.apply_disposition(ir, disposition, conditions);
+    }
+
+    fn apply_disposition(
+        &mut self,
+        ir: &GameIr,
+        disposition: ModDisposition,
+        conditions: &mut ConditionTable,
+    ) {
+        match disposition {
             ModDisposition::Apply(modifier) => {
                 if modifier.stat_id() != StatId::Unknown {
                     self.arrays.apply_mod(modifier);
@@ -1523,6 +1640,8 @@ pub struct ScratchEval {
     pub slot_dirty: bool,
     /// Whether any ailment-specific magnitude modifiers were applied to this scratchpad.
     pub ailment_dirty: bool,
+    /// Whether `multipliers` was mutated during dynamic fixpoint evaluation.
+    pub multipliers_dirty: bool,
     /// Snapshot this scratch was last synchronised with.
     pub snapshot_id: u64,
     /// Working condition table.
@@ -1554,8 +1673,9 @@ impl ScratchEval {
             snapshot_id: u64::MAX,
             slot_dirty: false,
             ailment_dirty: false,
-            conditions: ConditionTable::new(0),
-            multipliers: MultiplierTable::new(0),
+            multipliers_dirty: false,
+            conditions: ConditionTable::with_capacity(512),
+            multipliers: MultiplierTable::with_capacity(512),
             dynamic_trace: Vec::with_capacity(1024),
             dynamic_values: Vec::with_capacity(1024),
             dynamic_values_next: Vec::with_capacity(1024),
@@ -1604,7 +1724,12 @@ impl ScratchEval {
             self.dirty.clear();
             self.slot_dirty = false;
             self.ailment_dirty = false;
+            self.multipliers_dirty = false;
             return;
+        }
+        if self.multipliers_dirty {
+            self.multipliers.copy_from(&snapshot.multipliers);
+            self.multipliers_dirty = false;
         }
         if self.slot_dirty {
             self.arrays.slot_inc = snapshot.arrays.slot_inc;

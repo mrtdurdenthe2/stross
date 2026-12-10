@@ -329,6 +329,32 @@ pub enum GraphError {
     /// A highway attribute pool referenced a non-attribute passive.
     #[error("passive node {0} is not a flexible attribute node")]
     NotAttributeNode(u32),
+    /// Unknown or unconfigured ascendancy for a class.
+    #[error("invalid ascendancy {ascendancy_id} for class {class_id}")]
+    InvalidAscendancy {
+        /// Class id.
+        class_id: u32,
+        /// Ascendancy id.
+        ascendancy_id: u32,
+    },
+    /// A node does not belong to the selected ascendancy subtree.
+    #[error("passive node {node_id} does not belong to ascendancy {ascendancy_id} of class {class_id}")]
+    NodeNotInAscendancy {
+        /// Node id.
+        node_id: u32,
+        /// Class id.
+        class_id: u32,
+        /// Ascendancy id.
+        ascendancy_id: u32,
+    },
+    /// Too many non-start ascendancy nodes were allocated.
+    #[error("allocated {count} ascendancy points, exceeding the {max}-point limit")]
+    TooManyAscendancyPoints {
+        /// Number of allocated non-start ascendancy nodes.
+        count: usize,
+        /// Maximum permitted.
+        max: usize,
+    },
 }
 
 /// A zero-copy-friendly passive tree.
@@ -706,6 +732,129 @@ impl PassiveGraph {
 
         Ok(())
     }
+
+    /// Look up ascendancy metadata for `(class_id, ascendancy_id)`.
+    #[must_use]
+    pub fn ascendancy_info(&self, class_id: u32, ascendancy_id: u32) -> Option<&AscendancyInfo> {
+        if ascendancy_id == 0 {
+            return None;
+        }
+        let class = self.classes.iter().find(|c| c.class_id == class_id)?;
+        class
+            .ascendancies
+            .iter()
+            .find(|a| u32::from(a.ascend_id) == ascendancy_id)
+    }
+
+    /// Return all allocatable (non-start) ascendancy node ids reachable from
+    /// `asc.start_node_id` for `(class_id, ascendancy_id)`, sorted ascending.
+    #[must_use]
+    pub fn ascendancy_nodes_for(&self, class_id: u32, ascendancy_id: u32) -> Vec<u32> {
+        let Some(asc) = self.ascendancy_info(class_id, ascendancy_id) else {
+            return Vec::new();
+        };
+        let start_id = asc.start_node_id;
+        if start_id == 0 || self.node_index(start_id).is_none() {
+            return Vec::new();
+        }
+        let mut visited = FxHashSet::default();
+        let mut queue = VecDeque::new();
+        let mut result = Vec::new();
+        visited.insert(start_id);
+        queue.push_back(start_id);
+        while let Some(current) = queue.pop_front() {
+            for &neighbour in self.neighbours(current) {
+                if let Some(node) = self.node(neighbour)
+                    && matches!(
+                        node.node_type,
+                        PassiveNodeType::Ascendancy | PassiveNodeType::AscendancyStart
+                    )
+                    && visited.insert(neighbour)
+                {
+                    if node.node_type == PassiveNodeType::Ascendancy && neighbour != start_id {
+                        result.push(neighbour);
+                    }
+                    queue.push_back(neighbour);
+                }
+            }
+        }
+        result.sort_unstable();
+        result
+    }
+
+    /// Validate an ascendancy subtree allocation rooted at `asc.start_node_id`.
+    ///
+    /// Verifies every allocated node belongs to the ascendancy subtree, counts
+    /// unique non-start ascendancy nodes against `max_points` (8 max at Late),
+    /// and checks connectivity from `asc.start_node_id`.
+    pub fn validate_ascendancy_allocation(
+        &self,
+        class_id: u32,
+        ascendancy_id: u32,
+        asc_nodes: &[u32],
+        max_points: usize,
+    ) -> Result<(), GraphError> {
+        if ascendancy_id == 0 {
+            if asc_nodes.is_empty() {
+                return Ok(());
+            }
+            return Err(GraphError::InvalidAscendancy {
+                class_id,
+                ascendancy_id,
+            });
+        }
+        let Some(asc) = self.ascendancy_info(class_id, ascendancy_id) else {
+            return Err(GraphError::InvalidAscendancy {
+                class_id,
+                ascendancy_id,
+            });
+        };
+        let start_id = asc.start_node_id;
+        if start_id == 0 || self.node_index(start_id).is_none() {
+            return Err(GraphError::InvalidAscendancy {
+                class_id,
+                ascendancy_id,
+            });
+        }
+
+        let mut allowed: FxHashSet<u32> = self
+            .ascendancy_nodes_for(class_id, ascendancy_id)
+            .into_iter()
+            .collect();
+        allowed.insert(start_id);
+
+        let mut non_start = FxHashSet::default();
+        for &node_id in asc_nodes {
+            if self.node_index(node_id).is_none() {
+                return Err(GraphError::UnknownNode(node_id));
+            }
+            if !allowed.contains(&node_id) {
+                return Err(GraphError::NodeNotInAscendancy {
+                    node_id,
+                    class_id,
+                    ascendancy_id,
+                });
+            }
+            if node_id != start_id {
+                non_start.insert(node_id);
+            }
+        }
+
+        if non_start.len() > max_points {
+            return Err(GraphError::TooManyAscendancyPoints {
+                count: non_start.len(),
+                max: max_points,
+            });
+        }
+
+        if !self.is_connected(start_id, asc_nodes) {
+            return Err(GraphError::Disconnected {
+                scope: "ascendancy nodes",
+            });
+        }
+
+        Ok(())
+    }
 }
 
 fn reconstruct_path(parents: &FxHashMap<u32, u32>, from_id: u32, to_id: u32) -> Vec<u32> {
@@ -1028,6 +1177,136 @@ impl ArchivedPassiveGraph {
 
         Ok(())
     }
+
+    /// Look up ascendancy metadata for `(class_id, ascendancy_id)`.
+    #[must_use]
+    pub fn ascendancy_info(
+        &self,
+        class_id: u32,
+        ascendancy_id: u32,
+    ) -> Option<&ArchivedAscendancyInfo> {
+        if ascendancy_id == 0 {
+            return None;
+        }
+        let class = self
+            .classes
+            .iter()
+            .find(|c| c.class_id.to_native() == class_id)?;
+        class
+            .ascendancies
+            .iter()
+            .find(|a| u32::from(a.ascend_id.to_native()) == ascendancy_id)
+    }
+
+    /// Return all allocatable (non-start) ascendancy node ids reachable from
+    /// `asc.start_node_id` for `(class_id, ascendancy_id)`, sorted ascending.
+    #[must_use]
+    pub fn ascendancy_nodes_for(&self, class_id: u32, ascendancy_id: u32) -> Vec<u32> {
+        let Some(asc) = self.ascendancy_info(class_id, ascendancy_id) else {
+            return Vec::new();
+        };
+        let start_id = asc.start_node_id.to_native();
+        if start_id == 0 || self.node_index(start_id).is_none() {
+            return Vec::new();
+        }
+        let mut visited = FxHashSet::default();
+        let mut queue = VecDeque::new();
+        let mut result = Vec::new();
+        visited.insert(start_id);
+        queue.push_back(start_id);
+        while let Some(current) = queue.pop_front() {
+            let nbrs: Vec<u32> = self.neighbours(current).collect();
+            for neighbour in nbrs {
+                if let Some(node) = self.node(neighbour)
+                    && matches!(
+                        node.node_type,
+                        ArchivedPassiveNodeType::Ascendancy
+                            | ArchivedPassiveNodeType::AscendancyStart
+                    )
+                    && visited.insert(neighbour)
+                {
+                    if matches!(node.node_type, ArchivedPassiveNodeType::Ascendancy)
+                        && neighbour != start_id
+                    {
+                        result.push(neighbour);
+                    }
+                    queue.push_back(neighbour);
+                }
+            }
+        }
+        result.sort_unstable();
+        result
+    }
+
+    /// Validate an ascendancy subtree allocation rooted at `asc.start_node_id`.
+    pub fn validate_ascendancy_allocation(
+        &self,
+        class_id: u32,
+        ascendancy_id: u32,
+        asc_nodes: &[u32],
+        max_points: usize,
+    ) -> Result<(), GraphError> {
+        if ascendancy_id == 0 {
+            if asc_nodes.is_empty() {
+                return Ok(());
+            }
+            return Err(GraphError::InvalidAscendancy {
+                class_id,
+                ascendancy_id,
+            });
+        }
+        let Some(asc) = self.ascendancy_info(class_id, ascendancy_id) else {
+            return Err(GraphError::InvalidAscendancy {
+                class_id,
+                ascendancy_id,
+            });
+        };
+        let start_id = asc.start_node_id.to_native();
+        if start_id == 0 || self.node_index(start_id).is_none() {
+            return Err(GraphError::InvalidAscendancy {
+                class_id,
+                ascendancy_id,
+            });
+        }
+
+        let mut allowed: FxHashSet<u32> = self
+            .ascendancy_nodes_for(class_id, ascendancy_id)
+            .into_iter()
+            .collect();
+        allowed.insert(start_id);
+
+        let mut non_start = FxHashSet::default();
+        for &node_id in asc_nodes {
+            if self.node_index(node_id).is_none() {
+                return Err(GraphError::UnknownNode(node_id));
+            }
+            if !allowed.contains(&node_id) {
+                return Err(GraphError::NodeNotInAscendancy {
+                    node_id,
+                    class_id,
+                    ascendancy_id,
+                });
+            }
+            if node_id != start_id {
+                non_start.insert(node_id);
+            }
+        }
+
+        if non_start.len() > max_points {
+            return Err(GraphError::TooManyAscendancyPoints {
+                count: non_start.len(),
+                max: max_points,
+            });
+        }
+
+        if !self.is_connected(start_id, asc_nodes) {
+            return Err(GraphError::Disconnected {
+                scope: "ascendancy nodes",
+            });
+        }
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1267,6 +1546,105 @@ mod tests {
             Err(GraphError::AttributePoolOverflow {
                 assigned: 3,
                 available: 2
+            })
+        ));
+    }
+
+    #[test]
+    fn ascendancy_nodes_and_validation_work() {
+        use super::{AscendancyInfo, ClassInfo};
+        let mut g = graph(&[
+            (1, &[2]),          // main class start
+            (2, &[1, 10]),      // main tree node touching asc start or path
+            (10, &[11, 12]),    // asc 1 start
+            (11, &[10, 13]),    // asc 1 small
+            (12, &[10]),        // asc 1 small
+            (13, &[11, 2]),     // asc 1 notable (connects out to main node 2 like Pathfinder!)
+            (20, &[21]),        // asc 2 start (even same ascend_id in diff class)
+            (21, &[20]),        // asc 2 small
+        ]);
+        for id in [10_u32, 20] {
+            let idx = g.node_index(id).unwrap();
+            g.nodes[idx].node_type = PassiveNodeType::AscendancyStart;
+        }
+        for id in [11_u32, 12, 13] {
+            let idx = g.node_index(id).unwrap();
+            g.nodes[idx].node_type = PassiveNodeType::Ascendancy;
+            g.nodes[idx].ascendancy_id = Some(2);
+        }
+        {
+            let idx = g.node_index(21).unwrap();
+            g.nodes[idx].node_type = PassiveNodeType::Ascendancy;
+            g.nodes[idx].ascendancy_id = Some(2);
+        }
+        g.classes = vec![
+            ClassInfo {
+                class_id: 2,
+                name: "Ranger".to_string(),
+                base_str: 7,
+                base_dex: 15,
+                base_int: 7,
+                start_node_id: 1,
+                ascendancies: vec![AscendancyInfo {
+                    ascend_id: 2,
+                    class_id: 2,
+                    name: "Pathfinder".to_string(),
+                    start_node_id: 10,
+                }],
+            },
+            ClassInfo {
+                class_id: 5,
+                name: "Witch".to_string(),
+                base_str: 7,
+                base_dex: 7,
+                base_int: 15,
+                start_node_id: 1,
+                ascendancies: vec![AscendancyInfo {
+                    ascend_id: 2,
+                    class_id: 5,
+                    name: "Blood Mage".to_string(),
+                    start_node_id: 20,
+                }],
+            },
+        ];
+
+        assert_eq!(g.ascendancy_nodes_for(2, 2), vec![11, 12, 13]);
+        assert_eq!(g.ascendancy_nodes_for(5, 2), vec![21]);
+        assert!(g.ascendancy_nodes_for(2, 9).is_empty());
+
+        // Valid allocation (including start node does not count against cap)
+        g.validate_ascendancy_allocation(2, 2, &[10, 11, 13], 2)
+            .expect("start node should not count against max_points");
+
+        // Too many points
+        assert!(matches!(
+            g.validate_ascendancy_allocation(2, 2, &[11, 12, 13], 2),
+            Err(GraphError::TooManyAscendancyPoints { count: 3, max: 2 })
+        ));
+
+        // Disconnected from start_node_id
+        assert!(matches!(
+            g.validate_ascendancy_allocation(2, 2, &[13], 8),
+            Err(GraphError::Disconnected {
+                scope: "ascendancy nodes"
+            })
+        ));
+
+        // Node from another ascendancy or main tree rejected
+        assert!(matches!(
+            g.validate_ascendancy_allocation(2, 2, &[11, 21], 8),
+            Err(GraphError::NodeNotInAscendancy {
+                node_id: 21,
+                class_id: 2,
+                ascendancy_id: 2
+            })
+        ));
+        assert!(matches!(
+            g.validate_ascendancy_allocation(2, 2, &[2], 8),
+            Err(GraphError::NodeNotInAscendancy {
+                node_id: 2,
+                class_id: 2,
+                ascendancy_id: 2
             })
         ));
     }

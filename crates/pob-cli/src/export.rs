@@ -11,8 +11,10 @@ use anyhow::{Context, Result};
 use pob_calc::input::{ActiveSkillInput, CalcBuildInput, QuestRewards, SupportGemInput};
 use pob_calc::mod_db::ScratchEval;
 use pob_calc::pipeline::CalcEngine;
-use pob_calc::weapon::{EquipmentSet, ItemSlot, ParsedItem, RuneSocket};
-use pob_calc::{CompiledMod, ModFlags, ModType, StatId};
+use pob_calc::weapon::{
+    CatalystKind, CatalystQuality, EquipmentSet, ItemSlot, ParsedItem, RuneSocket,
+};
+use pob_calc::{CompiledMod, KeywordFlags, ModFlags, ModType, StatId, Tag};
 use pob_ir::graph::{HighwayAttributePool, PassiveNodeType};
 use pob_ir::schema::{BaseItemIr, GameIr, SkillIr};
 use pob_opt::{CandidateBuild, ProgressionStage};
@@ -21,6 +23,17 @@ use pob_oracle::{
     generate_pob2_xml,
 };
 use serde::{Deserialize, Serialize};
+
+const MAX_WIND_DANCER_STACKS: u32 = 3;
+
+/// Charge and Wind Dancer producer capabilities detected from an exported build.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct EarnedProducerCapabilities {
+    pub power: bool,
+    pub frenzy: bool,
+    pub endurance: bool,
+    pub wind_dancer: bool,
+}
 
 /// Exported PoB2 build containing both PoB2 XML/share code and paired `CalcBuildInput`.
 #[derive(Debug, Clone)]
@@ -41,11 +54,16 @@ pub struct ExportMetadata {
     pub level: u32,
     pub class_name: String,
     pub ascendancy_name: String,
+    pub ascendancy_node_count: usize,
+    pub ascendancy_points: usize,
     pub main_skill_id: String,
     pub main_skill_name: String,
     pub supports: Vec<String>,
+    pub auxiliary_skills: Vec<String>,
     pub passive_count: usize,
+    pub notable_count: usize,
     pub item_count: usize,
+    pub full_dps: f64,
     pub is_legal: bool,
     pub share_code: String,
     pub xml_bytes: usize,
@@ -63,6 +81,18 @@ impl ExportedBuild {
             .iter()
             .map(|s| s.skill_id.clone())
             .collect();
+        let auxiliary_skills = self
+            .spec
+            .skill_groups
+            .iter()
+            .skip(1)
+            .filter_map(|g| {
+                g.gems
+                    .first()
+                    .map(|gem| gem.name_spec.clone())
+                    .or_else(|| (!g.label.is_empty()).then(|| g.label.clone()))
+            })
+            .collect();
         let main_skill_name = self
             .spec
             .skill_groups
@@ -72,17 +102,47 @@ impl ExportedBuild {
                 || self.calc_input.main_skill.skill_id.clone(),
                 |gem| gem.name_spec.clone(),
             );
+        let ascendancy_start = ir
+            .passive_graph
+            .ascendancy_info(self.spec.class_id, self.spec.ascend_class_id)
+            .map(|ascendancy| u64::from(ascendancy.start_node_id));
+        let ascendancy_points = self
+            .spec
+            .ascendancy_nodes
+            .iter()
+            .filter(|&&id| Some(id) != ascendancy_start)
+            .count();
+        let notable_count = self
+            .calc_input
+            .shared_nodes
+            .iter()
+            .chain(if self.calc_input.effective_weapon_set() == 2 {
+                &self.calc_input.weapon_set2_nodes
+            } else {
+                &self.calc_input.weapon_set1_nodes
+            })
+            .filter(|&&id| {
+                ir.passive_graph
+                    .node(id)
+                    .is_some_and(|node| node.node_type == PassiveNodeType::Notable)
+            })
+            .count();
         ExportMetadata {
             build_id: self.build_id.clone(),
             stage: self.stage,
             level: self.spec.level,
             class_name: self.spec.class_name.clone(),
             ascendancy_name: self.spec.ascendancy_name.clone(),
+            ascendancy_node_count: self.spec.ascendancy_nodes.len(),
+            ascendancy_points,
             main_skill_id: self.calc_input.main_skill.skill_id.clone(),
             main_skill_name,
             supports,
+            auxiliary_skills,
             passive_count: self.spec.passive_nodes.len(),
+            notable_count,
             item_count: self.spec.items.len(),
+            full_dps: calc.full_dps,
             is_legal: calc.legality.is_legal(),
             share_code: self.share_code.clone(),
             xml_bytes: self.xml.len(),
@@ -125,7 +185,7 @@ pub fn export_candidate_to_pob(
         (asc.name.clone(), u32::from(asc.ascend_id))
     };
 
-    // 1. Preserve active skill and supports verbatim.
+    // 1. Preserve active skill, supports, gem quality, and auxiliary skills verbatim.
     let main_skill_ir = find_skill_ir(ir, &candidate.main_skill_id).with_context(|| {
         format!(
             "candidate {} main_skill_id `{}` not found in IR",
@@ -134,33 +194,28 @@ pub fn export_candidate_to_pob(
     })?;
     let skill_id = main_skill_ir.id.clone();
     let gem_level = clamp_gem_level(ir, &skill_id, candidate.calc_input.main_skill.level, level);
+    let main_quality = candidate.calc_input.main_skill.quality.min(20);
 
-    let raw_supports: Vec<(String, u16)> = if !candidate.calc_input.main_skill.supports.is_empty() {
-        candidate
-            .calc_input
-            .main_skill
-            .supports
-            .iter()
-            .map(|s| (s.skill_id.clone(), s.level))
-            .collect()
-    } else {
-        candidate
-            .support_names
-            .iter()
-            .map(|name| (name.clone(), gem_level))
-            .collect()
-    };
-    let supports: Vec<(String, u16)> = raw_supports
-        .into_iter()
-        .map(|(sup_id, req_lvl)| {
-            let resolved_id = find_skill_ir(ir, &sup_id).map_or(sup_id, |s| s.id.clone());
-            let lvl = clamp_gem_level(ir, &resolved_id, req_lvl.max(1), level);
-            (resolved_id, lvl)
-        })
-        .collect();
+    let raw_supports: Vec<(String, u16, u8)> =
+        if !candidate.calc_input.main_skill.supports.is_empty() {
+            candidate
+                .calc_input
+                .main_skill
+                .supports
+                .iter()
+                .map(|s| (s.skill_id.clone(), s.level, s.quality.min(20)))
+                .collect()
+        } else {
+            candidate
+                .support_names
+                .iter()
+                .map(|name| (name.clone(), gem_level, 0))
+                .collect()
+        };
+    let supports = resolve_support_gems(ir, &raw_supports, level);
 
-    let is_unarmed_only =
-        !main_skill_ir.weapon_types.is_empty() && main_skill_ir.weapon_types.iter().all(|w| w == "None");
+    let is_unarmed_only = !main_skill_ir.weapon_types.is_empty()
+        && main_skill_ir.weapon_types.iter().all(|w| w == "None");
     let weapon_kind = if is_unarmed_only {
         "None"
     } else {
@@ -174,12 +229,13 @@ pub fn export_candidate_to_pob(
             .unwrap_or("Quarterstaff")
     };
 
-    // 2. Preserve the entire passive tree + highway attribute overrides verbatim.
+    // 2. Preserve the entire passive tree, ascendancy tree, and highway attribute overrides verbatim.
     let active_weapon_set = candidate.calc_input.effective_weapon_set();
     let (
         exported_shared,
         exported_ws1,
         exported_ws2,
+        exported_ascendancy,
         attribute_pool,
         str_nodes,
         dex_nodes,
@@ -210,6 +266,7 @@ pub fn export_candidate_to_pob(
         &exported_shared,
         &exported_ws1,
         &exported_ws2,
+        &exported_ascendancy,
         &attribute_pool,
         active_weapon_set,
         &anoint_names,
@@ -221,6 +278,7 @@ pub fn export_candidate_to_pob(
     calc_input.shared_nodes = exported_shared.clone();
     calc_input.weapon_set1_nodes = exported_ws1.clone();
     calc_input.weapon_set2_nodes = exported_ws2.clone();
+    calc_input.ascendancy_nodes = exported_ascendancy.clone();
     calc_input.attribute_pool = attribute_pool;
     calc_input.disconnected_allocations = candidate.disconnected.clone();
     calc_input.active_weapon_set = active_weapon_set;
@@ -228,10 +286,14 @@ pub fn export_candidate_to_pob(
     calc_input.items = parsed_equipment;
 
     let mut active_skill = ActiveSkillInput::new(&skill_id, gem_level);
-    for (sup_id, sup_lvl) in &supports {
-        active_skill
-            .supports
-            .push(SupportGemInput::new(sup_id, *sup_lvl));
+    active_skill.quality = main_quality;
+    active_skill.stat_set_idx = candidate.calc_input.main_skill.stat_set_idx;
+    active_skill.dual_wield_mode = candidate.calc_input.main_skill.dual_wield_mode;
+    active_skill.source = candidate.calc_input.main_skill.source;
+    for (sup_id, sup_lvl, sup_qual) in &supports {
+        let mut sup = SupportGemInput::new(sup_id, *sup_lvl);
+        sup.quality = *sup_qual;
+        active_skill.supports.push(sup);
     }
     calc_input.main_skill = active_skill;
 
@@ -250,33 +312,79 @@ pub fn export_candidate_to_pob(
     }
 
     let skill_display_name = main_skill_ir.name.clone();
-    let main_gem = SkillGemSpec {
-        name_spec: skill_display_name.clone(),
-        skill_id: skill_id.clone(),
-        gem_id: main_skill_ir.gem_id.clone(),
-        variant_id: main_skill_ir.variant_id.clone(),
-        level: u32::from(gem_level),
-        quality: 0,
-        enabled: true,
+    let main_group = build_skill_group_spec(
+        ir,
+        main_skill_ir,
+        &skill_id,
+        gem_level,
+        main_quality,
+        &supports,
+        true,
+    );
+    let mut skill_groups = vec![main_group];
+
+    let aux_fallback: Vec<ActiveSkillInput>;
+    let aux_sources: &[ActiveSkillInput] = if !candidate.calc_input.auxiliary_skills.is_empty() {
+        &candidate.calc_input.auxiliary_skills
+    } else if !candidate.auxiliary_skill_names.is_empty() {
+        let default_aux_lvl = candidate.stage.gem_level().min(level as u16);
+        let default_aux_qual = if candidate.stage == ProgressionStage::Early {
+            0
+        } else {
+            20
+        };
+        aux_fallback = candidate
+            .auxiliary_skill_names
+            .iter()
+            .map(|name| {
+                let mut a = ActiveSkillInput::new(name, default_aux_lvl);
+                a.quality = default_aux_qual;
+                a
+            })
+            .collect();
+        &aux_fallback
+    } else {
+        &[]
     };
-    let mut gems = vec![main_gem];
-    for (sup_id, sup_lvl) in &supports {
-        let sup_ir = find_skill_ir(ir, sup_id);
-        gems.push(SkillGemSpec {
-            name_spec: sup_ir.map_or_else(|| sup_id.clone(), |s| s.name.clone()),
-            skill_id: sup_id.clone(),
-            gem_id: sup_ir.map_or_else(String::new, |s| s.gem_id.clone()),
-            variant_id: sup_ir.map_or_else(String::new, |s| s.variant_id.clone()),
-            level: u32::from(*sup_lvl),
-            quality: 0,
-            enabled: true,
-        });
+
+    for aux in aux_sources {
+        let aux_ir = find_skill_ir(ir, &aux.skill_id).with_context(|| {
+            format!(
+                "candidate {} auxiliary skill `{}` not found in IR",
+                candidate.id, aux.skill_id
+            )
+        })?;
+        let aux_id = aux_ir.id.clone();
+        let aux_lvl = clamp_gem_level(ir, &aux_id, aux.level.max(1), level);
+        let aux_qual = aux.quality.min(20);
+        let raw_aux_sups: Vec<(String, u16, u8)> = aux
+            .supports
+            .iter()
+            .map(|s| (s.skill_id.clone(), s.level, s.quality.min(20)))
+            .collect();
+        let aux_sups = resolve_support_gems(ir, &raw_aux_sups, level);
+
+        let mut aux_input = ActiveSkillInput::new(&aux_id, aux_lvl);
+        aux_input.quality = aux_qual;
+        aux_input.stat_set_idx = aux.stat_set_idx;
+        aux_input.dual_wield_mode = aux.dual_wield_mode;
+        aux_input.source = aux.source;
+        for (sup_id, sup_lvl, sup_qual) in &aux_sups {
+            let mut sup = SupportGemInput::new(sup_id, *sup_lvl);
+            sup.quality = *sup_qual;
+            aux_input.supports.push(sup);
+        }
+        calc_input.auxiliary_skills.push(aux_input);
+
+        skill_groups.push(build_skill_group_spec(
+            ir, aux_ir, &aux_id, aux_lvl, aux_qual, &aux_sups, false,
+        ));
     }
 
     let build_name = label_override
         .map(str::to_string)
         .unwrap_or_else(|| format!("poe2-forge {}", candidate.id));
-    let spec = BuildSpec {
+    let mut spec = BuildSpec {
         name: build_name,
         description: format!(
             "Lv {level} {ascendancy_name} {} ({:?}) {skill_display_name}",
@@ -294,23 +402,63 @@ pub fn export_candidate_to_pob(
         passive_nodes: all_nodes,
         weapon_set1_nodes: exported_ws1.into_iter().map(u64::from).collect(),
         weapon_set2_nodes: exported_ws2.into_iter().map(u64::from).collect(),
+        ascendancy_nodes: exported_ascendancy.into_iter().map(u64::from).collect(),
         attribute_str_nodes: str_nodes.into_iter().map(u64::from).collect(),
         attribute_dex_nodes: dex_nodes.into_iter().map(u64::from).collect(),
         attribute_int_nodes: int_nodes.into_iter().map(u64::from).collect(),
         items: item_specs,
-        skill_groups: vec![SkillGroupSpec {
-            label: skill_display_name,
-            enabled: true,
-            include_in_full_dps: true,
-            main_active_skill: 1,
-            gems,
-        }],
-        // Clean baseline enemy configuration only: zero unearned buffs/debuffs.
+        skill_groups,
+        // Clean baseline enemy configuration; earned buffs emitted below only when produced.
         config: vec![
             ConfigInput::number("enemyLevel", 82.0),
             ConfigInput::string("enemyIsBoss", "Pinnacle"),
         ],
     };
+
+    // 5. Emit earned `<Config>` inputs ONLY when BOTH requested in `earned_conditions`
+    //    AND backed by an equipped producer skill/passive in the exported build.
+    let producers = detect_earned_producers(ir, &spec);
+    let earned = &candidate.calc_input.earned_conditions;
+    if earned.use_power_charges && producers.power {
+        spec.config
+            .push(ConfigInput::boolean("usePowerCharges", true));
+        calc_input.earned_conditions.use_power_charges = true;
+        if let Some(ovr) = earned.power_charges_override {
+            spec.config
+                .push(ConfigInput::number("overridePowerCharges", f64::from(ovr)));
+            calc_input.earned_conditions.power_charges_override = Some(ovr);
+        }
+    }
+    if earned.use_frenzy_charges && producers.frenzy {
+        spec.config
+            .push(ConfigInput::boolean("useFrenzyCharges", true));
+        calc_input.earned_conditions.use_frenzy_charges = true;
+        if let Some(ovr) = earned.frenzy_charges_override {
+            spec.config
+                .push(ConfigInput::number("overrideFrenzyCharges", f64::from(ovr)));
+            calc_input.earned_conditions.frenzy_charges_override = Some(ovr);
+        }
+    }
+    if earned.use_endurance_charges && producers.endurance {
+        spec.config
+            .push(ConfigInput::boolean("useEnduranceCharges", true));
+        calc_input.earned_conditions.use_endurance_charges = true;
+        if let Some(ovr) = earned.endurance_charges_override {
+            spec.config.push(ConfigInput::number(
+                "overrideEnduranceCharges",
+                f64::from(ovr),
+            ));
+            calc_input.earned_conditions.endurance_charges_override = Some(ovr);
+        }
+    }
+    if let Some(stacks) = earned.wind_dancer_stacks
+        && producers.wind_dancer
+    {
+        let clamped = stacks.min(MAX_WIND_DANCER_STACKS);
+        spec.config
+            .push(ConfigInput::number("windDancerStacks", f64::from(clamped)));
+        calc_input.earned_conditions.wind_dancer_stacks = Some(clamped);
+    }
 
     let xml = generate_pob2_xml(&spec);
     let share_code = encode_share_code(&xml)?;
@@ -325,10 +473,233 @@ pub fn export_candidate_to_pob(
     })
 }
 
+fn resolve_support_gems(
+    ir: &GameIr,
+    raw_supports: &[(String, u16, u8)],
+    char_level: u32,
+) -> Vec<(String, u16, u8)> {
+    raw_supports
+        .iter()
+        .map(|(sup_id, req_lvl, qual)| {
+            let resolved_id =
+                find_skill_ir(ir, sup_id).map_or_else(|| sup_id.clone(), |s| s.id.clone());
+            let lvl = clamp_gem_level(ir, &resolved_id, (*req_lvl).max(1), char_level);
+            (resolved_id, lvl, *qual)
+        })
+        .collect()
+}
+
+fn build_skill_group_spec(
+    ir: &GameIr,
+    skill_ir: &SkillIr,
+    skill_id: &str,
+    gem_level: u16,
+    gem_quality: u8,
+    supports: &[(String, u16, u8)],
+    include_in_full_dps: bool,
+) -> SkillGroupSpec {
+    let display_name = skill_ir.name.clone();
+    let mut gems = vec![SkillGemSpec {
+        name_spec: display_name.clone(),
+        skill_id: skill_id.to_string(),
+        gem_id: skill_ir.gem_id.clone(),
+        variant_id: skill_ir.variant_id.clone(),
+        level: u32::from(gem_level),
+        quality: u32::from(gem_quality),
+        enabled: true,
+    }];
+    for (sup_id, sup_lvl, sup_qual) in supports {
+        let sup_ir = find_skill_ir(ir, sup_id);
+        gems.push(SkillGemSpec {
+            name_spec: sup_ir.map_or_else(|| sup_id.clone(), |s| s.name.clone()),
+            skill_id: sup_id.clone(),
+            gem_id: sup_ir.map_or_else(String::new, |s| s.gem_id.clone()),
+            variant_id: sup_ir.map_or_else(String::new, |s| s.variant_id.clone()),
+            level: u32::from(*sup_lvl),
+            quality: u32::from(*sup_qual),
+            enabled: true,
+        });
+    }
+    SkillGroupSpec {
+        label: display_name,
+        enabled: true,
+        include_in_full_dps,
+        main_active_skill: 1,
+        gems,
+    }
+}
+
+/// Detect which charge types and Wind Dancer stacks are genuinely produced by
+/// equipped skills/supports/passives in an exported [`BuildSpec`].
+pub(crate) fn detect_earned_producers(ir: &GameIr, spec: &BuildSpec) -> EarnedProducerCapabilities {
+    let mut raw_power = false;
+    let mut raw_frenzy = false;
+    let mut raw_endurance = false;
+    let mut wind_dancer = false;
+    let mut has_resonance = false;
+
+    for group in &spec.skill_groups {
+        if !group.enabled {
+            continue;
+        }
+        for gem in &group.gems {
+            if !gem.enabled {
+                continue;
+            }
+            let skill_ir =
+                find_skill_ir(ir, &gem.skill_id).or_else(|| find_skill_ir(ir, &gem.name_spec));
+            let resolved_id = skill_ir.map_or(gem.skill_id.as_str(), |s| s.id.as_str());
+            let resolved_name = skill_ir.map_or(gem.name_spec.as_str(), |s| s.name.as_str());
+
+            if resolved_id.eq_ignore_ascii_case("WindDancerPlayer")
+                || resolved_name.eq_ignore_ascii_case("Wind Dancer")
+            {
+                wind_dancer = true;
+            }
+
+            let is_frenzy_producer = matches!(
+                resolved_id,
+                "CombatFrenzyPlayer"
+                    | "SnipersMarkPlayer"
+                    | "CullTheWeakPlayer"
+                    | "DisengagePlayer"
+                    | "SummonMistRavenPlayer"
+                    | "SupportFrenziedRipostePlayer"
+            ) || matches!(
+                resolved_name,
+                "Combat Frenzy"
+                    | "Sniper's Mark"
+                    | "Cull the Weak"
+                    | "Disengage"
+                    | "Mist Raven"
+                    | "Frenzied Riposte"
+            );
+            if is_frenzy_producer {
+                raw_frenzy = true;
+            }
+
+            let is_power_producer = matches!(
+                resolved_id,
+                "ProfaneRitualPlayer"
+                    | "LingeringIllusionPlayer"
+                    | "KillingPalmPlayer"
+                    | "SiphoningStrikePlayer"
+                    | "PowerSiphonPlayer"
+                    | "WyvernDevourPlayer"
+                    | "WingBlastPlayer"
+                    | "SupportAilithLineagePlayer"
+                    | "SupportGuatelitzisAblationPlayer"
+            ) || matches!(
+                resolved_name,
+                "Profane Ritual"
+                    | "Lingering Illusion"
+                    | "Killing Palm"
+                    | "Siphoning Strike"
+                    | "Power Siphon"
+                    | "Devour"
+                    | "Wing Blast"
+                    | "Ailith's Chimes"
+                    | "Guatelitzi's Ablation"
+            );
+            if is_power_producer {
+                raw_power = true;
+            }
+
+            let is_endurance_producer = matches!(
+                resolved_id,
+                "MagmaBarrierPlayer"
+                    | "SupportArmourBreakPlayerTwo"
+                    | "SupportArmourBreakPlayerThree"
+                    | "SupportHeavyStunEndurancePlayerOne"
+                    | "SupportHeavyStunEndurancePlayerTwo"
+                    | "SupportPerfectEndurancePlayer"
+            ) || matches!(
+                resolved_name,
+                "Magma Barrier"
+                    | "Armour Break II"
+                    | "Armour Break III"
+                    | "Enduring Impact I"
+                    | "Enduring Impact II"
+                    | "Perfected Endurance"
+            );
+            if is_endurance_producer {
+                raw_endurance = true;
+            }
+        }
+    }
+
+    let inactive_nodes = if spec.use_second_weapon_set {
+        &spec.weapon_set1_nodes
+    } else {
+        &spec.weapon_set2_nodes
+    };
+    for &nid in spec.passive_nodes.iter().chain(&spec.ascendancy_nodes) {
+        if inactive_nodes.contains(&nid) {
+            continue;
+        }
+        let Ok(nid_u32) = u32::try_from(nid) else {
+            continue;
+        };
+        let Some(node) = ir.passive_graph.node(nid_u32) else {
+            continue;
+        };
+        if node.node_type == PassiveNodeType::Keystone
+            && node.name.eq_ignore_ascii_case("Resonance")
+        {
+            has_resonance = true;
+        }
+        if node.name.eq_ignore_ascii_case("Infusion of Power") {
+            raw_power = true;
+        }
+        if node.name.eq_ignore_ascii_case("Cranial Impact") {
+            raw_endurance = true;
+        }
+        let (mod_offset, mod_len) =
+            ir.passive_graph
+                .node_mod_range_for_node(node, spec.class_id, spec.ascend_class_id);
+        let start = mod_offset as usize;
+        let end = start.saturating_add(mod_len as usize);
+        for compiled in ir.mods.get(start..end).unwrap_or(&[]) {
+            if compiled.value > 0.0 {
+                match compiled.stat_id() {
+                    StatId::PowerChargesMin => raw_power = true,
+                    StatId::FrenzyChargesMin => raw_frenzy = true,
+                    StatId::EnduranceChargesMin => raw_endurance = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if has_resonance {
+        EarnedProducerCapabilities {
+            power: raw_frenzy,
+            frenzy: raw_endurance,
+            endurance: raw_power,
+            wind_dancer,
+        }
+    } else {
+        EarnedProducerCapabilities {
+            power: raw_power,
+            frenzy: raw_frenzy,
+            endurance: raw_endurance,
+            wind_dancer,
+        }
+    }
+}
+
 fn find_skill_ir<'a>(ir: &'a GameIr, id: &str) -> Option<&'a SkillIr> {
     ir.skills
         .iter()
         .find(|s| s.id == id)
+        .or_else(|| {
+            ir.skills.iter().find(|s| {
+                !s.hidden
+                    && (s.id.eq_ignore_ascii_case(id)
+                        || s.name.eq_ignore_ascii_case(id)
+                        || (!s.gem_id.is_empty() && s.gem_id.eq_ignore_ascii_case(id)))
+            })
+        })
         .or_else(|| {
             ir.skills.iter().find(|s| {
                 s.id.eq_ignore_ascii_case(id)
@@ -364,6 +735,7 @@ fn export_passive_tree(
     Vec<u32>,
     Vec<u32>,
     Vec<u32>,
+    Vec<u32>,
     HighwayAttributePool,
     Vec<u32>,
     Vec<u32>,
@@ -386,6 +758,13 @@ fn export_passive_tree(
     let ws1 = dedupe_valid(&candidate.weapon_set1_nodes, &used);
     used.extend(&ws1);
     let ws2 = dedupe_valid(&candidate.weapon_set2_nodes, &used);
+
+    let raw_asc = if !candidate.ascendancy_nodes.is_empty() {
+        candidate.ascendancy_nodes.as_slice()
+    } else {
+        candidate.calc_input.ascendancy_nodes.as_slice()
+    };
+    let ascendancy = dedupe_valid(raw_asc, &empty);
 
     // Collect active highway attribute nodes from `shared + active_ws`.
     let active_ws = if active_weapon_set == 2 { &ws2 } else { &ws1 };
@@ -416,7 +795,9 @@ fn export_passive_tree(
         int_count: u16::try_from(int_nodes.len()).unwrap_or(u16::MAX),
     };
 
-    (shared, ws1, ws2, pool, str_nodes, dex_nodes, int_nodes)
+    (
+        shared, ws1, ws2, ascendancy, pool, str_nodes, dex_nodes, int_nodes,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -431,7 +812,26 @@ enum ItemCategory {
 struct ExportModLine {
     text: String,
     is_prefix: bool,
-    mods: Vec<(StatId, ModType, f32, ModFlags)>,
+    priority: u8,
+    mods: Vec<CompiledMod>,
+}
+
+fn simple_compiled(
+    stat: StatId,
+    mod_type: ModType,
+    value: f32,
+    flags: ModFlags,
+    keyword_flags: u64,
+) -> CompiledMod {
+    CompiledMod {
+        stat: stat.as_u16(),
+        mod_type,
+        value,
+        flags: flags.bits(),
+        keyword_flags,
+        tag_offset: 0,
+        tag_len: 0,
+    }
 }
 
 struct StagedSlot<'a> {
@@ -440,6 +840,7 @@ struct StagedSlot<'a> {
     base: &'a BaseItemIr,
     category: ItemCategory,
     quality: u32,
+    catalyst: CatalystQuality,
     runes: Vec<&'a str>,
     lines: Vec<ExportModLine>,
     id: u32,
@@ -456,6 +857,7 @@ fn export_and_legalize_equipment(
     shared_nodes: &[u32],
     ws1_nodes: &[u32],
     ws2_nodes: &[u32],
+    ascendancy_nodes: &[u32],
     attribute_pool: &HighwayAttributePool,
     active_weapon_set: u8,
     anoint_names: &[String],
@@ -541,7 +943,12 @@ fn export_and_legalize_equipment(
     let slots = [
         (ItemSlot::Ring1, "Ring 1", "Ring", ItemCategory::Jewellery),
         (ItemSlot::Ring2, "Ring 2", "Ring", ItemCategory::Jewellery),
-        (ItemSlot::Amulet, "Amulet", "Amulet", ItemCategory::Jewellery),
+        (
+            ItemSlot::Amulet,
+            "Amulet",
+            "Amulet",
+            ItemCategory::Jewellery,
+        ),
         (ItemSlot::Belt, "Belt", "Belt", ItemCategory::Jewellery),
         (ItemSlot::Helmet, "Helmet", "Helmet", ItemCategory::Armour),
         (ItemSlot::Gloves, "Gloves", "Gloves", ItemCategory::Armour),
@@ -563,22 +970,27 @@ fn export_and_legalize_equipment(
             orig_category
         };
         let quality = if matches!(category, ItemCategory::Armour | ItemCategory::OffHand) {
-            orig.get(slot_enum).map_or(0, |i| u32::from(i.quality.min(20)))
+            orig.get(slot_enum)
+                .map_or(0, |i| u32::from(i.quality.min(20)))
         } else {
             0
         };
+        let catalyst = orig
+            .get(slot_enum)
+            .map_or(CatalystQuality::default(), |i| i.catalyst);
         let runes = if matches!(category, ItemCategory::Armour | ItemCategory::OffHand) {
-            resolve_runes(ir, orig.get(slot_enum), "armour")
+            resolve_runes(ir, orig.get(slot_enum), base, category)
         } else {
             Vec::new()
         };
-        let lines = enforce_affix_limits(translate_item_mods(orig.get(slot_enum), category));
+        let lines = enforce_affix_limits(translate_item_mods(ir, orig.get(slot_enum), category));
         staged.push(StagedSlot {
             slot_enum,
             slot_name,
             base,
             category,
             quality,
+            catalyst,
             runes,
             lines,
             id: next_id,
@@ -593,6 +1005,7 @@ fn export_and_legalize_equipment(
             st.base,
             level,
             st.quality,
+            st.catalyst,
             st.runes.len(),
             &st.runes,
             &st.lines,
@@ -608,7 +1021,9 @@ fn export_and_legalize_equipment(
     probe.shared_nodes = shared_nodes.to_vec();
     probe.weapon_set1_nodes = ws1_nodes.to_vec();
     probe.weapon_set2_nodes = ws2_nodes.to_vec();
+    probe.ascendancy_nodes = ascendancy_nodes.to_vec();
     probe.attribute_pool = attribute_pool.clone();
+    probe.disconnected_allocations = candidate.disconnected.clone();
     probe.active_weapon_set = active_weapon_set;
     probe.quest_rewards = QuestRewards::campaign();
     probe.items = trial_parsed;
@@ -639,13 +1054,16 @@ fn export_and_legalize_equipment(
     let is_attr_line = |l: &ExportModLine| {
         l.mods
             .iter()
-            .any(|(s, _, _, _)| matches!(s, StatId::Str | StatId::Dex | StatId::Int))
+            .any(|m| matches!(m.stat_id(), StatId::Str | StatId::Dex | StatId::Int))
     };
     let is_res_line = |l: &ExportModLine| {
-        l.mods.iter().any(|(s, _, _, _)| {
+        l.mods.iter().any(|m| {
             matches!(
-                s,
-                StatId::FireResist | StatId::ColdResist | StatId::LightningResist | StatId::ChaosResist
+                m.stat_id(),
+                StatId::FireResist
+                    | StatId::ColdResist
+                    | StatId::LightningResist
+                    | StatId::ChaosResist
             )
         })
     };
@@ -660,7 +1078,14 @@ fn export_and_legalize_equipment(
             let new_line = ExportModLine {
                 text: format!("+{add_val:.0} to {label}"),
                 is_prefix: false,
-                mods: vec![(stat, ModType::Base, add_val, ModFlags::empty())],
+                priority: 10,
+                mods: vec![simple_compiled(
+                    stat,
+                    ModType::Base,
+                    add_val,
+                    ModFlags::empty(),
+                    0,
+                )],
             };
 
             let mut placed = false;
@@ -709,6 +1134,7 @@ fn export_and_legalize_equipment(
             st.base,
             level,
             st.quality,
+            st.catalyst,
             st.runes.len(),
             &st.runes,
             &st.lines,
@@ -738,22 +1164,46 @@ fn export_weapon_slot(
 ) -> (ItemSpec, ParsedItem) {
     let base = pick_matching_base(ir, orig, weapon_kind, level, true);
     let quality = orig.map_or(0, |i| u32::from(i.quality.min(20)));
-    let runes = resolve_runes(ir, orig, "weapon");
+    let runes = resolve_runes(ir, orig, base, ItemCategory::Weapon);
     let sockets = runes.len();
 
-    let mut lines = translate_item_mods(orig, ItemCategory::Weapon);
+    let mut lines = translate_item_mods(ir, orig, ItemCategory::Weapon);
     if orig.is_none() && !lines.iter().any(|l| l.is_prefix) {
         lines.push(ExportModLine {
             text: "Adds 15 to 30 Physical Damage".to_string(),
             is_prefix: true,
+            priority: 20,
             mods: vec![
-                (StatId::PhysicalMin, ModType::Base, 15.0, ModFlags::empty()),
-                (StatId::PhysicalMax, ModType::Base, 30.0, ModFlags::empty()),
+                simple_compiled(
+                    StatId::PhysicalMin,
+                    ModType::Base,
+                    15.0,
+                    ModFlags::empty(),
+                    0,
+                ),
+                simple_compiled(
+                    StatId::PhysicalMax,
+                    ModType::Base,
+                    30.0,
+                    ModFlags::empty(),
+                    0,
+                ),
             ],
         });
     }
     let bounded = enforce_affix_limits(lines);
-    assemble_item(base, level, quality, sockets, &runes, &bounded, ItemCategory::Weapon, id, slot_name)
+    assemble_item(
+        base,
+        level,
+        quality,
+        CatalystQuality::default(),
+        sockets,
+        &runes,
+        &bounded,
+        ItemCategory::Weapon,
+        id,
+        slot_name,
+    )
 }
 
 fn export_nonweapon_slot(
@@ -777,15 +1227,26 @@ fn export_nonweapon_slot(
         0
     };
     let runes = if matches!(category, ItemCategory::Armour | ItemCategory::OffHand) {
-        resolve_runes(ir, orig, "armour")
+        resolve_runes(ir, orig, base, category)
     } else {
         Vec::new()
     };
     let sockets = runes.len();
 
-    let lines = translate_item_mods(orig, category);
+    let lines = translate_item_mods(ir, orig, category);
     let bounded = enforce_affix_limits(lines);
-    assemble_item(base, level, quality, sockets, &runes, &bounded, category, id, slot_name)
+    assemble_item(
+        base,
+        level,
+        quality,
+        CatalystQuality::default(),
+        sockets,
+        &runes,
+        &bounded,
+        category,
+        id,
+        slot_name,
+    )
 }
 
 fn pick_matching_base<'a>(
@@ -821,10 +1282,7 @@ fn pick_matching_base<'a>(
             || b.item_type.eq_ignore_ascii_case("Buckler")
         {
             b.block_chance > 0.0 && (b.armour > 0.0 || b.evasion > 0.0 || b.energy_shield > 0.0)
-        } else if matches!(
-            b.item_type.as_str(),
-            "Quiver" | "Amulet" | "Ring" | "Belt"
-        ) {
+        } else if matches!(b.item_type.as_str(), "Quiver" | "Amulet" | "Ring" | "Belt") {
             true
         } else {
             b.armour > 0.0 || b.evasion > 0.0 || b.energy_shield > 0.0
@@ -854,17 +1312,51 @@ fn pick_matching_base<'a>(
         .expect("IR contains matching base item")
 }
 
-fn resolve_runes<'a>(ir: &'a GameIr, orig: Option<&ParsedItem>, slot_type: &str) -> Vec<&'a str> {
+fn resolve_runes<'a>(
+    ir: &'a GameIr,
+    orig: Option<&ParsedItem>,
+    base: &BaseItemIr,
+    category: ItemCategory,
+) -> Vec<&'a str> {
     let Some(item) = orig else {
         return Vec::new();
     };
+    let item_type_lower = base.item_type.to_ascii_lowercase();
+    let sub_type_lower = base.sub_type.to_ascii_lowercase();
+    let mut allowed_slots: Vec<String> = Vec::new();
+    match category {
+        ItemCategory::Weapon => {
+            if matches!(item_type_lower.as_str(), "wand" | "sceptre")
+                || (item_type_lower == "staff" && sub_type_lower != "warstaff")
+            {
+                allowed_slots.push("caster".to_string());
+            } else {
+                allowed_slots.push("weapon".to_string());
+                allowed_slots.push("martial weapon".to_string());
+            }
+            if sub_type_lower == "warstaff" {
+                allowed_slots.push("quarterstaff".to_string());
+            }
+            allowed_slots.push(item_type_lower);
+        }
+        ItemCategory::Armour | ItemCategory::OffHand => {
+            allowed_slots.push("armour".to_string());
+            if item_type_lower == "shield" && sub_type_lower == "evasion" {
+                allowed_slots.push("buckler".to_string());
+            }
+            allowed_slots.push(item_type_lower);
+        }
+        ItemCategory::Jewellery => {}
+    }
+
     let mut out = Vec::new();
     for socket in item.runes.iter().take(2) {
         if let Some(rune) = ir.runes.iter().find(|r| {
             r.name.eq_ignore_ascii_case(&socket.rune_name)
-                && (r.slot_type.eq_ignore_ascii_case(slot_type)
-                    || r.slot_type.eq_ignore_ascii_case("All")
-                    || (slot_type == "weapon" && r.slot_type.eq_ignore_ascii_case("Martial Weapon")))
+                && (r.slot_type.eq_ignore_ascii_case("All")
+                    || allowed_slots
+                        .iter()
+                        .any(|s| r.slot_type.eq_ignore_ascii_case(s)))
                 && r.mod_len > 0
         }) {
             out.push(rune.name.as_str());
@@ -873,13 +1365,17 @@ fn resolve_runes<'a>(ir: &'a GameIr, orig: Option<&ParsedItem>, slot_type: &str)
     out
 }
 
-fn translate_item_mods(orig: Option<&ParsedItem>, category: ItemCategory) -> Vec<ExportModLine> {
+fn translate_item_mods(
+    ir: &GameIr,
+    orig: Option<&ParsedItem>,
+    category: ItemCategory,
+) -> Vec<ExportModLine> {
     let Some(item) = orig else {
         return Vec::new();
     };
     let mut lines = Vec::new();
 
-    // Merge flat min/max pairs across local_mods and global_mods.
+    // Merge flat min/max pairs across local_mods and global_mods (preserving attack/global keyword scope).
     let all_mods: Vec<CompiledMod> = item
         .local_mods
         .iter()
@@ -887,68 +1383,137 @@ fn translate_item_mods(orig: Option<&ParsedItem>, category: ItemCategory) -> Vec
         .copied()
         .collect();
 
-    for (min_stat, max_stat, dmg_label) in [
-        (StatId::PhysicalMin, StatId::PhysicalMax, "Physical"),
-        (StatId::ColdMin, StatId::ColdMax, "Cold"),
-        (StatId::LightningMin, StatId::LightningMax, "Lightning"),
-        (StatId::FireMin, StatId::FireMax, "Fire"),
-        (StatId::ChaosMin, StatId::ChaosMax, "Chaos"),
-    ] {
-        let min_val: f32 = all_mods
-            .iter()
-            .filter(|m| m.stat_id() == min_stat && m.mod_type == ModType::Base && m.tag_len == 0)
-            .map(|m| m.value)
-            .sum();
-        let max_val: f32 = all_mods
-            .iter()
-            .filter(|m| m.stat_id() == max_stat && m.mod_type == ModType::Base && m.tag_len == 0)
-            .map(|m| m.value)
-            .sum();
-        let lo = min_val.round();
-        let hi = max_val.round();
-        if lo >= 1.0 && hi >= lo {
+    for kw_flags in [0_u64, KeywordFlags::Attack.bits()] {
+        for (min_stat, max_stat, dmg_label) in [
+            (StatId::PhysicalMin, StatId::PhysicalMax, "Physical"),
+            (StatId::ColdMin, StatId::ColdMax, "Cold"),
+            (StatId::LightningMin, StatId::LightningMax, "Lightning"),
+            (StatId::FireMin, StatId::FireMax, "Fire"),
+            (StatId::ChaosMin, StatId::ChaosMax, "Chaos"),
+        ] {
+            let min_val: f32 = all_mods
+                .iter()
+                .filter(|m| {
+                    m.stat_id() == min_stat
+                        && m.mod_type == ModType::Base
+                        && m.tag_len == 0
+                        && m.flags == 0
+                        && m.keyword_flags == kw_flags
+                })
+                .map(|m| m.value)
+                .sum();
+            let max_val: f32 = all_mods
+                .iter()
+                .filter(|m| {
+                    m.stat_id() == max_stat
+                        && m.mod_type == ModType::Base
+                        && m.tag_len == 0
+                        && m.flags == 0
+                        && m.keyword_flags == kw_flags
+                })
+                .map(|m| m.value)
+                .sum();
+            let lo = min_val.round();
+            let hi = max_val.round();
+            if lo >= 1.0 && hi >= lo {
+                let text = if kw_flags == KeywordFlags::Attack.bits() {
+                    format!("Adds {lo:.0} to {hi:.0} {dmg_label} Damage to Attacks")
+                } else {
+                    format!("Adds {lo:.0} to {hi:.0} {dmg_label} Damage")
+                };
+                lines.push(ExportModLine {
+                    text,
+                    is_prefix: true,
+                    priority: 20,
+                    mods: vec![
+                        simple_compiled(min_stat, ModType::Base, lo, ModFlags::empty(), kw_flags),
+                        simple_compiled(max_stat, ModType::Base, hi, ModFlags::empty(), kw_flags),
+                    ],
+                });
+            }
+        }
+    }
+
+    // Translate tagged `+X to Level of all ... Skills` (`StatId::GemLevelBonus`).
+    let mut gem_level_groups: Vec<(Vec<String>, CompiledMod, f32)> = Vec::new();
+    for &m in &all_mods {
+        if m.stat_id() != StatId::GemLevelBonus || m.mod_type != ModType::Base {
+            continue;
+        }
+        let Some(mut gem_tags) = extract_gem_tags(ir, &m) else {
+            continue;
+        };
+        gem_tags.sort();
+        let val = m.value.round();
+        if val < 1.0 {
+            continue;
+        }
+        if let Some(existing) = gem_level_groups
+            .iter_mut()
+            .find(|(tags, _, _)| *tags == gem_tags)
+        {
+            existing.2 += val;
+        } else {
+            gem_level_groups.push((gem_tags, m, val));
+        }
+    }
+    for (gem_tags, mut template, val) in gem_level_groups {
+        let v = val.round();
+        if let Some(text) = gem_level_bonus_line(&gem_tags, v) {
+            template.value = v;
             lines.push(ExportModLine {
-                text: format!("Adds {lo:.0} to {hi:.0} {dmg_label} Damage"),
-                is_prefix: true,
-                mods: vec![
-                    (min_stat, ModType::Base, lo, ModFlags::empty()),
-                    (max_stat, ModType::Base, hi, ModFlags::empty()),
-                ],
+                text,
+                is_prefix: false,
+                priority: 25,
+                mods: vec![template],
             });
         }
     }
 
-    // Group remaining single-stat mods (coalescing identical `(stat, mod_type)` entries).
-    let mut merged: Vec<(StatId, ModType, f32, ModFlags)> = Vec::new();
+    // Group remaining untagged single-stat mods (coalescing identical `(stat, mod_type, keyword_flags)`).
+    let mut merged: Vec<(StatId, ModType, f32, ModFlags, u64)> = Vec::new();
     for m in all_mods {
-        if m.tag_len != 0 || m.keyword_flags != 0 {
+        if m.tag_len != 0 {
             continue;
         }
         let stat = m.stat_id();
-        if matches!(
-            stat,
-            StatId::PhysicalMin
-                | StatId::PhysicalMax
-                | StatId::ColdMin
-                | StatId::ColdMax
-                | StatId::LightningMin
-                | StatId::LightningMax
-                | StatId::FireMin
-                | StatId::FireMax
-                | StatId::ChaosMin
-                | StatId::ChaosMax
-        ) {
+        if stat == StatId::GemLevelBonus
+            || matches!(
+                stat,
+                StatId::PhysicalMin
+                    | StatId::PhysicalMax
+                    | StatId::ColdMin
+                    | StatId::ColdMax
+                    | StatId::LightningMin
+                    | StatId::LightningMax
+                    | StatId::FireMin
+                    | StatId::FireMax
+                    | StatId::ChaosMin
+                    | StatId::ChaosMax
+            )
+        {
             continue;
         }
-        let val = m.value.round();
+        let preserve_decimal = category == ItemCategory::Weapon
+            && stat == StatId::CritChance
+            && m.mod_type == ModType::Base;
+        let val = if m.mod_type == ModType::Flag {
+            if m.value == 0.0 { 0.0 } else { 1.0 }
+        } else if preserve_decimal {
+            (m.value * 100.0).round() / 100.0
+        } else {
+            m.value.round()
+        };
         if val <= 0.0 {
             continue;
         }
         if let Some(existing) = merged
             .iter_mut()
-            .find(|(s, t, _, _)| *s == stat && *t == m.mod_type)
+            .find(|(s, t, _, _, kw)| *s == stat && *t == m.mod_type && *kw == m.keyword_flags)
         {
-            existing.2 += val;
+            if m.mod_type != ModType::Flag {
+                existing.2 += val;
+            }
             existing.3 |= ModFlags::from_bits_truncate(m.flags);
         } else {
             merged.push((
@@ -956,12 +1521,19 @@ fn translate_item_mods(orig: Option<&ParsedItem>, category: ItemCategory) -> Vec
                 m.mod_type,
                 val,
                 ModFlags::from_bits_truncate(m.flags),
+                m.keyword_flags,
             ));
         }
     }
 
-    for (stat, mod_type, val, flags) in merged {
-        if let Some(line) = single_mod_to_line(stat, mod_type, val, flags, category) {
+    // Combine matching equal-magnitude armour % increased mods into a single PoE2 hybrid prefix.
+    if matches!(category, ItemCategory::Armour | ItemCategory::OffHand) {
+        coalesce_hybrid_armour_inc(&mut merged);
+    }
+
+    for (stat, mod_type, val, flags, keyword_flags) in merged {
+        if let Some(line) = single_mod_to_line(stat, mod_type, val, flags, keyword_flags, category)
+        {
             lines.push(line);
         }
     }
@@ -969,173 +1541,451 @@ fn translate_item_mods(orig: Option<&ParsedItem>, category: ItemCategory) -> Vec
     lines
 }
 
+fn extract_gem_tags(ir: &GameIr, m: &CompiledMod) -> Option<Vec<String>> {
+    let mut tags = Vec::new();
+    for tag in m.tags(&ir.tags) {
+        match *tag {
+            Tag::Condition { var_id, neg: false } => {
+                let s = ir.tag_strings.get(var_id as usize)?.as_str();
+                let kw = s.strip_prefix("GemTag:")?;
+                tags.push(kw.to_ascii_lowercase());
+            }
+            _ => return None,
+        }
+    }
+    Some(tags)
+}
+
+fn gem_level_bonus_line(sorted_tags: &[String], v: f32) -> Option<String> {
+    let text = match sorted_tags {
+        [] => format!("+{v:.0} to Level of all Skills"),
+        [t] => match t.as_str() {
+            "all" | "skill" => format!("+{v:.0} to Level of all Skills"),
+            "projectile" => format!("+{v:.0} to Level of all Projectile Skills"),
+            "melee" => format!("+{v:.0} to Level of all Melee Skills"),
+            "attack" => format!("+{v:.0} to Level of all Attack Skills"),
+            "chaos" => format!("+{v:.0} to Level of all Chaos Skills"),
+            "cold" => format!("+{v:.0} to Level of all Cold Skills"),
+            "lightning" => format!("+{v:.0} to Level of all Lightning Skills"),
+            "fire" => format!("+{v:.0} to Level of all Fire Skills"),
+            "physical" => format!("+{v:.0} to Level of all Physical Skills"),
+            "spell" => format!("+{v:.0} to Level of all Spell Skills"),
+            "minion" => format!("+{v:.0} to Level of all Minion Skills"),
+            "elemental" => format!("+{v:.0} to Level of all Elemental Skills"),
+            "curse" => format!("+{v:.0} to Level of all Curse Skills"),
+            "trap" => format!("+{v:.0} to Level of all Trap Skill Gems"),
+            _ => return None,
+        },
+        [a, b] => match (a.as_str(), b.as_str()) {
+            ("chaos", "spell") => format!("+{v:.0} to Level of all Chaos Spell Skills"),
+            ("cold", "spell") => format!("+{v:.0} to Level of all Cold Spell Skills"),
+            ("fire", "spell") => format!("+{v:.0} to Level of all Fire Spell Skills"),
+            ("lightning", "spell") => format!("+{v:.0} to Level of all Lightning Spell Skills"),
+            ("physical", "spell") => format!("+{v:.0} to Level of all Physical Spell Skills"),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(text)
+}
+
+fn coalesce_hybrid_armour_inc(merged: &mut Vec<(StatId, ModType, f32, ModFlags, u64)>) {
+    for (a, b, hybrid) in [
+        (
+            StatId::Evasion,
+            StatId::EnergyShield,
+            StatId::EvasionAndEnergyShield,
+        ),
+        (StatId::Armour, StatId::Evasion, StatId::ArmourAndEvasion),
+        (
+            StatId::Armour,
+            StatId::EnergyShield,
+            StatId::ArmourAndEnergyShield,
+        ),
+    ] {
+        let idx_a = merged
+            .iter()
+            .position(|(s, t, _, f, kw)| *s == a && *t == ModType::Inc && f.is_empty() && *kw == 0);
+        let idx_b = merged
+            .iter()
+            .position(|(s, t, _, f, kw)| *s == b && *t == ModType::Inc && f.is_empty() && *kw == 0);
+        if let (Some(ia), Some(ib)) = (idx_a, idx_b)
+            && (merged[ia].2 - merged[ib].2).abs() < 1e-3
+        {
+            let val = merged[ia].2;
+            let (hi, lo) = if ia > ib { (ia, ib) } else { (ib, ia) };
+            merged.remove(hi);
+            merged.remove(lo);
+            merged.insert(lo, (hybrid, ModType::Inc, val, ModFlags::empty(), 0));
+            return;
+        }
+    }
+}
+
 fn single_mod_to_line(
     stat: StatId,
     mod_type: ModType,
     val: f32,
     flags: ModFlags,
+    keyword_flags: u64,
     category: ItemCategory,
 ) -> Option<ExportModLine> {
+    if stat == StatId::CritChance
+        && mod_type == ModType::Base
+        && category == ItemCategory::Weapon
+        && keyword_flags == 0
+    {
+        let v = (val * 100.0).round() / 100.0;
+        if v < 0.01 {
+            return None;
+        }
+        return Some(ExportModLine {
+            text: format!("+{v:.2}% to Critical Hit Chance"),
+            is_prefix: false,
+            priority: 25,
+            mods: vec![simple_compiled(
+                stat,
+                ModType::Base,
+                v,
+                ModFlags::empty(),
+                0,
+            )],
+        });
+    }
+
+    if stat == StatId::ProjectileSpeedAppliesToBowDamage
+        && mod_type == ModType::Flag
+        && keyword_flags == 0
+    {
+        return Some(ExportModLine {
+            text: "Increases and Reductions to Projectile Speed also apply to Damage with Bows"
+                .to_string(),
+            is_prefix: true,
+            priority: 15,
+            mods: vec![simple_compiled(
+                stat,
+                ModType::Flag,
+                1.0,
+                ModFlags::empty(),
+                0,
+            )],
+        });
+    }
+
     let v = val.round();
     if v < 1.0 {
         return None;
     }
+
+    if stat == StatId::Damage && mod_type == ModType::Inc && flags.is_empty() {
+        if keyword_flags == KeywordFlags::Bow.bits() {
+            return Some(ExportModLine {
+                text: format!("{v:.0}% increased Damage with Bow Skills"),
+                is_prefix: true,
+                priority: 18,
+                mods: vec![simple_compiled(
+                    StatId::Damage,
+                    ModType::Inc,
+                    v,
+                    ModFlags::empty(),
+                    KeywordFlags::Bow.bits(),
+                )],
+            });
+        }
+        if keyword_flags == 0 {
+            return Some(ExportModLine {
+                text: format!("{v:.0}% increased Damage"),
+                is_prefix: true,
+                priority: 12,
+                mods: vec![simple_compiled(
+                    StatId::Damage,
+                    ModType::Inc,
+                    v,
+                    ModFlags::empty(),
+                    0,
+                )],
+            });
+        }
+        return None;
+    }
+
+    if keyword_flags != 0 {
+        return None;
+    }
+
+    let line = |text: String, is_prefix: bool, priority: u8, out_flags: ModFlags| ExportModLine {
+        text,
+        is_prefix,
+        priority,
+        mods: vec![simple_compiled(stat, mod_type, v, out_flags, 0)],
+    };
+
     match (stat, mod_type) {
-        (StatId::Life, ModType::Base) => Some(ExportModLine {
-            text: format!("+{v:.0} to maximum Life"),
-            is_prefix: true,
-            mods: vec![(StatId::Life, ModType::Base, v, ModFlags::empty())],
-        }),
-        (StatId::Life, ModType::Inc) => Some(ExportModLine {
-            text: format!("{v:.0}% increased maximum Life"),
-            is_prefix: true,
-            mods: vec![(StatId::Life, ModType::Inc, v, ModFlags::empty())],
-        }),
-        (StatId::Mana, ModType::Base) => Some(ExportModLine {
-            text: format!("+{v:.0} to maximum Mana"),
-            is_prefix: true,
-            mods: vec![(StatId::Mana, ModType::Base, v, ModFlags::empty())],
-        }),
-        (StatId::ManaRegen, ModType::Inc) => Some(ExportModLine {
-            text: format!("{v:.0}% increased Mana Regeneration Rate"),
-            is_prefix: false,
-            mods: vec![(StatId::ManaRegen, ModType::Inc, v, ModFlags::empty())],
-        }),
-        (StatId::Armour, ModType::Base) => Some(ExportModLine {
-            text: format!("+{v:.0} to Armour"),
-            is_prefix: true,
-            mods: vec![(StatId::Armour, ModType::Base, v, ModFlags::empty())],
-        }),
-        (StatId::Armour, ModType::Inc) if matches!(category, ItemCategory::Armour | ItemCategory::OffHand) => {
-            Some(ExportModLine {
-                text: format!("{v:.0}% increased Armour"),
-                is_prefix: true,
-                mods: vec![(StatId::Armour, ModType::Inc, v, ModFlags::empty())],
-            })
+        (StatId::Spirit, ModType::Base) => Some(line(
+            format!("+{v:.0} to Spirit"),
+            true,
+            30,
+            ModFlags::empty(),
+        )),
+        (StatId::Life, ModType::Base) => Some(line(
+            format!("+{v:.0} to maximum Life"),
+            true,
+            16,
+            ModFlags::empty(),
+        )),
+        (StatId::Life, ModType::Inc) => Some(line(
+            format!("{v:.0}% increased maximum Life"),
+            true,
+            8,
+            ModFlags::empty(),
+        )),
+        (StatId::Mana, ModType::Base) => Some(line(
+            format!("+{v:.0} to maximum Mana"),
+            true,
+            6,
+            ModFlags::empty(),
+        )),
+        (StatId::ManaRegen, ModType::Inc) => Some(line(
+            format!("{v:.0}% increased Mana Regeneration Rate"),
+            false,
+            10,
+            ModFlags::empty(),
+        )),
+        (StatId::Armour, ModType::Base) => Some(line(
+            format!("+{v:.0} to Armour"),
+            true,
+            14,
+            ModFlags::empty(),
+        )),
+        (StatId::Armour, ModType::Inc)
+            if matches!(category, ItemCategory::Armour | ItemCategory::OffHand) =>
+        {
+            Some(line(
+                format!("{v:.0}% increased Armour"),
+                true,
+                12,
+                ModFlags::empty(),
+            ))
         }
-        (StatId::Evasion, ModType::Base) => Some(ExportModLine {
-            text: format!("+{v:.0} to Evasion Rating"),
-            is_prefix: true,
-            mods: vec![(StatId::Evasion, ModType::Base, v, ModFlags::empty())],
-        }),
-        (StatId::Evasion, ModType::Inc) if matches!(category, ItemCategory::Armour | ItemCategory::OffHand) => {
-            Some(ExportModLine {
-                text: format!("{v:.0}% increased Evasion Rating"),
-                is_prefix: true,
-                mods: vec![(StatId::Evasion, ModType::Inc, v, ModFlags::empty())],
-            })
+        (StatId::Evasion, ModType::Base) => Some(line(
+            format!("+{v:.0} to Evasion Rating"),
+            true,
+            14,
+            ModFlags::empty(),
+        )),
+        (StatId::Evasion, ModType::Inc)
+            if matches!(category, ItemCategory::Armour | ItemCategory::OffHand) =>
+        {
+            Some(line(
+                format!("{v:.0}% increased Evasion Rating"),
+                true,
+                12,
+                ModFlags::empty(),
+            ))
         }
-        (StatId::EnergyShield, ModType::Base) => Some(ExportModLine {
-            text: format!("+{v:.0} to maximum Energy Shield"),
-            is_prefix: true,
-            mods: vec![(StatId::EnergyShield, ModType::Base, v, ModFlags::empty())],
-        }),
-        (StatId::EnergyShield, ModType::Inc) if matches!(category, ItemCategory::Armour | ItemCategory::OffHand) => {
-            Some(ExportModLine {
-                text: format!("{v:.0}% increased Energy Shield"),
-                is_prefix: true,
-                mods: vec![(StatId::EnergyShield, ModType::Inc, v, ModFlags::empty())],
-            })
+        (StatId::EnergyShield, ModType::Base) => Some(line(
+            format!("+{v:.0} to maximum Energy Shield"),
+            true,
+            14,
+            ModFlags::empty(),
+        )),
+        (StatId::EnergyShield, ModType::Inc)
+            if matches!(category, ItemCategory::Armour | ItemCategory::OffHand) =>
+        {
+            Some(line(
+                format!("{v:.0}% increased Energy Shield"),
+                true,
+                12,
+                ModFlags::empty(),
+            ))
         }
-        (StatId::PhysicalDamage, ModType::Inc) if category == ItemCategory::Weapon => Some(ExportModLine {
-            text: format!("{v:.0}% increased Physical Damage"),
-            is_prefix: true,
-            mods: vec![(StatId::PhysicalDamage, ModType::Inc, v, ModFlags::empty())],
-        }),
-        (StatId::Spirit, ModType::Base) => Some(ExportModLine {
-            text: format!("+{v:.0} to Spirit"),
-            is_prefix: true,
-            mods: vec![(StatId::Spirit, ModType::Base, v, ModFlags::empty())],
-        }),
-        (StatId::MovementSpeed, ModType::Inc) => Some(ExportModLine {
-            text: format!("{v:.0}% increased Movement Speed"),
-            is_prefix: true,
-            mods: vec![(StatId::MovementSpeed, ModType::Inc, v, ModFlags::empty())],
-        }),
-        (StatId::DeflectionRating, ModType::Base) => Some(ExportModLine {
-            text: format!("+{v:.0} to Deflection Rating"),
-            is_prefix: true,
-            mods: vec![(StatId::DeflectionRating, ModType::Base, v, ModFlags::empty())],
-        }),
-        (StatId::DeflectionRating, ModType::Inc) => Some(ExportModLine {
-            text: format!("{v:.0}% increased Deflection Rating"),
-            is_prefix: false,
-            mods: vec![(StatId::DeflectionRating, ModType::Inc, v, ModFlags::empty())],
-        }),
-        (StatId::Str, ModType::Base) => Some(ExportModLine {
-            text: format!("+{v:.0} to Strength"),
-            is_prefix: false,
-            mods: vec![(StatId::Str, ModType::Base, v, ModFlags::empty())],
-        }),
-        (StatId::Dex, ModType::Base) => Some(ExportModLine {
-            text: format!("+{v:.0} to Dexterity"),
-            is_prefix: false,
-            mods: vec![(StatId::Dex, ModType::Base, v, ModFlags::empty())],
-        }),
-        (StatId::Int, ModType::Base) => Some(ExportModLine {
-            text: format!("+{v:.0} to Intelligence"),
-            is_prefix: false,
-            mods: vec![(StatId::Int, ModType::Base, v, ModFlags::empty())],
-        }),
-        (StatId::FireResist, ModType::Base) => Some(ExportModLine {
-            text: format!("+{v:.0}% to Fire Resistance"),
-            is_prefix: false,
-            mods: vec![(StatId::FireResist, ModType::Base, v, ModFlags::empty())],
-        }),
-        (StatId::ColdResist, ModType::Base) => Some(ExportModLine {
-            text: format!("+{v:.0}% to Cold Resistance"),
-            is_prefix: false,
-            mods: vec![(StatId::ColdResist, ModType::Base, v, ModFlags::empty())],
-        }),
-        (StatId::LightningResist, ModType::Base) => Some(ExportModLine {
-            text: format!("+{v:.0}% to Lightning Resistance"),
-            is_prefix: false,
-            mods: vec![(StatId::LightningResist, ModType::Base, v, ModFlags::empty())],
-        }),
-        (StatId::ChaosResist, ModType::Base) => Some(ExportModLine {
-            text: format!("+{v:.0}% to Chaos Resistance"),
-            is_prefix: false,
-            mods: vec![(StatId::ChaosResist, ModType::Base, v, ModFlags::empty())],
-        }),
+        (StatId::ArmourAndEvasion, ModType::Inc)
+            if matches!(category, ItemCategory::Armour | ItemCategory::OffHand) =>
+        {
+            Some(line(
+                format!("{v:.0}% increased Armour and Evasion"),
+                true,
+                15,
+                ModFlags::empty(),
+            ))
+        }
+        (StatId::ArmourAndEnergyShield, ModType::Inc)
+            if matches!(category, ItemCategory::Armour | ItemCategory::OffHand) =>
+        {
+            Some(line(
+                format!("{v:.0}% increased Armour and Energy Shield"),
+                true,
+                15,
+                ModFlags::empty(),
+            ))
+        }
+        (StatId::EvasionAndEnergyShield, ModType::Inc)
+            if matches!(category, ItemCategory::Armour | ItemCategory::OffHand) =>
+        {
+            Some(line(
+                format!("{v:.0}% increased Evasion and Energy Shield"),
+                true,
+                15,
+                ModFlags::empty(),
+            ))
+        }
+        (StatId::BlockChance, ModType::Base)
+            if matches!(category, ItemCategory::Armour | ItemCategory::OffHand) =>
+        {
+            Some(line(
+                format!("+{v:.0}% to Block chance"),
+                false,
+                14,
+                ModFlags::empty(),
+            ))
+        }
+        (StatId::PhysicalDamage, ModType::Inc) if category == ItemCategory::Weapon => Some(line(
+            format!("{v:.0}% increased Physical Damage"),
+            true,
+            22,
+            ModFlags::empty(),
+        )),
+        (StatId::ProjectileSpeed, ModType::Inc) => Some(line(
+            format!("{v:.0}% increased Projectile Speed"),
+            true,
+            14,
+            ModFlags::empty(),
+        )),
+        (StatId::MovementSpeed, ModType::Inc) => Some(line(
+            format!("{v:.0}% increased Movement Speed"),
+            true,
+            20,
+            ModFlags::empty(),
+        )),
+        (StatId::DeflectionRating, ModType::Base) => Some(line(
+            format!("+{v:.0} to Deflection Rating"),
+            true,
+            12,
+            ModFlags::empty(),
+        )),
+        (StatId::DeflectionRating, ModType::Inc) => Some(line(
+            format!("{v:.0}% increased Deflection Rating"),
+            false,
+            12,
+            ModFlags::empty(),
+        )),
+        (StatId::Str, ModType::Base) => Some(line(
+            format!("+{v:.0} to Strength"),
+            false,
+            10,
+            ModFlags::empty(),
+        )),
+        (StatId::Dex, ModType::Base) => Some(line(
+            format!("+{v:.0} to Dexterity"),
+            false,
+            10,
+            ModFlags::empty(),
+        )),
+        (StatId::Int, ModType::Base) => Some(line(
+            format!("+{v:.0} to Intelligence"),
+            false,
+            10,
+            ModFlags::empty(),
+        )),
+        (StatId::FireResist, ModType::Base) => Some(line(
+            format!("+{v:.0}% to Fire Resistance"),
+            false,
+            12,
+            ModFlags::empty(),
+        )),
+        (StatId::ColdResist, ModType::Base) => Some(line(
+            format!("+{v:.0}% to Cold Resistance"),
+            false,
+            12,
+            ModFlags::empty(),
+        )),
+        (StatId::LightningResist, ModType::Base) => Some(line(
+            format!("+{v:.0}% to Lightning Resistance"),
+            false,
+            12,
+            ModFlags::empty(),
+        )),
+        (StatId::ChaosResist, ModType::Base) => Some(line(
+            format!("+{v:.0}% to Chaos Resistance"),
+            false,
+            12,
+            ModFlags::empty(),
+        )),
         (StatId::Speed, ModType::Inc)
             if (category != ItemCategory::Weapon || flags.contains(ModFlags::Attack)) =>
         {
-            Some(ExportModLine {
-                text: format!("{v:.0}% increased Attack Speed"),
-                is_prefix: false,
-                mods: vec![(StatId::Speed, ModType::Inc, v, ModFlags::Attack)],
-            })
+            Some(line(
+                format!("{v:.0}% increased Attack Speed"),
+                false,
+                18,
+                ModFlags::Attack,
+            ))
         }
-        (StatId::CritChance, ModType::Inc) => Some(ExportModLine {
-            text: format!("{v:.0}% increased Critical Hit Chance"),
-            is_prefix: false,
-            mods: vec![(StatId::CritChance, ModType::Inc, v, ModFlags::empty())],
-        }),
-        (StatId::CritMultiplier, ModType::Inc) => Some(ExportModLine {
-            text: format!("{v:.0}% increased Critical Damage Bonus"),
-            is_prefix: false,
-            mods: vec![(StatId::CritMultiplier, ModType::Inc, v, ModFlags::empty())],
-        }),
-        (StatId::CritMultiplier, ModType::Base) => Some(ExportModLine {
-            text: format!("+{v:.0}% to Critical Damage Bonus"),
-            is_prefix: false,
-            mods: vec![(StatId::CritMultiplier, ModType::Base, v, ModFlags::empty())],
-        }),
-        (StatId::Accuracy, ModType::Base) => Some(ExportModLine {
-            text: format!("+{v:.0} to Accuracy Rating"),
-            is_prefix: false,
-            mods: vec![(StatId::Accuracy, ModType::Base, v, ModFlags::empty())],
-        }),
-        (StatId::PoisonChance, ModType::Base) => Some(ExportModLine {
-            text: format!("{v:.0}% chance to Poison on Hit"),
-            is_prefix: false,
-            mods: vec![(StatId::PoisonChance, ModType::Base, v, ModFlags::empty())],
-        }),
-        (StatId::ChaosDamage, ModType::Inc) => Some(ExportModLine {
-            text: format!("{v:.0}% increased Chaos Damage"),
-            is_prefix: false,
-            mods: vec![(StatId::ChaosDamage, ModType::Inc, v, ModFlags::empty())],
-        }),
+        (StatId::CritChance, ModType::Inc) => {
+            if flags.contains(ModFlags::Attack) {
+                Some(line(
+                    format!("{v:.0}% increased Critical Hit Chance for Attacks"),
+                    false,
+                    16,
+                    ModFlags::Attack,
+                ))
+            } else if flags.contains(ModFlags::Spell) {
+                Some(line(
+                    format!("{v:.0}% increased Critical Hit Chance for Spells"),
+                    false,
+                    16,
+                    ModFlags::Spell,
+                ))
+            } else {
+                Some(line(
+                    format!("{v:.0}% increased Critical Hit Chance"),
+                    false,
+                    16,
+                    ModFlags::empty(),
+                ))
+            }
+        }
+        (StatId::CritMultiplier, ModType::Inc) => {
+            if flags.contains(ModFlags::Attack) {
+                Some(line(
+                    format!("{v:.0}% increased Critical Damage Bonus for Attack Damage"),
+                    false,
+                    16,
+                    ModFlags::Attack,
+                ))
+            } else {
+                Some(line(
+                    format!("{v:.0}% increased Critical Damage Bonus"),
+                    false,
+                    16,
+                    ModFlags::empty(),
+                ))
+            }
+        }
+        (StatId::CritMultiplier, ModType::Base) => Some(line(
+            format!("+{v:.0}% to Critical Damage Bonus"),
+            false,
+            16,
+            ModFlags::empty(),
+        )),
+        (StatId::Accuracy, ModType::Base) => Some(line(
+            format!("+{v:.0} to Accuracy Rating"),
+            false,
+            12,
+            ModFlags::empty(),
+        )),
+        (StatId::PoisonChance, ModType::Base) => Some(line(
+            format!("{v:.0}% chance to Poison on Hit"),
+            false,
+            15,
+            ModFlags::empty(),
+        )),
+        (StatId::ChaosDamage, ModType::Inc) => Some(line(
+            format!("{v:.0}% increased Chaos Damage"),
+            false,
+            14,
+            ModFlags::empty(),
+        )),
         _ => None,
     }
 }
@@ -1145,13 +1995,15 @@ fn enforce_affix_limits(lines: Vec<ExportModLine>) -> Vec<ExportModLine> {
     let mut suffixes = Vec::new();
     for line in lines {
         if line.is_prefix {
-            if prefixes.len() < 3 {
-                prefixes.push(line);
-            }
-        } else if suffixes.len() < 3 {
+            prefixes.push(line);
+        } else {
             suffixes.push(line);
         }
     }
+    prefixes.sort_by_key(|line| std::cmp::Reverse(line.priority));
+    suffixes.sort_by_key(|line| std::cmp::Reverse(line.priority));
+    prefixes.truncate(3);
+    suffixes.truncate(3);
     prefixes.extend(suffixes);
     prefixes
 }
@@ -1161,6 +2013,7 @@ fn assemble_item(
     base: &BaseItemIr,
     level: u32,
     quality: u32,
+    catalyst: CatalystQuality,
     sockets: usize,
     runes: &[&str],
     lines: &[ExportModLine],
@@ -1178,10 +2031,48 @@ fn assemble_item(
     parsed.quality = u8::try_from(quality).unwrap_or(20);
     parsed.skip_base_implicits = true;
 
+    let catalyst_descriptor = match catalyst.kind {
+        CatalystKind::Flesh => Some(("Life", "life")),
+        CatalystKind::Neural => Some(("Mana", "mana")),
+        CatalystKind::Carapace => Some(("Defence", "defences")),
+        CatalystKind::Physical => Some(("Physical", "physical")),
+        CatalystKind::Fire => Some(("Fire", "fire")),
+        CatalystKind::Cold => Some(("Cold", "cold")),
+        CatalystKind::Lightning => Some(("Lightning", "lightning")),
+        CatalystKind::Chaos => Some(("Chaos", "chaos")),
+        CatalystKind::Attack => Some(("Attack", "attack")),
+        CatalystKind::Caster => Some(("Caster", "caster")),
+        CatalystKind::Speed => Some(("Speed", "speed")),
+        CatalystKind::Attribute => Some(("Attribute", "attribute")),
+        CatalystKind::None | CatalystKind::All => None,
+    };
+    let catalyst_header = catalyst_descriptor
+        .filter(|_| catalyst.effective_quality() > 0)
+        .map(|(descriptor, tag)| {
+            parsed.catalyst = catalyst;
+            (
+                format!(
+                    "Quality ({descriptor} Modifiers): +{}%\n",
+                    catalyst.effective_quality()
+                ),
+                tag,
+            )
+        });
     let mut prefixes = 0_u8;
     let mut suffixes = 0_u8;
     for line in lines {
-        mod_lines.push(line.text.clone());
+        let text = match &catalyst_header {
+            Some((_, tag))
+                if !line.mods.is_empty()
+                    && line.mods.iter().all(|modifier| {
+                        catalyst.kind.matches_stat(modifier.stat_id().as_str())
+                    }) =>
+            {
+                format!("{{tags:{tag}}}{}", line.text)
+            }
+            _ => line.text.clone(),
+        };
+        mod_lines.push(text);
         if line.is_prefix {
             prefixes = prefixes.saturating_add(1);
         } else {
@@ -1200,7 +2091,18 @@ fn assemble_item(
         &format!("{slot_name} of the Forge"),
         &base.name,
         u32::from(base.req_level).max(level),
-        quality,
+        catalyst_header
+            .map_or_else(
+                || {
+                    if quality > 0 {
+                        format!("Quality: {quality}\n")
+                    } else {
+                        String::new()
+                    }
+                },
+                |(header, _)| header,
+            )
+            .as_str(),
         sockets,
         runes,
         &mod_lines,
@@ -1220,15 +2122,13 @@ fn format_item_text(
     name: &str,
     base: &str,
     item_level: u32,
-    quality: u32,
+    quality_line: &str,
     sockets: usize,
     runes: &[&str],
     mods: &[String],
 ) -> String {
     let mut raw = format!("Rarity: RARE\n{name}\n{base}\n--------\nItem Level: {item_level}\n");
-    if quality > 0 {
-        raw.push_str(&format!("Quality: {quality}\n"));
-    }
+    raw.push_str(quality_line);
     if sockets > 0 {
         let sockets_line = std::iter::repeat_n("S", sockets)
             .collect::<Vec<_>>()
@@ -1247,21 +2147,9 @@ fn format_item_text(
     raw
 }
 
-fn add_parsed_mods(
-    parsed: &mut ParsedItem,
-    mods: &[(StatId, ModType, f32, ModFlags)],
-    category: ItemCategory,
-) {
-    for &(stat, mod_type, value, flags) in mods {
-        let compiled = CompiledMod {
-            stat: stat.as_u16(),
-            mod_type,
-            value,
-            flags: flags.bits(),
-            keyword_flags: 0,
-            tag_offset: 0,
-            tag_len: 0,
-        };
+fn add_parsed_mods(parsed: &mut ParsedItem, mods: &[CompiledMod], category: ItemCategory) {
+    for &compiled in mods {
+        let stat = compiled.stat_id();
         let local = match category {
             ItemCategory::Weapon => pob_calc::weapon::is_local_weapon_stat(stat.as_str()),
             ItemCategory::Armour | ItemCategory::OffHand => {

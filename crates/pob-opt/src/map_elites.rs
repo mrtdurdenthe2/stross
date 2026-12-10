@@ -435,6 +435,8 @@ mod tests {
                 shared_nodes: Vec::new(),
                 weapon_set1_nodes: Vec::new(),
                 weapon_set2_nodes: Vec::new(),
+                ascendancy_nodes: Vec::new(),
+                auxiliary_skill_names: Vec::new(),
                 disconnected: DisconnectedAllocations::default(),
                 highway_pool: HighwayAttributePool::default(),
                 jewel_radii: Vec::new(),

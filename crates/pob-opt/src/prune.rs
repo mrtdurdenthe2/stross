@@ -3,7 +3,7 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use pob_ir::schema::{AffixIr, GameIr, SkillIr, UniqueItemIr};
-use pob_ir::{CompiledMod, ModType, PassiveNode, PassiveNodeType, StatId};
+use pob_ir::{CompiledMod, ModType, PassiveNode, PassiveNodeType, StatId, Tag};
 
 use crate::types::{DefenseAxis, NicheKey, OffenseAxis, ProgressionStage, StageBudget};
 
@@ -137,7 +137,7 @@ pub(crate) fn prune_supports(
         .iter()
         .any(|s| s.is_support && !s.gem_id.is_empty() && !s.variant_id.is_empty());
 
-    let mut scored: Vec<(f64, bool, String)> = Vec::new();
+    let mut scored: Vec<(f64, bool, String, &[String])> = Vec::new();
     for skill in &ir.skills {
         if !skill.is_support || skill.hidden {
             continue;
@@ -165,7 +165,7 @@ pub(crate) fn prune_supports(
             } else {
                 skill.id.clone()
             };
-            scored.push((score, skill.is_lineage, id));
+            scored.push((score, skill.is_lineage, id, &skill.gem_families));
         }
     }
 
@@ -175,20 +175,28 @@ pub(crate) fn prune_supports(
             .then_with(|| a.2.cmp(&b.2))
     });
 
-    // At most 1 Lineage support can be socketed per build, so keep at most a small
-    // Lineage slice in the candidate pool so normal supports are never crowded out.
+    // At most 1 Lineage support and at most 1 gem per gemFamily can be socketed
+    // in a link, so deduplicate by gem_family (keeping the highest-scoring tier)
+    // and cap Lineage supports so normal supports are never crowded out.
     let lineage_cap = (max_supports / 4).max(1);
     let mut lineage_kept = 0_usize;
+    let mut seen_families: FxHashSet<&str> = FxHashSet::default();
     let mut candidate_supports = Vec::with_capacity(max_supports.min(scored.len()));
-    for (_, is_lineage, id) in scored {
+    for (_, is_lineage, id, families) in scored {
         if candidate_supports.len() >= max_supports {
             break;
         }
+        if is_lineage && lineage_kept >= lineage_cap {
+            continue;
+        }
+        if !families.is_empty() && families.iter().any(|f| seen_families.contains(f.as_str())) {
+            continue;
+        }
         if is_lineage {
-            if lineage_kept >= lineage_cap {
-                continue;
-            }
             lineage_kept += 1;
+        }
+        for fam in families {
+            seen_families.insert(fam.as_str());
         }
         candidate_supports.push(id);
     }
@@ -285,33 +293,211 @@ fn support_compatible_with_niche(
 }
 
 fn score_support(ir: &GameIr, skill: &SkillIr, niche: &NicheKey) -> f64 {
-    let mut score = score_mod_slice(ir, slice_mods(ir, skill.mod_offset, skill.mod_len), niche);
+    let mut mod_score = score_support_mods(ir, slice_mods(ir, skill.mod_offset, skill.mod_len), niche);
     if let Some(stat_set) = skill.stat_sets.first() {
-        score += score_mod_slice(
+        mod_score += score_support_mods(
             ir,
             slice_mods(ir, stat_set.mod_offset, stat_set.mod_len),
             niche,
         );
         if let Some(level) = stat_set.levels.last() {
-            score += score_mod_slice(ir, slice_mods(ir, level.mod_offset, level.mod_len), niche);
+            mod_score += score_support_mods(ir, slice_mods(ir, level.mod_offset, level.mod_len), niche);
         }
     }
 
-    let name_lower = skill.name.to_ascii_lowercase();
-    score += score_keywords(&name_lower, niche);
-    for tag in &skill.tags {
-        score += score_keywords(&tag.to_ascii_lowercase(), niche) * 0.5;
-    }
-
-    if score <= 0.0 {
+    if mod_score <= 0.0 {
         return 0.0;
     }
 
-    score += f64::from(skill.support_tier) * 1.5;
-    if skill.is_lineage {
-        score += 4.0;
+    let name_lower = skill.name.to_ascii_lowercase();
+    let mut score = mod_score + score_keywords(&name_lower, niche) * 0.25;
+    for tag in &skill.tags {
+        score += score_keywords(&tag.to_ascii_lowercase(), niche) * 0.15;
     }
-    score
+
+    score += f64::from(skill.support_tier) * 0.8;
+    if skill.is_lineage {
+        score += 3.0;
+    }
+    score.max(0.0)
+}
+
+fn support_condition_multiplier(ir: &GameIr, compiled: &CompiledMod) -> (f64, bool) {
+    let tags = compiled.tags(&ir.tags);
+    let mut mult = 1.0_f64;
+    let mut is_conditional = false;
+
+    for tag in tags {
+        match *tag {
+            Tag::Condition { var_id, .. } | Tag::ActorCondition { var_id, .. } => {
+                is_conditional = true;
+                let var = ir
+                    .tag_strings
+                    .get(var_id as usize)
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let factor = if var.contains("fulllife") {
+                    0.12
+                } else if var.contains("lowlife") {
+                    0.35
+                } else if var.contains("perfecttiming") {
+                    0.25
+                } else {
+                    0.50
+                };
+                mult = mult.min(factor);
+            }
+            Tag::ConditionAny { .. } => {
+                is_conditional = true;
+                mult = mult.min(0.50);
+            }
+            Tag::MultiplierThreshold { .. } | Tag::StatThreshold { .. } => {
+                is_conditional = true;
+                mult = mult.min(0.60);
+            }
+            Tag::DistanceRamp { mults, len, .. } => {
+                is_conditional = true;
+                let close_mult = if len > 0 {
+                    f64::from(mults[0]).clamp(0.4, 1.0)
+                } else {
+                    0.85
+                };
+                mult = mult.min(0.85 * close_mult);
+            }
+            Tag::Unsupported { .. } => {
+                is_conditional = true;
+                mult = mult.min(0.40);
+            }
+            _ => {}
+        }
+    }
+
+    (mult, is_conditional)
+}
+
+fn is_damage_gain_as_stat(stat_lower: &str) -> bool {
+    (stat_lower.contains("damagegainas") || stat_lower.contains("gainas"))
+        && !stat_lower.contains("armour")
+        && !stat_lower.contains("evasion")
+        && !stat_lower.contains("life")
+        && !stat_lower.contains("energyshield")
+        && !stat_lower.contains("ward")
+        && !stat_lower.contains("deflect")
+}
+
+fn is_broad_damage_or_speed_stat(stat_id: StatId, stat_lower: &str) -> bool {
+    matches!(
+        stat_id,
+        StatId::Damage
+            | StatId::AttackDamage
+            | StatId::SpellDamage
+            | StatId::Speed
+            | StatId::AttackSpeed
+            | StatId::CastSpeed
+    ) || matches!(
+        stat_lower,
+        "damage" | "attackdamage" | "spelldamage" | "speed" | "attackspeed" | "castspeed"
+    )
+}
+
+fn score_support_mods(ir: &GameIr, mods: &[CompiledMod], niche: &NicheKey) -> f64 {
+    let mut total = 0.0_f64;
+
+    for compiled in mods {
+        let stat_id = compiled.stat_id();
+        let stat_name = ir.stat_name(compiled.stat);
+        let stat_lower = stat_name.to_ascii_lowercase();
+
+        // Heavy penalties for severe usability restrictions or self-debuffs.
+        if stat_lower.contains("skill_unusable") {
+            total -= 10_000.0;
+            continue;
+        }
+        if stat_lower.contains("daze_self")
+            || stat_lower.contains("stun_self")
+            || matches!(stat_id, StatId::NeverCrit | StatId::ConditionNeverCrit)
+            || stat_lower == "cannotcrit"
+        {
+            total -= 25.0;
+            continue;
+        }
+        if stat_lower.contains("dealno") || stat_lower.contains("deal_no_") {
+            // Restricting other elements (e.g., Brutality III) is a moderate
+            // tradeoff penalty rather than fatal for physical builds.
+            total -= 6.0;
+            continue;
+        }
+
+        let (cond_mult, is_conditional) = support_condition_multiplier(ir, compiled);
+        let unconditional_bonus = if is_conditional { 1.0 } else { 1.25 };
+        let weight = stat_relevance_weight(stat_id, &stat_lower, niche);
+
+        if compiled.mod_type == ModType::Flag {
+            if stat_lower.contains("fork")
+                || stat_lower.contains("chain")
+                || stat_lower.contains("split")
+                || stat_id == StatId::CannotBeEvaded
+                || weight > 0.0
+            {
+                let eff_w = weight.max(2.5);
+                total += eff_w * 3.2 * cond_mult * unconditional_bonus;
+            }
+            continue;
+        }
+
+        let val = f64::from(compiled.value);
+        if val > 0.0 {
+            if weight <= 0.0 {
+                continue;
+            }
+            // Differentiate pure crit-chance vs direct damage / crit-multi / speed.
+            let is_crit_chance_only = stat_id == StatId::CritChance
+                || (stat_lower.contains("critchance") && !stat_lower.contains("multi"));
+            let eff_weight = if is_crit_chance_only {
+                weight * 0.55
+            } else {
+                weight
+            };
+
+            let scaled = if compiled.mod_type == ModType::More {
+                (val / 10.0) * 3.2 * cond_mult * unconditional_bonus
+            } else if compiled.mod_type == ModType::Base && is_damage_gain_as_stat(&stat_lower) {
+                (val / 10.0) * 3.0 * cond_mult * unconditional_bonus
+            } else {
+                (val / 15.0).clamp(0.4, 5.5) * cond_mult
+            };
+            total += eff_weight * scaled;
+        } else if val < 0.0 {
+            let abs_val = -val;
+            if stat_id == StatId::AreaOfEffect || stat_lower == "areaofeffect" {
+                total -= 0.4;
+                continue;
+            }
+            if compiled.mod_type == ModType::More {
+                if is_broad_damage_or_speed_stat(stat_id, &stat_lower) {
+                    let eff_w = weight.max(2.5);
+                    total -= eff_w * (abs_val / 10.0) * 3.6;
+                } else if matches!(
+                    stat_id,
+                    StatId::FireDamage
+                        | StatId::ColdDamage
+                        | StatId::LightningDamage
+                        | StatId::PhysicalDamage
+                        | StatId::ChaosDamage
+                ) {
+                    // Single-element less penalties (e.g., Attunements/Infusions)
+                    // have minor impact when the build focuses another element.
+                    total -= (abs_val / 10.0) * 0.6;
+                } else if weight > 0.0 {
+                    total -= weight * (abs_val / 10.0) * 2.0;
+                }
+            } else if weight > 0.0 {
+                total -= weight * (abs_val / 15.0).clamp(0.4, 5.0);
+            }
+        }
+    }
+
+    total
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -472,7 +658,7 @@ fn slice_mods(ir: &GameIr, offset: u32, len: u16) -> &[CompiledMod] {
     ir.mods.get(start..end).unwrap_or(&[])
 }
 
-fn has_fatal_downside(ir: &GameIr, mods: &[CompiledMod], niche: &NicheKey) -> bool {
+pub(crate) fn has_fatal_downside(ir: &GameIr, mods: &[CompiledMod], niche: &NicheKey) -> bool {
     for compiled in mods {
         let stat_id = compiled.stat_id();
         let stat_name = ir.stat_name(compiled.stat);
@@ -525,6 +711,9 @@ fn score_mod_slice(ir: &GameIr, mods: &[CompiledMod], niche: &NicheKey) -> f64 {
         if weight > 0.0 {
             let scaled = match compiled.mod_type {
                 ModType::More => (magnitude / 10.0).max(1.0) * 2.5,
+                ModType::Base if is_damage_gain_as_stat(&stat_lower) => {
+                    (magnitude / 10.0).max(1.0) * 2.4
+                }
                 ModType::Flag => 3.0,
                 _ => (magnitude / 12.0).clamp(0.5, 6.0),
             };
@@ -536,28 +725,46 @@ fn score_mod_slice(ir: &GameIr, mods: &[CompiledMod], niche: &NicheKey) -> f64 {
 
 fn stat_relevance_weight(stat_id: StatId, stat_lower: &str, niche: &NicheKey) -> f64 {
     let mut weight = 0.0_f64;
+    let is_gain_as = is_damage_gain_as_stat(stat_lower);
+    let is_offensive_damage = (stat_lower == "damage"
+        || stat_lower.ends_with("damage")
+        || is_gain_as)
+        && !stat_lower.contains("minion")
+        && !stat_lower.contains("totem")
+        && !stat_lower.contains("taken")
+        && !stat_lower.contains("thorns")
+        && !stat_lower.contains("reflect");
 
     match niche.offense {
         OffenseAxis::HitCrit => {
-            if stat_lower.contains("crit")
+            if (is_offensive_damage && !stat_lower.contains("spell"))
+                || stat_lower.contains("crit")
                 || stat_lower.contains("physical")
                 || stat_lower.contains("attack")
                 || stat_lower.contains("dagger")
                 || stat_lower.contains("claw")
                 || stat_lower.contains("bow")
                 || stat_lower.contains("spear")
+                || stat_lower.contains("quarterstaff")
                 || stat_lower.contains("accuracy")
                 || stat_lower == "speed"
                 || stat_lower.contains("impale")
-                || stat_lower == "damage"
                 || stat_lower.contains("penetration")
+                || stat_lower.contains("exposure")
+                || stat_lower.contains("ignoreenemymonsterphysical")
+                || stat_lower.contains("ignoreenemyphysical")
+                || stat_lower.contains("ignoreenemyarmour")
+                || stat_lower.contains("fork")
+                || stat_lower.contains("chain")
+                || stat_lower.contains("split")
                 || stat_lower.contains("double")
             {
                 weight += 2.5;
             }
         }
         OffenseAxis::Poison => {
-            if stat_lower.contains("poison")
+            if (is_offensive_damage && !stat_lower.contains("spell"))
+                || stat_lower.contains("poison")
                 || stat_lower.contains("chaos")
                 || stat_lower.contains("ailment")
                 || stat_lower.contains("damageovertime")
@@ -569,13 +776,13 @@ fn stat_relevance_weight(stat_id: StatId, stat_lower: &str, niche: &NicheKey) ->
                 || stat_lower.contains("magnitude")
                 || stat_lower.contains("attackspeed")
                 || stat_lower == "speed"
-                || stat_lower == "damage"
             {
                 weight += 2.5;
             }
         }
         OffenseAxis::Trap => {
-            if stat_lower.contains("trap")
+            if is_offensive_damage
+                || stat_lower.contains("trap")
                 || stat_lower.contains("area")
                 || stat_lower.contains("physical")
                 || stat_lower.contains("chaos")
@@ -583,7 +790,7 @@ fn stat_relevance_weight(stat_id: StatId, stat_lower: &str, niche: &NicheKey) ->
                 || stat_lower.contains("cooldown")
                 || stat_lower.contains("detonation")
                 || stat_lower.contains("duration")
-                || stat_lower == "damage"
+                || stat_lower == "speed"
                 || stat_lower.contains("hazard")
             {
                 weight += 2.5;
@@ -648,8 +855,6 @@ fn stat_relevance_weight(stat_id: StatId, stat_lower: &str, niche: &NicheKey) ->
         weight += 0.8;
     }
 
-    // Slight boost for generic resists/attributes across all niches.
-    let _ = FxHashSet::<u16>::default();
     weight
 }
 
@@ -892,6 +1097,7 @@ mod tests {
                         flat_lightning_max: 0.0,
                         mod_offset: 0,
                         mod_len: 0,
+                        ..Default::default()
                     }],
                     ..Default::default()
                 }],
@@ -1082,5 +1288,179 @@ mod tests {
 
         assert!(pruned.relevant_nodes.contains(&7));
         assert!(!pruned.relevant_nodes.contains(&8));
+    }
+
+    #[test]
+    fn support_ranking_prefers_unconditional_more_and_infusions_over_downside_or_conditional_supports() {
+        let mut ir = test_ir();
+        ir.stat_names = pob_ir::stat_ids::STAT_NAMES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        ir.tag_strings = vec!["FullLife".to_string()];
+
+        let push_mod = |mods: &mut Vec<CompiledMod>, stat: StatId, mod_type: ModType, value: f32, tag_offset: u32, tag_len: u16| -> (u32, u16) {
+            let off = mods.len() as u32;
+            mods.push(CompiledMod {
+                stat: stat.as_u16(),
+                mod_type,
+                value,
+                flags: 0,
+                keyword_flags: 0,
+                tag_offset,
+                tag_len,
+            });
+            (off, 1)
+        };
+
+        let mut mods = ir.mods.clone();
+        let mut tags = ir.tags.clone();
+        let full_life_tag_off = tags.len() as u32;
+        tags.push(Tag::ActorCondition {
+            actor_id: 1,
+            var_id: 0,
+            neg: false,
+        });
+
+        // Cold Attunement / Cold Infusion: +25% Gain as Cold, -50% Fire/Lightning More
+        let cold_gain_off = mods.len() as u32;
+        mods.push(CompiledMod {
+            stat: StatId::DamageGainAsCold.as_u16(),
+            mod_type: ModType::Base,
+            value: 25.0,
+            flags: 0,
+            keyword_flags: 0,
+            tag_offset: 0,
+            tag_len: 0,
+        });
+        mods.push(CompiledMod {
+            stat: StatId::FireDamage.as_u16(),
+            mod_type: ModType::More,
+            value: -50.0,
+            flags: 0,
+            keyword_flags: 0,
+            tag_offset: 0,
+            tag_len: 0,
+        });
+        mods.push(CompiledMod {
+            stat: StatId::LightningDamage.as_u16(),
+            mod_type: ModType::More,
+            value: -50.0,
+            flags: 0,
+            keyword_flags: 0,
+            tag_offset: 0,
+            tag_len: 0,
+        });
+
+        // Elemental Armament III: +30% More ElementalDamage
+        let (ele_arm_off, ele_arm_len) = push_mod(&mut mods, StatId::ElementalDamage, ModType::More, 30.0, 0, 0);
+
+        // Heft: +30% More MaxPhysicalDamage
+        let (heft_off, heft_len) = push_mod(&mut mods, StatId::MaxPhysicalDamage, ModType::More, 30.0, 0, 0);
+
+        // Ambush: +100% More CritChance vs FullLife
+        let (ambush_off, ambush_len) = push_mod(&mut mods, StatId::CritChance, ModType::More, 100.0, full_life_tag_off, 1);
+
+        // Rapid Attacks III: +35% Inc AttackSpeed, -50% More Damage
+        let rapid3_off = mods.len() as u32;
+        mods.push(CompiledMod {
+            stat: StatId::AttackSpeed.as_u16(),
+            mod_type: ModType::Inc,
+            value: 35.0,
+            flags: 0,
+            keyword_flags: 0,
+            tag_offset: 0,
+            tag_len: 0,
+        });
+        mods.push(CompiledMod {
+            stat: StatId::Damage.as_u16(),
+            mod_type: ModType::More,
+            value: -50.0,
+            flags: 0,
+            keyword_flags: 0,
+            tag_offset: 0,
+            tag_len: 0,
+        });
+
+        // Hit and Run: +40% More Speed + skill_unusable_until_moved_X_distance
+        let unusable_stat = if let Some(idx) = ir
+            .stat_names
+            .iter()
+            .position(|s| s == "skill_unusable_until_moved_X_distance")
+        {
+            idx as u16
+        } else {
+            ir.stat_names
+                .push("skill_unusable_until_moved_X_distance".to_string());
+            (ir.stat_names.len() - 1) as u16
+        };
+        let hitrun_off = mods.len() as u32;
+        mods.push(CompiledMod {
+            stat: StatId::Speed.as_u16(),
+            mod_type: ModType::More,
+            value: 40.0,
+            flags: 0,
+            keyword_flags: 0,
+            tag_offset: 0,
+            tag_len: 0,
+        });
+        mods.push(CompiledMod {
+            stat: unusable_stat,
+            mod_type: ModType::Base,
+            value: 100.0,
+            flags: 0,
+            keyword_flags: 0,
+            tag_offset: 0,
+            tag_len: 0,
+        });
+
+        ir.mods = mods;
+        ir.tags = tags;
+
+        let mk_sup = |id: &str, name: &str, mod_offset: u32, mod_len: u16, family: &str| SkillIr {
+            id: id.to_string(),
+            gem_id: id.to_string(),
+            variant_id: id.to_string(),
+            name: name.to_string(),
+            is_support: true,
+            support_tier: 2,
+            gem_families: vec![family.to_string()],
+            tags: vec!["Support".to_string(), "Attack".to_string()],
+            mod_offset,
+            mod_len,
+            ..Default::default()
+        };
+
+        ir.skills.push(mk_sup("SupportColdInfusion", "Cold Attunement", cold_gain_off, 3, "ColdAttunement"));
+        ir.skills.push(mk_sup("SupportElementalArmament", "Elemental Armament III", ele_arm_off, ele_arm_len, "ElementalArmament"));
+        ir.skills.push(mk_sup("SupportHeft", "Heft", heft_off, heft_len, "Heft"));
+        ir.skills.push(mk_sup("SupportAmbush", "Ambush", ambush_off, ambush_len, "Ambush"));
+        ir.skills.push(mk_sup("SupportRapidAttacks3", "Rapid Attacks III", rapid3_off, 2, "RapidAttacks"));
+        ir.skills.push(mk_sup("SupportHitAndRun", "Hit and Run", hitrun_off, 2, "HitAndRun"));
+
+        let niche = NicheKey {
+            main_skill: "IceStrikePlayer".to_string(),
+            class_id: 10,
+            ascendancy_id: 0,
+            offense: OffenseAxis::HitCrit,
+            defense: DefenseAxis::EvasionEs,
+        };
+        let budget = StageBudget::for_stage(ProgressionStage::Late);
+        let pruned = prune_search_space(&ir, &niche, &budget, 24);
+
+        let pos = |id: &str| pruned.candidate_supports.iter().position(|s| s == id);
+        let pos_cold = pos("SupportColdInfusion").expect("Cold Attunement kept");
+        let pos_ele = pos("SupportElementalArmament").expect("Elemental Armament kept");
+        let pos_heft = pos("SupportHeft").expect("Heft kept");
+
+        // Rapid Attacks III (-50% less Damage) and Hit and Run (unusable until moved)
+        // must be stripped or strictly behind unconditional damage supports.
+        if let Some(pos_ambush) = pos("SupportAmbush") {
+            assert!(pos_cold < pos_ambush);
+            assert!(pos_ele < pos_ambush);
+            assert!(pos_heft < pos_ambush);
+        }
+        assert!(pos("SupportRapidAttacks3").is_none());
+        assert!(pos("SupportHitAndRun").is_none());
     }
 }

@@ -200,6 +200,10 @@ pub struct CandidateBuild {
     pub shared_nodes: Vec<u32>,
     pub weapon_set1_nodes: Vec<u32>,
     pub weapon_set2_nodes: Vec<u32>,
+    #[serde(default)]
+    pub ascendancy_nodes: Vec<u32>,
+    #[serde(default)]
+    pub auxiliary_skill_names: Vec<String>,
     pub disconnected: DisconnectedAllocations,
     pub highway_pool: HighwayAttributePool,
     pub jewel_radii: Vec<JewelRadiusMod>,

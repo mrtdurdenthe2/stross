@@ -22,28 +22,63 @@ impl ObjectiveRefs {
     const fn for_stage(stage: ProgressionStage) -> Self {
         match stage {
             ProgressionStage::Early => Self {
-                dps: 1_500.0,
-                ehp: 2_000.0,
+                dps: 1_000.0,
+                ehp: 1_500.0,
                 max_hit: 700.0,
                 recovery: 40.0,
                 clear: 80.0,
             },
             ProgressionStage::Mid => Self {
-                dps: 40_000.0,
-                ehp: 12_000.0,
+                dps: 15_000.0,
+                ehp: 10_000.0,
                 max_hit: 3_000.0,
                 recovery: 150.0,
                 clear: 120.0,
             },
             ProgressionStage::Late => Self {
-                dps: 250_000.0,
-                ehp: 30_000.0,
+                dps: 50_000.0,
+                ehp: 25_000.0,
                 max_hit: 6_000.0,
                 recovery: 350.0,
                 clear: 160.0,
             },
         }
     }
+}
+
+/// Shared post-floor objective core: strong primary DPS scaling with a bounded
+/// survival gate below `refs.ehp` and steep diminishing returns (`0.12 * ln(...)`)
+/// on excess EHP / max hit above `1.5x` stage floor.
+#[inline]
+fn post_floor_objective_core(
+    dps: f64,
+    smooth_ehp: f64,
+    min_max_hit: f64,
+    recovery: f64,
+    budget: &StageBudget,
+    refs: &ObjectiveRefs,
+) -> f64 {
+    let dps_ratio = dps / refs.dps;
+    let dps_score = (1.0 + dps_ratio).ln() + 0.35 * ((1.0 + dps_ratio).powf(0.25) - 1.0);
+    let survival_gate = 0.25 + 0.75 * (smooth_ehp / refs.ehp).min(1.0);
+
+    let floor_ehp = 1.5 * refs.ehp;
+    let base_ehp_term = (1.0 + smooth_ehp.min(floor_ehp) / refs.ehp).ln();
+    let excess_ehp = (smooth_ehp - floor_ehp).max(0.0);
+    let excess_ehp_term = (1.0 + excess_ehp / refs.ehp).ln();
+    let ehp_score = 0.30 * base_ehp_term + 0.12 * excess_ehp_term;
+
+    let floor_hit = 1.5 * budget.min_phys_max_hit.max(refs.max_hit);
+    let base_hit_term = (1.0 + min_max_hit.min(floor_hit) / refs.max_hit).ln();
+    let excess_hit = (min_max_hit - floor_hit).max(0.0);
+    let excess_hit_term = (1.0 + excess_hit / refs.max_hit).ln();
+    let hit_score = 0.30 * base_hit_term + 0.06 * excess_hit_term;
+
+    let rec_floor = 2.0 * refs.recovery;
+    let rec_score = 0.18 * (1.0 + recovery.min(rec_floor) / refs.recovery).ln()
+        + 0.04 * (1.0 + (recovery - rec_floor).max(0.0) / refs.recovery).ln();
+
+    dps_score * survival_gate + ehp_score + hit_score + rec_score
 }
 
 /// Sanitize `calc.smooth_ehp` into a finite non-negative value suitable for
@@ -172,11 +207,6 @@ pub fn fast_scalar_score_from_calc(calc: &CalcOutput, budget: &StageBudget) -> f
         0.0
     };
 
-    let dps_term = (1.0 + dps / refs.dps).ln();
-    let ehp_term = (1.0 + smooth_ehp / refs.ehp).ln();
-    let hit_term = (1.0 + min_max_hit / refs.max_hit).ln();
-    let rec_term = (1.0 + recovery / refs.recovery).ln();
-
     let mut penalty = calc_feasibility_penalty(calc, budget);
     let sustain_s = mana_sustain_seconds(calc);
     if sustain_s < budget.min_mana_sustain_s {
@@ -185,7 +215,7 @@ pub fn fast_scalar_score_from_calc(calc: &CalcOutput, budget: &StageBudget) -> f
         penalty += 4.0 + 8.0 * ratio;
     }
 
-    dps_term * ehp_term + 0.25 * ehp_term + 0.35 * hit_term + 0.25 * rec_term - penalty
+    post_floor_objective_core(dps, smooth_ehp, min_max_hit, recovery, budget, &refs) - penalty
 }
 
 /// Score a fully evaluated build across `pob-calc`, `pob-sim`, and the
@@ -296,18 +326,12 @@ pub fn score_from_calc_and_sim(
     }
 
     let refs = ObjectiveRefs::for_stage(budget.stage);
-    let dps_term = (1.0 + effective_dps / refs.dps).ln();
-    let ehp_term = (1.0 + smooth_ehp / refs.ehp).ln();
-    let hit_term = (1.0 + min_max_hit / refs.max_hit).ln();
-    let rec_term = (1.0 + recovery / refs.recovery).ln();
     let clear_term = (1.0 + clear_score / refs.clear).ln();
 
-    let scalar_score = dps_term * ehp_term
-        + 0.25 * ehp_term
-        + 0.35 * hit_term
-        + 0.25 * rec_term
-        + 0.30 * clear_term
-        - penalty;
+    let scalar_score =
+        post_floor_objective_core(effective_dps, smooth_ehp, min_max_hit, recovery, budget, &refs)
+            + 0.25 * clear_term
+            - penalty;
 
     let feasible = violations.is_empty();
 
@@ -637,6 +661,8 @@ mod tests {
             main_skill_id: "BasicAttack".to_string(),
             main_skill_name: "Basic Attack".to_string(),
             support_names: Vec::new(),
+            ascendancy_nodes: Vec::new(),
+            auxiliary_skill_names: Vec::new(),
             shared_nodes: Vec::new(),
             weapon_set1_nodes: Vec::new(),
             weapon_set2_nodes: Vec::new(),
@@ -665,5 +691,33 @@ mod tests {
         assert!(eval.smooth_ehp > 0.0);
         assert!(eval.pareto_objectives[1] > 0.0);
         assert!(eval.pareto_objectives[2] > 0.0);
+    }
+
+    #[test]
+    fn post_floor_dps_strongly_outweighs_excess_ehp() {
+        let mut budget = StageBudget::for_stage(ProgressionStage::Late);
+        budget.min_chaos_res = 20.0;
+
+        let tank_calc = base_calc(30_000.0, 120_000.0, 18_000.0, 70_000.0);
+        let dps_calc = base_calc(120_000.0, 35_000.0, 7_500.0, 18_000.0);
+        let high_dps_calc = base_calc(200_000.0, 32_000.0, 7_000.0, 16_000.0);
+
+        let clear = base_clear(140.0);
+        let tank_eval = score_from_calc_and_sim(&tank_calc, &base_sim(30_000.0, false), &clear, &budget);
+        let dps_eval = score_from_calc_and_sim(&dps_calc, &base_sim(120_000.0, false), &clear, &budget);
+        let high_dps_eval = score_from_calc_and_sim(&high_dps_calc, &base_sim(200_000.0, false), &clear, &budget);
+
+        assert!(tank_eval.feasible && dps_eval.feasible && high_dps_eval.feasible);
+        assert!(
+            dps_eval.scalar_score > tank_eval.scalar_score,
+            "120k post-floor DPS {} must beat 30k DPS / 70k ele hit tank {}",
+            dps_eval.scalar_score,
+            tank_eval.scalar_score
+        );
+        assert!(high_dps_eval.scalar_score > dps_eval.scalar_score);
+        assert!(
+            fast_scalar_score_from_calc(&dps_calc, &budget)
+                > fast_scalar_score_from_calc(&tank_calc, &budget)
+        );
     }
 }

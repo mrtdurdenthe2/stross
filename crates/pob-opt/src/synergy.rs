@@ -865,6 +865,7 @@ mod tests {
                     flat_lightning_max: 0.0,
                     mod_offset: 0,
                     mod_len: 0,
+                    ..Default::default()
                 }],
                 ..Default::default()
             }],
@@ -961,6 +962,8 @@ mod tests {
             shared_nodes: vec![],
             weapon_set1_nodes: vec![],
             weapon_set2_nodes: vec![],
+            ascendancy_nodes: vec![],
+            auxiliary_skill_names: vec![],
             disconnected: Default::default(),
             highway_pool: Default::default(),
             jewel_radii: vec![],

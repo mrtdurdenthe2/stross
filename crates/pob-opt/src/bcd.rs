@@ -8,11 +8,11 @@ use std::cmp::Ordering;
 use pob_calc::{
     ActiveSkillInput, ArmourBaseStats, CalcBuildInput, CalcEngine, CalcOutput, CatalystKind,
     CatalystQuality, CharmInput, CompiledMod, EquipmentSet, FlaskInput, FlaskKind, ItemSlot,
-    ModFlags, ModType, ParsedItem, PersistentSpiritSkill, QuestRewards, RuneSocket, ScratchEval,
-    StatId, SupportGemInput, WeaponBaseStats,
+    KeywordFlags, ModFlags, ModType, ParsedItem, PersistentSpiritSkill, QuestRewards, RuneSocket,
+    ScratchEval, StatId, SupportGemInput, WeaponBaseStats,
 };
-use pob_ir::schema::{AffixIr, BaseItemIr, GameIr, SkillIr};
-use pob_ir::{DisconnectedAllocations, HighwayAttributePool, PassiveNodeType};
+use pob_ir::schema::{BaseItemIr, GameIr, SkillIr};
+use pob_ir::{DisconnectedAllocations, HighwayAttributePool, PassiveNodeType, Tag};
 use pob_sim::{EarnedSources, SimConfig};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
@@ -21,7 +21,9 @@ use rustc_hash::FxHashSet;
 use crate::contract::ContractedTree;
 use crate::objective::{evaluate_candidate, fast_scalar_score_from_calc};
 use crate::prune::PrunedSearchSpace;
-use crate::suffix_pool::{compute_suffix_tax, materialize_legal_suffixes, solve_highway_attributes};
+use crate::suffix_pool::{
+    compute_suffix_tax, materialize_legal_suffixes, solve_highway_attributes,
+};
 use crate::synergy::{SynergyPiece, atomic_pair_mutation};
 use crate::types::{
     CandidateBuild, DefenseAxis, EvaluatedCandidate, JewelRadiusMod, NicheKey, OffenseAxis,
@@ -161,6 +163,9 @@ pub fn run_bcd_with_tree(
         evals += b3_evals;
     }
 
+    if stage != ProgressionStage::Early && !ir.skills.is_empty() {
+        evals += optimize_auxiliary_skills(ir, &engine, &budget, &mut candidate, &mut scratch);
+    }
     let summary = evaluate_candidate(ir, &engine, &candidate, &budget, &sim_cfg, &mut scratch);
     evals += 1;
     let best = EvaluatedCandidate {
@@ -292,23 +297,28 @@ fn build_initial_candidate(
     let stage = budget.stage;
     let level = stage.level();
     let max_points = stage.max_passive_points();
+    let gem_quality = stage_gem_quality(stage);
+
+    let ascendancy_nodes = crate::contract::select_best_ascendancy_nodes(
+        ir,
+        class_id,
+        niche.ascendancy_id,
+        niche,
+        max_ascendancy_points(stage),
+    );
 
     let initial_term_count = match stage {
         ProgressionStage::Early => 4,
         ProgressionStage::Mid => 10,
-        ProgressionStage::Late => 14,
+        ProgressionStage::Late => 34,
     };
     let selected_terminals: Vec<usize> = (1..contracted.terminals.len())
         .take(initial_term_count)
         .collect();
     let connected_nodes = contracted.materialize_connected_tree(&selected_terminals, max_points);
-    let (shared_nodes, ws1_nodes, ws2_nodes) = split_terminals_for_weapon_sets(
-        ir,
-        contracted,
-        &connected_nodes,
-        &selected_terminals,
-        stage.max_weapon_set_points(),
-    );
+    let shared_nodes = connected_nodes;
+    let ws1_nodes = Vec::new();
+    let ws2_nodes = Vec::new();
 
     let highway_nodes = collect_highway_nodes(ir, &shared_nodes, &ws1_nodes, &ws2_nodes);
     let highway_pool = solve_highway_attributes(&highway_nodes, 10.0, 40.0, 20.0);
@@ -323,7 +333,11 @@ fn build_initial_candidate(
         .candidate_supports
         .iter()
         .take(stage.max_support_count().min(2))
-        .map(|id| SupportGemInput::new(id, gem_level))
+        .map(|id| {
+            let mut sup = SupportGemInput::new(id, gem_level);
+            sup.quality = gem_quality;
+            sup
+        })
         .collect();
     let support_names: Vec<String> = initial_supports
         .iter()
@@ -331,6 +345,7 @@ fn build_initial_candidate(
         .collect();
 
     let (weapon_type, offhand_type) = choose_weapon_types(skill_ir, niche);
+    let skill_tag = skill_gem_level_tag(skill_ir, weapon_type, niche);
     let (weapon1, weapon_base_name) = if weapon_type == "None" {
         (None, "Unarmed".to_string())
     } else {
@@ -339,95 +354,117 @@ fn build_initial_candidate(
             .map(|b| b.name.clone())
             .unwrap_or_else(|| format!("Rare {weapon_type}"));
         (
-            Some(build_weapon_item(weapon_base, weapon_type, niche, budget)),
+            Some(build_weapon_item(
+                ir,
+                weapon_base,
+                weapon_type,
+                skill_tag,
+                niche,
+                budget,
+            )),
             name,
         )
     };
 
     let weapon2 = offhand_type.map(|off_type| {
         let off_base = pick_best_base(ir, off_type, level, false, niche.defense);
-        build_offhand_item(off_base, off_type, niche, budget)
+        build_offhand_item(ir, off_base, off_type, niche, budget)
     });
     let equipment = EquipmentSet {
         weapon1,
         weapon2,
         helmet: Some(build_armour_item(
+            ir,
             pick_best_base(ir, "Helmet", level, false, niche.defense),
             "Helmet",
+            skill_tag,
             niche,
             budget,
             1,
         )),
         body_armour: Some(build_armour_item(
+            ir,
             pick_best_base(ir, "Body Armour", level, false, niche.defense),
             "Body Armour",
+            skill_tag,
             niche,
             budget,
             2,
         )),
         gloves: Some(build_armour_item(
+            ir,
             pick_best_base(ir, "Gloves", level, false, niche.defense),
             "Gloves",
+            skill_tag,
             niche,
             budget,
             1,
         )),
         boots: Some(build_armour_item(
+            ir,
             pick_best_base(ir, "Boots", level, false, niche.defense),
             "Boots",
+            skill_tag,
             niche,
             budget,
             1,
         )),
         amulet: Some(build_jewellery_item(
+            ir,
             pick_best_base(ir, "Amulet", level, false, niche.defense),
             "Amulet",
+            skill_tag,
             niche,
             budget,
         )),
         ring1: Some(build_jewellery_item(
+            ir,
             pick_best_base(ir, "Ring", level, false, niche.defense),
             "Ring",
+            skill_tag,
             niche,
             budget,
         )),
         ring2: Some(build_jewellery_item(
+            ir,
             pick_best_base(ir, "Ring", level, false, niche.defense),
             "Ring",
+            skill_tag,
             niche,
             budget,
         )),
         belt: Some(build_jewellery_item(
+            ir,
             pick_best_base(ir, "Belt", level, false, niche.defense),
             "Belt",
+            skill_tag,
             niche,
             budget,
         )),
         ..EquipmentSet::default()
     };
 
-    let earned_sources = initial_earned_sources(niche);
-    let mut earned_conditions = pob_calc::EarnedConditions::new();
-    if earned_sources.produces_darkness || earned_sources.has_dark_fortune {
-        earned_conditions.insert("PlayerHasDarkness");
-    }
-    if earned_sources.has_shroud || earned_sources.produces_stealth {
-        earned_conditions.insert("Shroud");
-    }
+    let earned_sources = EarnedSources::default();
+    let earned_conditions = pob_calc::EarnedConditions::new();
 
     let disconnected = DisconnectedAllocations::default();
 
     let flasks = default_flasks(stage, niche.defense);
     let charms = default_charms(stage);
-    let persistent_spirit_skills = default_spirit_skills(niche, stage);
+    let persistent_spirit_skills = if stage == ProgressionStage::Early || !ir.skills.is_empty() {
+        Vec::new()
+    } else {
+        default_spirit_skills(niche, stage)
+    };
 
-    let mut calc_input = CalcBuildInput {
+    let calc_input = CalcBuildInput {
         level,
         class_id,
         ascendancy_id: niche.ascendancy_id,
         shared_nodes: shared_nodes.clone(),
         weapon_set1_nodes: ws1_nodes.clone(),
         weapon_set2_nodes: ws2_nodes.clone(),
+        ascendancy_nodes: ascendancy_nodes.clone(),
         attribute_pool: highway_pool.clone(),
         disconnected_allocations: disconnected.clone(),
         active_weapon_set: 1,
@@ -438,21 +475,17 @@ fn build_initial_candidate(
         main_skill: ActiveSkillInput {
             skill_id: niche.main_skill.clone(),
             level: gem_level,
-            quality: if stage == ProgressionStage::Early { 0 } else { 20 },
+            quality: gem_quality,
             stat_set_idx: 0,
             dual_wield_mode: pob_calc::DualWieldMode::Alternating,
             source: pob_ir::GrantedSkillSource::UncutGem,
             supports: initial_supports,
         },
+        auxiliary_skills: Vec::new(),
         enemy_config: Default::default(),
         quest_rewards: QuestRewards::campaign(),
         earned_conditions,
     };
-
-    // Ensure initial gear satisfies suffix tax & resists immediately.
-    let engine = CalcEngine::new();
-    let mut scratch = ScratchEval::new();
-    let suffix_tax = rebalance_suffix_pool(ir, &engine, &mut calc_input, budget, &mut scratch);
 
     let _ = class_start;
     let id = format!(
@@ -460,7 +493,7 @@ fn build_initial_candidate(
         stage, niche.main_skill, niche.offense, niche.defense, class_id, niche.ascendancy_id
     );
 
-    let candidate = CandidateBuild {
+    let mut candidate = CandidateBuild {
         id,
         stage,
         niche: niche.clone(),
@@ -473,43 +506,31 @@ fn build_initial_candidate(
         shared_nodes,
         weapon_set1_nodes: ws1_nodes,
         weapon_set2_nodes: ws2_nodes,
+        ascendancy_nodes,
+        auxiliary_skill_names: Vec::new(),
         disconnected,
         highway_pool,
         jewel_radii: jewel_radii.to_vec(),
         unique_names: Vec::new(),
         weapon_base: weapon_base_name,
-        suffix_tax,
+        suffix_tax: SuffixPoolTax::default(),
         earned_sources,
         calc_input,
     };
 
-    (candidate, selected_terminals)
-}
+    // Ensure initial gear satisfies suffix tax, resists, and auxiliary skills immediately.
+    let engine = CalcEngine::new();
+    let mut scratch = ScratchEval::new();
+    let suffix_tax =
+        rebalance_suffix_pool(ir, &engine, &mut candidate.calc_input, budget, &mut scratch);
+    candidate.suffix_tax = suffix_tax;
+    candidate.highway_pool = candidate.calc_input.attribute_pool.clone();
+    if stage != ProgressionStage::Early && !ir.skills.is_empty() {
+        optimize_auxiliary_skills(ir, &engine, budget, &mut candidate, &mut scratch);
+    }
+    sync_earned_conditions(ir, &mut candidate);
 
-fn initial_earned_sources(niche: &NicheKey) -> EarnedSources {
-    let mut earned = EarnedSources::default();
-    match niche.offense {
-        OffenseAxis::HitCrit => {
-            earned.has_assassins_mark = true;
-            earned.critical_weakness_per_hit = 1;
-        }
-        OffenseAxis::Poison => {
-            earned.has_despair = true;
-            earned.wither_stacks_per_hit = 1;
-            earned.max_wither_stacks = 10;
-        }
-        OffenseAxis::Trap => {
-            earned.has_null_trap = true;
-            earned.produces_darkness = true;
-            earned.has_engulf_in_darkness = true;
-            earned.has_dark_fortune = true;
-            earned.immobilise_buildup_per_hit = 15.0;
-        }
-    }
-    if matches!(niche.defense, DefenseAxis::EvasionEs | DefenseAxis::Ci) {
-        earned.has_shroud = true;
-    }
-    earned
+    (candidate, selected_terminals)
 }
 
 fn default_flasks(stage: ProgressionStage, defense: DefenseAxis) -> Vec<FlaskInput> {
@@ -731,14 +752,20 @@ fn optimize_tree_sa(
         candidate.disconnected.anoints.clear();
     }
 
-    // Split into shared + <=24pt dual weapon sets, preserving full connectivity.
-    let (shared_nodes, ws1_nodes, ws2_nodes) = split_terminals_for_weapon_sets(
-        ir,
-        contracted,
-        &best_nodes,
-        selected_terminals,
-        budget.stage.max_weapon_set_points(),
-    );
+    // Alternate passive allocations are useful only if the build equips a swap.
+    let (shared_nodes, ws1_nodes, ws2_nodes) = if candidate.calc_input.items.weapon1_swap.is_some()
+        || candidate.calc_input.items.weapon2_swap.is_some()
+    {
+        split_terminals_for_weapon_sets(
+            ir,
+            contracted,
+            &best_nodes,
+            selected_terminals,
+            budget.stage.max_weapon_set_points(),
+        )
+    } else {
+        (best_nodes.clone(), Vec::new(), Vec::new())
+    };
 
     // Solve flexible +5 STR/DEX/INT highway attribute pool from allocated attribute nodes.
     let (_, pre_attr_calc) = eval_tree_delta_with_mods(
@@ -772,6 +799,7 @@ fn optimize_tree_sa(
     candidate.calc_input.weapon_set2_nodes = ws2_nodes;
     candidate.calc_input.disconnected_allocations = candidate.disconnected.clone();
     candidate.calc_input.attribute_pool = highway_pool;
+    sync_earned_conditions(ir, candidate);
 
     evals
 }
@@ -790,8 +818,10 @@ fn eval_tree_delta_with_mods(
 ) -> (f64, CalcOutput) {
     added_mods.clear();
     let mut attr_nodes = 0_usize;
+    let mut notables = 0_usize;
     for &node_id in nodes {
         if let Some(node) = ir.passive_graph.node(node_id) {
+            notables += usize::from(node.node_type == PassiveNodeType::Notable);
             if node.is_attribute_node {
                 attr_nodes += 1;
             }
@@ -837,7 +867,13 @@ fn eval_tree_delta_with_mods(
     }
 
     let calc = engine.evaluate_tree_delta(ir, snapshot, added_mods, &[], scratch);
-    (fast_scalar_score_from_calc(&calc, budget), calc)
+    let mut score = fast_scalar_score_from_calc(&calc, budget);
+    if budget.stage == ProgressionStage::Late {
+        // Favor stat packages over long runs of travel nodes, while keeping
+        // the normal stat and feasibility scoring within dense trees.
+        score -= 0.08 * (22_usize.saturating_sub(notables) as f64);
+    }
+    (score, calc)
 }
 
 fn split_terminals_for_weapon_sets(
@@ -852,16 +888,12 @@ fn split_terminals_for_weapon_sets(
     }
     let split_idx = selected_terminals.len() / 2;
     let ws1_terms = &selected_terminals[split_idx.saturating_sub(1)..split_idx];
-    let ws2_terms = &selected_terminals[split_idx..split_idx.saturating_add(1).min(selected_terminals.len())];
+    let ws2_terms =
+        &selected_terminals[split_idx..split_idx.saturating_add(1).min(selected_terminals.len())];
     contracted.split_dual_weapon_sets(ir, all_nodes, max_ws_points, ws1_terms, ws2_terms)
 }
 
-fn collect_highway_nodes(
-    ir: &GameIr,
-    shared: &[u32],
-    ws1: &[u32],
-    ws2: &[u32],
-) -> Vec<u32> {
+fn collect_highway_nodes(ir: &GameIr, shared: &[u32], ws1: &[u32], ws2: &[u32]) -> Vec<u32> {
     let mut seen = FxHashSet::default();
     let mut out = Vec::new();
     for &node_id in shared.iter().chain(ws1).chain(ws2) {
@@ -909,9 +941,13 @@ fn optimize_gear_knapsack(
     evals += 1;
     let mut best_score = fast_scalar_score_from_calc(&base_calc, budget);
 
-    // 1. Weapon offensive prefix/rune packages (from IR affixes/runes + stage-legal caps).
-    let weapon_affix_presets = build_weapon_presets(ir, &candidate.niche, budget, pruned);
-    for (local_mods, global_mods, rune_names) in weapon_affix_presets {
+    // 1. Weapon offensive prefix/suffix/rune packages (from IR affixes/runes + stage-legal caps).
+    let skill_ir = find_active_skill(ir, &best_cand.main_skill_id);
+    let (weapon_type, _) = choose_weapon_types(skill_ir, &best_cand.niche);
+    let skill_tag = skill_gem_level_tag(skill_ir, weapon_type, &best_cand.niche);
+    let weapon_affix_presets =
+        build_weapon_presets(ir, weapon_type, skill_tag, &best_cand.niche, budget);
+    for (local_mods, global_mods, rune_names, suf_count) in weapon_affix_presets {
         let mut trial = best_cand.clone();
         if let Some(weapon) = trial.calc_input.items.weapon1.as_mut()
             && !weapon.is_unique
@@ -919,7 +955,7 @@ fn optimize_gear_knapsack(
             weapon.local_mods = local_mods;
             weapon.global_mods = global_mods;
             weapon.prefix_count = 3;
-            weapon.suffix_count = 2;
+            weapon.suffix_count = suf_count;
             weapon.runes = rune_names.into_iter().map(RuneSocket::new).collect();
         }
         let calc = engine.evaluate(ir, &trial.calc_input, scratch);
@@ -1035,6 +1071,7 @@ fn optimize_gear_knapsack(
     best_cand.suffix_tax = tax;
     best_cand.highway_pool = best_cand.calc_input.attribute_pool.clone();
     fill_remaining_offensive_suffixes(&mut best_cand.calc_input.items, &best_cand.niche, budget);
+    sync_earned_conditions(ir, &mut best_cand);
     evals += 1;
 
     *candidate = best_cand;
@@ -1048,7 +1085,7 @@ fn rebalance_suffix_pool(
     budget: &StageBudget,
     scratch: &mut ScratchEval,
 ) -> SuffixPoolTax {
-    strip_generated_defensive_suffixes(&mut input.items);
+    strip_generated_suffixes(&mut input.items);
     input.attribute_pool.str_count = 0;
     input.attribute_pool.dex_count = 0;
     input.attribute_pool.int_count = 0;
@@ -1059,7 +1096,8 @@ fn rebalance_suffix_pool(
     let def_dex = (req_dex - pre.dex).max(0.0);
     let def_int = (req_int - pre.int).max(0.0);
 
-    let avail_highway = u16::try_from(input.attribute_pool.available_nodes.len()).unwrap_or(u16::MAX);
+    let avail_highway =
+        u16::try_from(input.attribute_pool.available_nodes.len()).unwrap_or(u16::MAX);
     let free_suffix_slots = count_free_armour_jewellery_suffix_slots(&input.items);
 
     let tax = compute_suffix_tax(
@@ -1126,7 +1164,7 @@ fn place_extra_suffix(equipment: &mut EquipmentSet, compiled: CompiledMod) -> bo
     false
 }
 
-fn strip_generated_defensive_suffixes(equipment: &mut EquipmentSet) {
+fn strip_generated_suffixes(equipment: &mut EquipmentSet) {
     const GEAR_SLOTS: [ItemSlot; 8] = [
         ItemSlot::Helmet,
         ItemSlot::BodyArmour,
@@ -1144,7 +1182,7 @@ fn strip_generated_defensive_suffixes(equipment: &mut EquipmentSet) {
             }
             let before = item.global_mods.len();
             item.global_mods.retain(|m| {
-                !(m.mod_type == ModType::Base
+                let is_def_base = m.mod_type == ModType::Base
                     && matches!(
                         m.stat_id(),
                         StatId::FireResist
@@ -1154,7 +1192,16 @@ fn strip_generated_defensive_suffixes(equipment: &mut EquipmentSet) {
                             | StatId::Str
                             | StatId::Dex
                             | StatId::Int
-                    ))
+                            | StatId::Accuracy
+                            | StatId::CritMultiplier
+                            | StatId::PoisonChance
+                    );
+                let is_filler_inc = m.mod_type == ModType::Inc
+                    && (matches!(
+                        m.stat_id(),
+                        StatId::CritChance | StatId::ChaosDamage | StatId::ManaRegen
+                    ) || (m.stat_id() == StatId::Speed && slot != ItemSlot::Gloves));
+                !(is_def_base || is_filler_inc)
             });
             let removed = u8::try_from(before.saturating_sub(item.global_mods.len())).unwrap_or(3);
             item.suffix_count = item.suffix_count.saturating_sub(removed);
@@ -1198,22 +1245,67 @@ fn fill_remaining_offensive_suffixes(
     };
     let offensive_pool: &[(StatId, ModType, f32, ModFlags)] = match niche.offense {
         OffenseAxis::HitCrit => &[
-            (StatId::Speed, ModType::Inc, 14.0 * scale, ModFlags::Attack),
-            (StatId::CritChance, ModType::Inc, 28.0 * scale, ModFlags::empty()),
-            (StatId::CritMultiplier, ModType::Base, 24.0 * scale, ModFlags::empty()),
-            (StatId::Accuracy, ModType::Base, 220.0 * scale, ModFlags::empty()),
+            (
+                StatId::CritChance,
+                ModType::Inc,
+                36.0 * scale,
+                ModFlags::empty(),
+            ),
+            (
+                StatId::CritMultiplier,
+                ModType::Base,
+                34.0 * scale,
+                ModFlags::empty(),
+            ),
+            (StatId::Speed, ModType::Inc, 9.0 * scale, ModFlags::Attack),
+            (
+                StatId::Accuracy,
+                ModType::Base,
+                350.0 * scale,
+                ModFlags::empty(),
+            ),
         ],
         OffenseAxis::Poison => &[
-            (StatId::Speed, ModType::Inc, 14.0 * scale, ModFlags::Attack),
-            (StatId::PoisonChance, ModType::Base, 18.0 * scale, ModFlags::empty()),
-            (StatId::CritMultiplier, ModType::Base, 22.0 * scale, ModFlags::empty()),
-            (StatId::ChaosDamage, ModType::Inc, 28.0 * scale, ModFlags::empty()),
+            (
+                StatId::PoisonChance,
+                ModType::Base,
+                22.0 * scale,
+                ModFlags::empty(),
+            ),
+            (
+                StatId::ChaosDamage,
+                ModType::Inc,
+                35.0 * scale,
+                ModFlags::empty(),
+            ),
+            (StatId::Speed, ModType::Inc, 9.0 * scale, ModFlags::Attack),
+            (
+                StatId::CritMultiplier,
+                ModType::Base,
+                26.0 * scale,
+                ModFlags::empty(),
+            ),
         ],
         OffenseAxis::Trap => &[
-            (StatId::Speed, ModType::Inc, 14.0 * scale, ModFlags::empty()),
-            (StatId::CritChance, ModType::Inc, 25.0 * scale, ModFlags::empty()),
-            (StatId::CritMultiplier, ModType::Base, 22.0 * scale, ModFlags::empty()),
-            (StatId::ManaRegen, ModType::Inc, 35.0 * scale, ModFlags::empty()),
+            (
+                StatId::CritChance,
+                ModType::Inc,
+                34.0 * scale,
+                ModFlags::empty(),
+            ),
+            (
+                StatId::CritMultiplier,
+                ModType::Base,
+                30.0 * scale,
+                ModFlags::empty(),
+            ),
+            (StatId::Speed, ModType::Inc, 9.0 * scale, ModFlags::Attack),
+            (
+                StatId::ManaRegen,
+                ModType::Inc,
+                40.0 * scale,
+                ModFlags::empty(),
+            ),
         ],
     };
 
@@ -1225,29 +1317,39 @@ fn fill_remaining_offensive_suffixes(
         ItemSlot::Helmet,
     ];
 
-    for (idx, slot) in SLOTS.into_iter().enumerate() {
+    for (slot_idx, slot) in SLOTS.into_iter().enumerate() {
         let Some(item) = slot_mut(equipment, slot).as_mut() else {
             continue;
         };
-        if item.is_unique || item.suffix_count >= 3 {
+        if item.is_unique {
             continue;
         }
-        let (stat, mtype, val, flags) = offensive_pool[idx % offensive_pool.len()];
-        if !item
-            .global_mods
-            .iter()
-            .any(|m| m.stat == stat.as_u16() && m.mod_type == mtype)
-        {
-            item.global_mods.push(CompiledMod {
-                stat: stat.as_u16(),
-                mod_type: mtype,
-                value: val.round().max(1.0),
-                flags: flags.bits(),
-                keyword_flags: 0,
-                tag_offset: 0,
-                tag_len: 0,
-            });
-            item.suffix_count += 1;
+        for offset in 0..offensive_pool.len() {
+            if item.suffix_count >= 3 {
+                break;
+            }
+            let (stat, mtype, val, flags) =
+                offensive_pool[(slot_idx + offset) % offensive_pool.len()];
+            // Attack Speed filler is only placed on Rings (Gloves already carries T1 Attack Speed).
+            if stat == StatId::Speed && !matches!(slot, ItemSlot::Ring1 | ItemSlot::Ring2) {
+                continue;
+            }
+            if !item
+                .global_mods
+                .iter()
+                .any(|m| m.stat == stat.as_u16() && m.mod_type == mtype)
+            {
+                item.global_mods.push(CompiledMod {
+                    stat: stat.as_u16(),
+                    mod_type: mtype,
+                    value: val.round().max(1.0),
+                    flags: flags.bits(),
+                    keyword_flags: 0,
+                    tag_offset: 0,
+                    tag_len: 0,
+                });
+                item.suffix_count += 1;
+            }
         }
     }
 }
@@ -1273,6 +1375,7 @@ fn optimize_supports_sweep(
         budget.stage.gem_level(),
         budget.stage.level(),
     );
+    let gem_quality = stage_gem_quality(budget.stage);
 
     let mut evals = 0_u64;
     let mut ranked: Vec<(f64, String, bool)> = Vec::new();
@@ -1290,7 +1393,9 @@ fn optimize_supports_sweep(
             .find(|s| s.id == *sup_id || s.name == *sup_id)
             .is_some_and(|s| s.is_lineage);
         let mut trial_input = candidate.calc_input.clone();
-        trial_input.main_skill.supports = vec![SupportGemInput::new(sup_id, gem_level)];
+        let mut sup = SupportGemInput::new(sup_id, gem_level);
+        sup.quality = gem_quality;
+        trial_input.main_skill.supports = vec![sup];
         let calc = engine.evaluate(ir, &trial_input, scratch);
         evals += 1;
         let score = fast_scalar_score_from_calc(&calc, budget);
@@ -1381,7 +1486,11 @@ fn optimize_supports_sweep(
         let mut trial_input = candidate.calc_input.clone();
         trial_input.main_skill.supports = combo
             .iter()
-            .map(|id| SupportGemInput::new(id, gem_level))
+            .map(|id| {
+                let mut sup = SupportGemInput::new(id, gem_level);
+                sup.quality = gem_quality;
+                sup
+            })
             .collect();
         let calc = engine.evaluate(ir, &trial_input, scratch);
         evals += 1;
@@ -1395,7 +1504,11 @@ fn optimize_supports_sweep(
     candidate.support_names = best_supports.clone();
     candidate.calc_input.main_skill.supports = best_supports
         .into_iter()
-        .map(|id| SupportGemInput::new(id, gem_level))
+        .map(|id| {
+            let mut sup = SupportGemInput::new(id, gem_level);
+            sup.quality = gem_quality;
+            sup
+        })
         .collect();
 
     evals
@@ -1462,7 +1575,11 @@ fn find_active_skill<'a>(ir: &'a GameIr, skill_id: &str) -> Option<&'a SkillIr> 
     })
 }
 
-fn clamp_skill_level_for_char(skill: Option<&SkillIr>, target_gem_lvl: u16, char_level: u32) -> u16 {
+fn clamp_skill_level_for_char(
+    skill: Option<&SkillIr>,
+    target_gem_lvl: u16,
+    char_level: u32,
+) -> u16 {
     let Some(skill) = skill else {
         return target_gem_lvl.min(char_level as u16).max(1);
     };
@@ -1479,7 +1596,10 @@ fn clamp_skill_level_for_char(skill: Option<&SkillIr>, target_gem_lvl: u16, char
         .max(1)
 }
 
-fn choose_weapon_types(skill: Option<&SkillIr>, niche: &NicheKey) -> (&'static str, Option<&'static str>) {
+fn choose_weapon_types(
+    skill: Option<&SkillIr>,
+    niche: &NicheKey,
+) -> (&'static str, Option<&'static str>) {
     if let Some(s) = skill {
         if !s.weapon_types.is_empty() && s.weapon_types.iter().all(|w| w == "None") {
             return ("None", None);
@@ -1495,7 +1615,9 @@ fn choose_weapon_types(skill: Option<&SkillIr>, niche: &NicheKey) -> (&'static s
                 _ => {}
             }
         }
-        if s.id.to_ascii_lowercase().contains("arrow") || s.id.to_ascii_lowercase().contains("snipe") {
+        if s.id.to_ascii_lowercase().contains("arrow")
+            || s.id.to_ascii_lowercase().contains("snipe")
+        {
             return ("Bow", Some("Quiver"));
         }
         if s.id.to_ascii_lowercase().contains("whirling") {
@@ -1569,21 +1691,148 @@ fn score_base_for_defense(base: &BaseItemIr, is_weapon: bool, defense: DefenseAx
     def_score + f64::from(base.req_level) * 0.8 + f64::from(base.spirit) * 2.0
 }
 
+fn stage_gem_quality(stage: ProgressionStage) -> u8 {
+    match stage {
+        ProgressionStage::Early => 0,
+        ProgressionStage::Mid => 10,
+        ProgressionStage::Late => 20,
+    }
+}
+
+const fn max_ascendancy_points(stage: ProgressionStage) -> usize {
+    match stage {
+        ProgressionStage::Early => 2,
+        ProgressionStage::Mid => 6,
+        ProgressionStage::Late => 8,
+    }
+}
+
+fn skill_gem_level_tag(
+    skill: Option<&SkillIr>,
+    weapon_type: &str,
+    niche: &NicheKey,
+) -> &'static str {
+    if let Some(s) = skill {
+        if s.tags.iter().any(|t| t.eq_ignore_ascii_case("projectile")) {
+            return "projectile";
+        }
+        if s.tags.iter().any(|t| t.eq_ignore_ascii_case("melee")) {
+            return "melee";
+        }
+        if s.tags.iter().any(|t| t.eq_ignore_ascii_case("spell")) {
+            return "spell";
+        }
+    }
+    match weapon_type {
+        "Bow" | "Crossbow" => "projectile",
+        "Quarterstaff" | "Spear" | "Claw" | "Dagger" => "melee",
+        _ => match niche.offense {
+            OffenseAxis::Poison => "projectile",
+            OffenseAxis::HitCrit | OffenseAxis::Trap => "attack",
+        },
+    }
+}
+
+fn gem_level_bonus_mod(ir: &GameIr, tag_lower: &str, value: f32) -> Option<CompiledMod> {
+    if value <= 0.0 || ir.affixes.is_empty() {
+        return None;
+    }
+    for candidate_tag in [tag_lower, "attack", "all", "skill"] {
+        let needle = format!("GemTag:{candidate_tag}");
+        for aff in &ir.affixes {
+            let start = aff.mod_offset as usize;
+            let end = start.saturating_add(aff.mod_len as usize);
+            for compiled in ir.mods.get(start..end).unwrap_or(&[]) {
+                if compiled.stat_id() == StatId::GemLevelBonus
+                    && compiled.tags(&ir.tags).len() == 1
+                    && compiled.tags(&ir.tags).iter().any(|t| match *t {
+                        Tag::Condition { var_id, neg } => {
+                            !neg && ir
+                                .tag_strings
+                                .get(var_id as usize)
+                                .is_some_and(|s| s.eq_ignore_ascii_case(&needle))
+                        }
+                        _ => false,
+                    })
+                {
+                    let mut m = *compiled;
+                    m.value = value;
+                    return Some(m);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_two_hand_weapon(weapon_type: &str) -> bool {
+    matches!(
+        weapon_type.to_ascii_lowercase().as_str(),
+        "quarterstaff"
+            | "staff"
+            | "warstaff"
+            | "crossbow"
+            | "two hand sword"
+            | "two hand axe"
+            | "two hand mace"
+            | "talisman"
+    )
+}
+
+fn iron_runes_for_weapon(ir: &GameIr, weapon_type: &str, stage: ProgressionStage) -> Vec<String> {
+    let count = match stage {
+        ProgressionStage::Early => 0,
+        ProgressionStage::Mid | ProgressionStage::Late => {
+            if is_two_hand_weapon(weapon_type) || weapon_type.eq_ignore_ascii_case("bow") {
+                2
+            } else {
+                1
+            }
+        }
+    };
+    if count == 0 || weapon_type == "None" {
+        return Vec::new();
+    }
+    if let Some(iron) = ir.runes.iter().find(|r| {
+        r.name.eq_ignore_ascii_case("Iron Rune")
+            && (r.slot_type.eq_ignore_ascii_case("Weapon")
+                || r.slot_type.eq_ignore_ascii_case("Martial Weapon")
+                || r.slot_type.eq_ignore_ascii_case("All"))
+            && r.mod_len > 0
+    }) {
+        return vec![iron.name.clone(); count];
+    }
+    ir.runes
+        .iter()
+        .filter(|r| {
+            r.slot_type.eq_ignore_ascii_case("Weapon")
+                || r.slot_type.eq_ignore_ascii_case("Martial Weapon")
+                || r.slot_type.eq_ignore_ascii_case("All")
+        })
+        .filter(|r| r.mod_len > 0)
+        .take(count)
+        .map(|r| r.name.clone())
+        .collect()
+}
+
 fn stage_scale(stage: ProgressionStage) -> f32 {
     match stage {
         ProgressionStage::Early => 0.35,
-        ProgressionStage::Mid => 0.90,
-        ProgressionStage::Late => 1.35,
+        ProgressionStage::Mid => 0.80,
+        ProgressionStage::Late => 1.0,
     }
 }
 
 fn build_weapon_item(
+    ir: &GameIr,
     base: Option<&BaseItemIr>,
     weapon_type: &str,
+    skill_tag: &str,
     niche: &NicheKey,
     budget: &StageBudget,
 ) -> ParsedItem {
-    let scale = stage_scale(budget.stage);
+    let stage = budget.stage;
+    let is_2h = is_two_hand_weapon(weapon_type);
     let mut item = match base {
         Some(b) => {
             let mut p = ParsedItem::new(&b.name);
@@ -1616,40 +1865,86 @@ fn build_weapon_item(
         }
     };
 
-    item.quality = if budget.stage == ProgressionStage::Early { 0 } else { 20 };
+    let (flat_min, flat_max, ipd, hybrid_ipd, hybrid_acc, base_crit, atk_spd, plus_lvl) =
+        match stage {
+            ProgressionStage::Early => (8.0, 15.0, 52.0, 20.0, 45.0, 1.2, 10.0, 1.0),
+            ProgressionStage::Mid => (
+                if is_2h { 30.0 } else { 22.0 },
+                if is_2h { 52.0 } else { 38.0 },
+                125.0,
+                50.0,
+                120.0,
+                2.8,
+                18.0,
+                3.0,
+            ),
+            ProgressionStage::Late => (
+                if is_2h { 48.0 } else { 35.0 },
+                if is_2h { 82.0 } else { 60.0 },
+                175.0,
+                75.0,
+                185.0,
+                4.5,
+                25.0,
+                if is_2h && skill_tag == "melee" {
+                    5.0
+                } else {
+                    4.0
+                },
+            ),
+        };
+
+    item.quality = stage_gem_quality(stage);
+    item.runes = iron_runes_for_weapon(ir, weapon_type, stage)
+        .into_iter()
+        .map(RuneSocket::new)
+        .collect();
     item.prefix_count = 3;
-    item.suffix_count = 2;
     item.local_mods = vec![
-        cmod(StatId::PhysicalDamage, ModType::Inc, (145.0 * scale).round()),
-        cmod(StatId::PhysicalMin, ModType::Base, (26.0 * scale).round()),
-        cmod(StatId::PhysicalMax, ModType::Base, (52.0 * scale).round()),
-        cmod(StatId::Speed, ModType::Inc, (22.0 * scale).round()),
+        cmod(StatId::PhysicalMin, ModType::Base, flat_min),
+        cmod(StatId::PhysicalMax, ModType::Base, flat_max),
+        cmod(StatId::PhysicalDamage, ModType::Inc, ipd),
+        cmod(StatId::PhysicalDamage, ModType::Inc, hybrid_ipd),
+        cmod(StatId::CritChance, ModType::Base, base_crit),
+        cmod_flags(StatId::Speed, ModType::Inc, atk_spd, ModFlags::Attack),
     ];
-    item.global_mods = match niche.offense {
-        OffenseAxis::HitCrit => vec![
-            cmod(StatId::CritChance, ModType::Inc, (32.0 * scale).round()),
-            cmod(StatId::CritMultiplier, ModType::Base, (32.0 * scale).round()),
-        ],
-        OffenseAxis::Poison => vec![
-            cmod(StatId::ChaosMin, ModType::Base, (16.0 * scale).round()),
-            cmod(StatId::ChaosMax, ModType::Base, (34.0 * scale).round()),
-            cmod(StatId::PoisonChance, ModType::Base, 25.0),
-        ],
-        OffenseAxis::Trap => vec![
-            cmod(StatId::CritChance, ModType::Inc, (28.0 * scale).round()),
-            cmod(StatId::ChaosDamage, ModType::Inc, (38.0 * scale).round()),
-        ],
-    };
+
+    let mut global_mods = vec![cmod(StatId::Accuracy, ModType::Base, hybrid_acc)];
+    let mut suffix_count = 2_u8;
+    if let Some(lvl_mod) = gem_level_bonus_mod(ir, skill_tag, plus_lvl) {
+        global_mods.push(lvl_mod);
+        suffix_count = 3;
+    } else if niche.offense == OffenseAxis::HitCrit {
+        global_mods.push(cmod(
+            StatId::CritMultiplier,
+            ModType::Base,
+            match stage {
+                ProgressionStage::Early => 11.0,
+                ProgressionStage::Mid => 18.0,
+                ProgressionStage::Late => 25.0,
+            },
+        ));
+        suffix_count = 3;
+    }
+    if niche.offense == OffenseAxis::Poison {
+        // Poison preset keeps Chaos/Poison synergy available via weapon_presets.
+        item.global_mods = global_mods;
+    } else {
+        item.global_mods = global_mods;
+    }
+    item.suffix_count = suffix_count;
     item
 }
 
 fn build_offhand_item(
+    ir: &GameIr,
     base: Option<&BaseItemIr>,
     off_type: &str,
     niche: &NicheKey,
     budget: &StageBudget,
 ) -> ParsedItem {
-    let scale = stage_scale(budget.stage);
+    let stage = budget.stage;
+    let scale = stage_scale(stage);
     let mut item = match base {
         Some(b) => {
             let mut p = ParsedItem::new(&b.name);
@@ -1675,36 +1970,89 @@ fn build_offhand_item(
             p
         }
     };
-    item.prefix_count = 2;
-    item.suffix_count = 2;
     if off_type == "Quiver" {
-        item.global_mods = vec![
-            cmod(StatId::PhysicalMin, ModType::Base, (14.0 * scale).round()),
-            cmod(StatId::PhysicalMax, ModType::Base, (28.0 * scale).round()),
-            cmod(StatId::Speed, ModType::Inc, (12.0 * scale).round()),
-            cmod(StatId::CritChance, ModType::Inc, (26.0 * scale).round()),
-        ];
+        let (phys_lo, phys_hi, bow_inc, atk_spd, crit_inc, crit_multi, proj_lvl) = match stage {
+            ProgressionStage::Early => (3.0, 7.0, 18.0, 6.0, 14.0, 12.0, 0.0),
+            ProgressionStage::Mid => (11.0, 20.0, 42.0, 11.0, 25.0, 24.0, 1.0),
+            ProgressionStage::Late => (17.0, 30.0, 56.0, 15.0, 36.0, 34.0, 1.0),
+        };
+        let bow_damage = CompiledMod {
+            keyword_flags: KeywordFlags::Bow.bits(),
+            ..cmod(StatId::Damage, ModType::Inc, bow_inc)
+        };
+        let mut globals = match niche.offense {
+            OffenseAxis::Poison => vec![
+                cmod(StatId::PhysicalMin, ModType::Base, phys_lo),
+                cmod(StatId::PhysicalMax, ModType::Base, phys_hi),
+                bow_damage,
+                cmod(
+                    StatId::ChaosMin,
+                    ModType::Base,
+                    (12.0 * scale).round().max(2.0),
+                ),
+                cmod(
+                    StatId::ChaosMax,
+                    ModType::Base,
+                    (26.0 * scale).round().max(5.0),
+                ),
+                cmod_flags(StatId::Speed, ModType::Inc, atk_spd, ModFlags::Attack),
+            ],
+            _ => vec![
+                cmod(StatId::PhysicalMin, ModType::Base, phys_lo),
+                cmod(StatId::PhysicalMax, ModType::Base, phys_hi),
+                bow_damage,
+                if niche.defense == DefenseAxis::Ci {
+                    cmod(StatId::Accuracy, ModType::Base, (450.0 * scale).round())
+                } else {
+                    cmod(
+                        StatId::Life,
+                        ModType::Base,
+                        (85.0 * scale).round().max(20.0),
+                    )
+                },
+                cmod_flags(StatId::Speed, ModType::Inc, atk_spd, ModFlags::Attack),
+                cmod(StatId::CritChance, ModType::Inc, crit_inc),
+            ],
+        };
+        let mut suf = 2_u8;
+        if let Some(lvl_mod) = gem_level_bonus_mod(ir, "projectile", proj_lvl) {
+            globals.push(lvl_mod);
+            suf = 3;
+        } else if niche.offense != OffenseAxis::Poison {
+            globals.push(cmod(StatId::CritMultiplier, ModType::Inc, crit_multi));
+            suf = 3;
+        }
+        item.prefix_count = 3;
+        item.suffix_count = suf;
+        item.global_mods = globals;
     } else {
+        item.quality = stage_gem_quality(stage);
+        item.prefix_count = 3;
+        item.suffix_count = 1;
         item.local_mods = vec![
-            cmod(StatId::Evasion, ModType::Inc, (75.0 * scale).round()),
+            cmod(StatId::Evasion, ModType::Base, (90.0 * scale).round()),
+            cmod(StatId::Evasion, ModType::Inc, (95.0 * scale).round()),
             cmod(StatId::BlockChance, ModType::Base, 8.0),
         ];
         item.global_mods = vec![match niche.defense {
-            DefenseAxis::Ci => cmod(StatId::EnergyShield, ModType::Base, (55.0 * scale).round()),
-            _ => cmod(StatId::Life, ModType::Base, (70.0 * scale).round()),
+            DefenseAxis::Ci => cmod(StatId::EnergyShield, ModType::Base, (65.0 * scale).round()),
+            _ => cmod(StatId::Life, ModType::Base, (85.0 * scale).round()),
         }];
     }
     item
 }
 
 fn build_armour_item(
+    ir: &GameIr,
     base: Option<&BaseItemIr>,
     slot_type: &str,
+    skill_tag: &str,
     niche: &NicheKey,
     budget: &StageBudget,
     mult: u16,
 ) -> ParsedItem {
-    let scale = stage_scale(budget.stage);
+    let stage = budget.stage;
+    let scale = stage_scale(stage);
     let m = f32::from(mult);
     let mut item = match base {
         Some(b) => {
@@ -1737,64 +2085,176 @@ fn build_armour_item(
         }
     };
 
-    item.quality = if budget.stage == ProgressionStage::Early { 0 } else { 20 };
+    item.quality = stage_gem_quality(stage);
     item.prefix_count = 3;
     item.suffix_count = 0;
 
+    let is_body = slot_type == "Body Armour";
+    let is_gloves = slot_type == "Gloves";
+    let is_boots = slot_type == "Boots";
+
     match niche.defense {
         DefenseAxis::Ci => {
+            let flat_es = if is_body {
+                (145.0 * scale).round()
+            } else if is_gloves {
+                (55.0 * scale).round()
+            } else {
+                (75.0 * scale).round()
+            };
+            let inc_es = if is_body || slot_type == "Helmet" {
+                (105.0 * scale).round()
+            } else {
+                (95.0 * scale).round()
+            };
             item.local_mods = vec![
-                cmod(StatId::EnergyShield, ModType::Base, (115.0 * m * scale).round()),
-                cmod(StatId::EnergyShield, ModType::Inc, (125.0 * scale).round()),
+                cmod(StatId::EnergyShield, ModType::Base, flat_es),
+                cmod(StatId::EnergyShield, ModType::Inc, inc_es),
             ];
-            item.global_mods = vec![
-                cmod(StatId::Mana, ModType::Base, (60.0 * scale).round()),
-                cmod(StatId::EnergyShield, ModType::Inc, (22.0 * scale).round()),
-            ];
+            if !is_body && !is_gloves && !is_boots {
+                item.global_mods
+                    .push(cmod(StatId::Mana, ModType::Base, (65.0 * scale).round()));
+            }
         }
         DefenseAxis::EvasionEs => {
+            let flat_ev = if is_body {
+                (150.0 * scale).round()
+            } else {
+                (95.0 * scale).round()
+            };
+            let flat_es = if is_body {
+                (75.0 * scale).round()
+            } else {
+                (45.0 * scale).round()
+            };
+            let inc_def = (95.0 * scale).round();
             item.local_mods = vec![
-                cmod(StatId::Evasion, ModType::Base, (165.0 * m * scale).round()),
-                cmod(StatId::EnergyShield, ModType::Base, (85.0 * m * scale).round()),
-                cmod(StatId::Evasion, ModType::Inc, (95.0 * scale).round()),
-                cmod(StatId::EnergyShield, ModType::Inc, (95.0 * scale).round()),
+                cmod(StatId::Evasion, ModType::Base, flat_ev),
+                cmod(StatId::EnergyShield, ModType::Base, flat_es),
+                cmod(StatId::Evasion, ModType::Inc, inc_def),
+                cmod(StatId::EnergyShield, ModType::Inc, inc_def),
             ];
-            item.global_mods = vec![
-                cmod(StatId::Life, ModType::Base, (85.0 * m * scale).round()),
-                cmod(StatId::Life, ModType::Inc, if slot_type == "Body Armour" { (8.0 * scale).round() } else { 0.0 }),
-            ];
+            if !(is_gloves || is_body && stage != ProgressionStage::Early) {
+                item.global_mods
+                    .push(cmod(StatId::Life, ModType::Base, (95.0 * scale).round()));
+            } else if is_body {
+                item.global_mods
+                    .push(cmod(StatId::Life, ModType::Base, (110.0 * scale).round()));
+            }
         }
         DefenseAxis::LifeEvasion => {
+            let flat_ar = if is_body {
+                (170.0 * scale).round()
+            } else {
+                (105.0 * scale).round()
+            };
+            let flat_ev = if is_body {
+                (170.0 * scale).round()
+            } else {
+                (105.0 * scale).round()
+            };
+            let inc_def = (95.0 * scale).round();
             item.local_mods = vec![
-                cmod(StatId::Armour, ModType::Base, (175.0 * m * scale).round()),
-                cmod(StatId::Evasion, ModType::Base, (190.0 * m * scale).round()),
-                cmod(StatId::Armour, ModType::Inc, (90.0 * scale).round()),
-                cmod(StatId::Evasion, ModType::Inc, (90.0 * scale).round()),
+                cmod(StatId::Armour, ModType::Base, flat_ar),
+                cmod(StatId::Evasion, ModType::Base, flat_ev),
+                cmod(StatId::Armour, ModType::Inc, inc_def),
+                cmod(StatId::Evasion, ModType::Inc, inc_def),
             ];
-            item.global_mods = vec![
-                cmod(StatId::Life, ModType::Base, (105.0 * m * scale).round()),
-                cmod(StatId::Life, ModType::Inc, if slot_type == "Body Armour" { (10.0 * scale).round() } else { 0.0 }),
-            ];
+            if !is_gloves {
+                item.global_mods.push(cmod(
+                    StatId::Life,
+                    ModType::Base,
+                    (if is_body { 120.0 } else { 95.0 } * scale).round(),
+                ));
+            }
         }
     }
-    if slot_type == "Boots" {
+
+    if is_boots {
+        let ms = match stage {
+            ProgressionStage::Early => 15.0,
+            ProgressionStage::Mid => 25.0,
+            ProgressionStage::Late => 30.0,
+        };
         item.global_mods
-            .push(cmod(StatId::MovementSpeed, ModType::Inc, (25.0 * scale).round().max(10.0)));
+            .push(cmod(StatId::MovementSpeed, ModType::Inc, ms));
     }
-    if slot_type == "Body Armour" && budget.stage != ProgressionStage::Early {
-        item.global_mods.push(cmod(StatId::Spirit, ModType::Base, 30.0));
+
+    if is_body && stage != ProgressionStage::Early {
+        let body_spirit = match stage {
+            ProgressionStage::Early => 0.0,
+            ProgressionStage::Mid => 42.0,
+            ProgressionStage::Late => 58.0,
+        };
+        item.global_mods
+            .push(cmod(StatId::Spirit, ModType::Base, body_spirit));
+    }
+
+    if is_gloves {
+        match niche.offense {
+            OffenseAxis::Poison => {
+                item.global_mods.push(cmod(
+                    StatId::PhysicalMin,
+                    ModType::Base,
+                    (14.0 * scale).round().max(2.0),
+                ));
+                item.global_mods.push(cmod(
+                    StatId::PhysicalMax,
+                    ModType::Base,
+                    (26.0 * scale).round().max(4.0),
+                ));
+            }
+            _ => {
+                item.global_mods.push(cmod(
+                    StatId::PhysicalMin,
+                    ModType::Base,
+                    (15.0 * scale).round().max(2.0),
+                ));
+                item.global_mods.push(cmod(
+                    StatId::PhysicalMax,
+                    ModType::Base,
+                    (28.0 * scale).round().max(4.0),
+                ));
+            }
+        }
+        let glove_ias = match stage {
+            ProgressionStage::Early => 6.0,
+            ProgressionStage::Mid => 11.0,
+            ProgressionStage::Late => 15.0,
+        };
+        item.global_mods.push(cmod_flags(
+            StatId::Speed,
+            ModType::Inc,
+            glove_ias,
+            ModFlags::Attack,
+        ));
+        item.suffix_count += 1;
+        if skill_tag == "melee" && stage != ProgressionStage::Early {
+            let glove_lvl = if stage == ProgressionStage::Late {
+                2.0
+            } else {
+                1.0
+            };
+            if let Some(lvl_mod) = gem_level_bonus_mod(ir, "melee", glove_lvl) {
+                item.global_mods.push(lvl_mod);
+                item.suffix_count += 1;
+            }
+        }
     }
 
     item
 }
 
 fn build_jewellery_item(
+    ir: &GameIr,
     base: Option<&BaseItemIr>,
     slot_type: &str,
+    skill_tag: &str,
     niche: &NicheKey,
     budget: &StageBudget,
 ) -> ParsedItem {
-    let scale = stage_scale(budget.stage);
+    let stage = budget.stage;
+    let scale = stage_scale(stage);
     let mut item = match base {
         Some(b) => {
             let mut p = ParsedItem::new(&b.name);
@@ -1816,132 +2276,512 @@ fn build_jewellery_item(
     item.suffix_count = 0;
 
     let life_or_es = match niche.defense {
-        DefenseAxis::Ci => cmod(StatId::EnergyShield, ModType::Base, (65.0 * scale).round()),
-        _ => cmod(StatId::Life, ModType::Base, (85.0 * scale).round()),
+        DefenseAxis::Ci => cmod(StatId::EnergyShield, ModType::Base, (70.0 * scale).round()),
+        _ => cmod(StatId::Life, ModType::Base, (95.0 * scale).round()),
     };
-    let dmg_prefix = match niche.offense {
-        OffenseAxis::Poison => vec![
-            cmod(StatId::ChaosMin, ModType::Base, (14.0 * scale).round()),
-            cmod(StatId::ChaosMax, ModType::Base, (30.0 * scale).round()),
-        ],
-        _ => vec![
-            cmod(StatId::PhysicalMin, ModType::Base, (16.0 * scale).round()),
-            cmod(StatId::PhysicalMax, ModType::Base, (34.0 * scale).round()),
-        ],
-    };
-
     item.global_mods.push(life_or_es);
-    item.global_mods.extend(dmg_prefix);
-    item.global_mods
-        .push(cmod(StatId::Mana, ModType::Base, (65.0 * scale).round()));
-    item.global_mods
-        .push(cmod(StatId::ManaRegen, ModType::Inc, (55.0 * scale).round()));
-    if slot_type == "Amulet" && budget.stage != ProgressionStage::Early {
-        item.global_mods.push(cmod(StatId::Spirit, ModType::Base, 35.0));
-        if niche.defense == DefenseAxis::Ci {
+
+    if slot_type == "Amulet" {
+        if stage != ProgressionStage::Early {
+            let ammy_spirit = match stage {
+                ProgressionStage::Early => 0.0,
+                ProgressionStage::Mid => 35.0,
+                ProgressionStage::Late => 48.0,
+            };
             item.global_mods
-                .push(cmod(StatId::EnergyShield, ModType::Inc, (25.0 * scale).round()));
+                .push(cmod(StatId::Spirit, ModType::Base, ammy_spirit));
+            if niche.defense == DefenseAxis::Ci {
+                item.global_mods.push(cmod(
+                    StatId::EnergyShield,
+                    ModType::Inc,
+                    (25.0 * scale).round(),
+                ));
+            } else {
+                item.global_mods
+                    .push(cmod(StatId::Life, ModType::Inc, (10.0 * scale).round()));
+            }
+            let ammy_lvl = match stage {
+                ProgressionStage::Early => 0.0,
+                ProgressionStage::Mid => 2.0,
+                ProgressionStage::Late => 3.0,
+            };
+            if let Some(lvl_mod) = gem_level_bonus_mod(ir, skill_tag, ammy_lvl) {
+                item.global_mods.push(lvl_mod);
+                item.suffix_count += 1;
+            }
+            if niche.offense == OffenseAxis::HitCrit {
+                let ammy_crit_multi = match stage {
+                    ProgressionStage::Early => 0.0,
+                    ProgressionStage::Mid => 24.0,
+                    ProgressionStage::Late => 38.0,
+                };
+                item.global_mods
+                    .push(cmod(StatId::CritMultiplier, ModType::Inc, ammy_crit_multi));
+                item.suffix_count += 1;
+            }
         } else {
             item.global_mods
-                .push(cmod(StatId::Life, ModType::Inc, (10.0 * scale).round()));
+                .push(cmod(StatId::Mana, ModType::Base, (45.0 * scale).round()));
         }
+    } else {
+        let dmg_prefix = match niche.offense {
+            OffenseAxis::Poison => vec![
+                cmod(
+                    StatId::PhysicalMin,
+                    ModType::Base,
+                    (14.0 * scale).round().max(2.0),
+                ),
+                cmod(
+                    StatId::PhysicalMax,
+                    ModType::Base,
+                    (26.0 * scale).round().max(4.0),
+                ),
+                cmod(
+                    StatId::ChaosMin,
+                    ModType::Base,
+                    (12.0 * scale).round().max(2.0),
+                ),
+                cmod(
+                    StatId::ChaosMax,
+                    ModType::Base,
+                    (24.0 * scale).round().max(4.0),
+                ),
+            ],
+            _ => vec![
+                cmod(
+                    StatId::PhysicalMin,
+                    ModType::Base,
+                    (16.0 * scale).round().max(2.0),
+                ),
+                cmod(
+                    StatId::PhysicalMax,
+                    ModType::Base,
+                    (30.0 * scale).round().max(4.0),
+                ),
+            ],
+        };
+        item.global_mods.extend(dmg_prefix);
+        item.global_mods
+            .push(cmod(StatId::Mana, ModType::Base, (65.0 * scale).round()));
     }
     item
 }
 
+#[allow(clippy::type_complexity)]
 fn build_weapon_presets(
     ir: &GameIr,
+    weapon_type: &str,
+    skill_tag: &str,
     niche: &NicheKey,
     budget: &StageBudget,
-    pruned: &PrunedSearchSpace,
-) -> Vec<(Vec<CompiledMod>, Vec<CompiledMod>, Vec<String>)> {
-    let scale = stage_scale(budget.stage);
+) -> Vec<(Vec<CompiledMod>, Vec<CompiledMod>, Vec<String>, u8)> {
+    let stage = budget.stage;
+    let is_2h = is_two_hand_weapon(weapon_type);
+    let runes = iron_runes_for_weapon(ir, weapon_type, stage);
 
-    // Pick legal weapon runes from IR (up to 2).
-    let runes: Vec<String> = ir
-        .runes
-        .iter()
-        .filter(|r| {
-            r.slot_type.eq_ignore_ascii_case("Weapon")
-                || r.slot_type.eq_ignore_ascii_case("Martial Weapon")
-                || r.slot_type.eq_ignore_ascii_case("All")
-        })
-        .filter(|r| r.mod_len > 0)
-        .take(2)
-        .map(|r| r.name.clone())
-        .collect();
+    let (
+        phys_lo,
+        phys_hi,
+        ipd,
+        hybrid_ipd,
+        hybrid_acc,
+        ele_lo,
+        ele_hi,
+        chaos_lo,
+        chaos_hi,
+        base_crit,
+        atk_spd,
+        crit_multi,
+        plus_lvl,
+    ) = match stage {
+        ProgressionStage::Early => (
+            8.0, 15.0, 52.0, 20.0, 45.0, 4.0, 42.0, 5.0, 12.0, 1.2, 10.0, 11.0, 1.0,
+        ),
+        ProgressionStage::Mid => (
+            if is_2h { 30.0 } else { 22.0 },
+            if is_2h { 52.0 } else { 38.0 },
+            125.0,
+            50.0,
+            120.0,
+            8.0,
+            145.0,
+            16.0,
+            34.0,
+            2.8,
+            18.0,
+            18.0,
+            3.0,
+        ),
+        ProgressionStage::Late => (
+            if is_2h { 48.0 } else { 35.0 },
+            if is_2h { 82.0 } else { 60.0 },
+            175.0,
+            75.0,
+            185.0,
+            15.0,
+            260.0,
+            26.0,
+            56.0,
+            4.5,
+            25.0,
+            25.0,
+            if is_2h && skill_tag == "melee" {
+                5.0
+            } else {
+                4.0
+            },
+        ),
+    };
 
-    // Also pull top weapon offensive affix from `pruned.candidate_affix_indices` if available.
-    let best_ir_affix: Option<&AffixIr> = pruned
-        .candidate_affix_indices
-        .iter()
-        .filter_map(|&idx| ir.affixes.get(idx))
-        .filter(|a| a.affix_type == "Prefix" && u32::from(a.level) <= budget.max_affix_ilvl)
-        .max_by_key(|a| a.level);
+    let lvl_mod = gem_level_bonus_mod(ir, skill_tag, plus_lvl);
+
+    // Preset 1: Pure Phys + Hybrid IPD/Acc + Local Base Crit + Attack Speed + (+4/+5) Levels + Iron Rune x 2
+    let mut p1_global = vec![cmod(StatId::Accuracy, ModType::Base, hybrid_acc)];
+    let p1_suf = if let Some(m) = lvl_mod {
+        p1_global.push(m);
+        3
+    } else {
+        p1_global.push(cmod(StatId::CritMultiplier, ModType::Base, crit_multi));
+        3
+    };
+
+    // Preset 2: Pure Phys + Hybrid IPD/Acc + Local Base Crit + Attack Speed + Crit Damage Bonus + Iron Rune x 2
+    let p2_global = vec![
+        cmod(StatId::Accuracy, ModType::Base, hybrid_acc),
+        cmod(StatId::CritMultiplier, ModType::Base, crit_multi),
+    ];
+
+    // Preset 3: Flat Lightning + Phys/IPD + Local Base Crit + Attack Speed + (+4/+5) Levels + Iron Rune x 2
+    let mut p3_global = Vec::new();
+    let p3_suf = if let Some(m) = lvl_mod {
+        p3_global.push(m);
+        3
+    } else {
+        p3_global.push(cmod(StatId::CritMultiplier, ModType::Base, crit_multi));
+        3
+    };
+
+    // Preset 4: Chaos / Poison scaling + Phys + Attack Speed + (+4/+5) Levels + Iron Rune x 2
+    let mut p4_global = vec![
+        cmod(StatId::Accuracy, ModType::Base, hybrid_acc),
+        cmod(StatId::PoisonChance, ModType::Base, 30.0),
+    ];
+    let p4_suf = if let Some(m) = lvl_mod {
+        p4_global.push(m);
+        3
+    } else {
+        2
+    };
 
     let mut presets = vec![
-        // Preset 1: High Physical + Speed + Crit
         (
             vec![
-                cmod(StatId::PhysicalDamage, ModType::Inc, (160.0 * scale).round()),
-                cmod(StatId::PhysicalMin, ModType::Base, (32.0 * scale).round()),
-                cmod(StatId::PhysicalMax, ModType::Base, (62.0 * scale).round()),
-                cmod(StatId::Speed, ModType::Inc, (25.0 * scale).round()),
+                cmod(StatId::PhysicalMin, ModType::Base, phys_lo),
+                cmod(StatId::PhysicalMax, ModType::Base, phys_hi),
+                cmod(StatId::PhysicalDamage, ModType::Inc, ipd),
+                cmod(StatId::PhysicalDamage, ModType::Inc, hybrid_ipd),
+                cmod(StatId::CritChance, ModType::Base, base_crit),
+                cmod_flags(StatId::Speed, ModType::Inc, atk_spd, ModFlags::Attack),
             ],
-            vec![
-                cmod(StatId::CritChance, ModType::Inc, (38.0 * scale).round()),
-                cmod(StatId::CritMultiplier, ModType::Base, (36.0 * scale).round()),
-            ],
+            p1_global,
             runes.clone(),
+            p1_suf,
         ),
-        // Preset 2: Flat Elemental + Crit/Speed
         (
             vec![
-                cmod(StatId::PhysicalDamage, ModType::Inc, (130.0 * scale).round()),
-                cmod(StatId::LightningMin, ModType::Base, (14.0 * scale).round()),
-                cmod(StatId::LightningMax, ModType::Base, (95.0 * scale).round()),
-                cmod(StatId::Speed, ModType::Inc, (26.0 * scale).round()),
+                cmod(StatId::PhysicalMin, ModType::Base, phys_lo),
+                cmod(StatId::PhysicalMax, ModType::Base, phys_hi),
+                cmod(StatId::PhysicalDamage, ModType::Inc, ipd),
+                cmod(StatId::PhysicalDamage, ModType::Inc, hybrid_ipd),
+                cmod(StatId::CritChance, ModType::Base, base_crit),
+                cmod_flags(StatId::Speed, ModType::Inc, atk_spd, ModFlags::Attack),
             ],
-            vec![
-                cmod(StatId::CritChance, ModType::Inc, (35.0 * scale).round()),
-                cmod(StatId::Accuracy, ModType::Base, (260.0 * scale).round()),
-            ],
+            p2_global,
             runes.clone(),
+            3,
         ),
-        // Preset 3: Chaos / Poison / Trap scaling
         (
             vec![
-                cmod(StatId::PhysicalDamage, ModType::Inc, (140.0 * scale).round()),
-                cmod(StatId::ChaosMin, ModType::Base, (24.0 * scale).round()),
-                cmod(StatId::ChaosMax, ModType::Base, (52.0 * scale).round()),
-                cmod(StatId::Speed, ModType::Inc, (22.0 * scale).round()),
+                cmod(StatId::PhysicalMin, ModType::Base, phys_lo),
+                cmod(StatId::PhysicalMax, ModType::Base, phys_hi),
+                cmod(StatId::PhysicalDamage, ModType::Inc, ipd),
+                cmod(StatId::LightningMin, ModType::Base, ele_lo),
+                cmod(StatId::LightningMax, ModType::Base, ele_hi),
+                cmod(StatId::CritChance, ModType::Base, base_crit),
+                cmod_flags(StatId::Speed, ModType::Inc, atk_spd, ModFlags::Attack),
             ],
+            p3_global,
+            runes.clone(),
+            p3_suf,
+        ),
+        (
             vec![
-                cmod(StatId::PoisonChance, ModType::Base, 30.0),
-                cmod(StatId::ChaosDamage, ModType::Inc, (42.0 * scale).round()),
+                cmod(StatId::PhysicalMin, ModType::Base, phys_lo),
+                cmod(StatId::PhysicalMax, ModType::Base, phys_hi),
+                cmod(StatId::PhysicalDamage, ModType::Inc, ipd),
+                cmod(StatId::ChaosMin, ModType::Base, chaos_lo),
+                cmod(StatId::ChaosMax, ModType::Base, chaos_hi),
+                cmod_flags(StatId::Speed, ModType::Inc, atk_spd, ModFlags::Attack),
             ],
+            p4_global,
             runes,
+            p4_suf,
         ),
     ];
 
-    if let Some(affix) = best_ir_affix {
-        let start = affix.mod_offset as usize;
-        let end = start.saturating_add(affix.mod_len as usize);
-        if let Some(slice) = ir.mods.get(start..end)
-            && let Some(first) = presets.first_mut()
-        {
-            for m in slice {
-                if first.1.len() < 4 {
-                    first.1.push(*m);
-                }
-            }
+    if niche.offense == OffenseAxis::Poison {
+        presets.swap(0, 3);
+    }
+    presets
+}
+
+fn skill_compatible_with_weapon(skill: &SkillIr, weapon: Option<&ParsedItem>) -> bool {
+    if skill.weapon_types.is_empty() {
+        return true;
+    }
+    match weapon {
+        Some(w) => {
+            let wt = w.item_type.as_str();
+            skill.weapon_types.iter().any(|allowed| {
+                allowed.eq_ignore_ascii_case(wt)
+                    || (wt.eq_ignore_ascii_case("Quarterstaff")
+                        && (allowed.eq_ignore_ascii_case("Staff")
+                            || allowed.eq_ignore_ascii_case("Warstaff")))
+            })
+        }
+        None => skill
+            .weapon_types
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case("None")),
+    }
+}
+
+fn make_aux_skill_input(
+    ir: &GameIr,
+    skill_id: &str,
+    stage: ProgressionStage,
+) -> Option<ActiveSkillInput> {
+    let skill = find_active_skill(ir, skill_id)?;
+    let lvl = clamp_skill_level_for_char(Some(skill), stage.gem_level(), stage.level());
+    let mut input = ActiveSkillInput::new(&skill.id, lvl);
+    input.quality = stage_gem_quality(stage);
+    Some(input)
+}
+
+fn sync_earned_conditions(ir: &GameIr, candidate: &mut CandidateBuild) {
+    let has_aux = |id: &str| {
+        candidate
+            .calc_input
+            .auxiliary_skills
+            .iter()
+            .any(|s| s.skill_id == id)
+    };
+    let has_resonance = candidate
+        .shared_nodes
+        .iter()
+        .chain(&candidate.weapon_set1_nodes)
+        .chain(&candidate.weapon_set2_nodes)
+        .copied()
+        .chain(candidate.disconnected.iter())
+        .any(|nid| {
+            ir.passive_graph
+                .node(nid)
+                .is_some_and(|n| n.name == "Resonance")
+        });
+
+    let frenzy_producer = has_aux("CombatFrenzyPlayer") || has_aux("SnipersMarkPlayer");
+    let power_producer = has_aux("LingeringIllusionPlayer")
+        || has_aux("KillingPalmPlayer")
+        || has_aux("SiphoningStrikePlayer")
+        || has_aux("ProfaneRitualPlayer");
+
+    let ec = &mut candidate.calc_input.earned_conditions;
+    if has_resonance {
+        ec.use_power_charges = frenzy_producer;
+        ec.use_frenzy_charges = false;
+        ec.use_endurance_charges = power_producer;
+    } else {
+        ec.use_frenzy_charges = frenzy_producer;
+        ec.use_power_charges = power_producer;
+        ec.use_endurance_charges = false;
+    }
+    ec.wind_dancer_stacks = if has_aux("WindDancerPlayer") {
+        Some(3)
+    } else {
+        None
+    };
+
+    candidate.auxiliary_skill_names = candidate
+        .calc_input
+        .auxiliary_skills
+        .iter()
+        .map(|s| s.skill_id.clone())
+        .collect();
+    candidate.earned_sources.has_despair = has_aux("DespairPlayer");
+    candidate.earned_sources.has_assassins_mark = has_aux("AssassinsMarkPlayer");
+}
+
+fn optimize_auxiliary_skills(
+    ir: &GameIr,
+    engine: &CalcEngine,
+    budget: &StageBudget,
+    candidate: &mut CandidateBuild,
+    scratch: &mut ScratchEval,
+) -> u64 {
+    let stage = budget.stage;
+    let weapon = candidate.calc_input.items.weapon1.clone();
+    let eligible = |id: &str| -> Option<ActiveSkillInput> {
+        let skill = find_active_skill(ir, id)?;
+        if !skill_compatible_with_weapon(skill, weapon.as_ref()) {
+            return None;
+        }
+        make_aux_skill_input(ir, id, stage)
+    };
+
+    // Start fresh from legally eligible auxiliary skills so every choice is
+    // strictly earned and within current Spirit / Mark / Curse caps.
+    candidate.calc_input.auxiliary_skills.clear();
+    sync_earned_conditions(ir, candidate);
+    let mut evals = 0_u64;
+
+    let base_calc = engine.evaluate(ir, &candidate.calc_input, scratch);
+    evals += 1;
+    let mut best_score = fast_scalar_score_from_calc(&base_calc, budget);
+
+    // 1. Choose best 0-Spirit Mark (at most 1).
+    if let Some(mark) = eligible("SnipersMarkPlayer") {
+        let mut trial = candidate.clone();
+        trial.calc_input.auxiliary_skills.push(mark);
+        sync_earned_conditions(ir, &mut trial);
+        let calc = engine.evaluate(ir, &trial.calc_input, scratch);
+        evals += 1;
+        let score = fast_scalar_score_from_calc(&calc, budget);
+        if calc.spirit_unreserved >= 0.0 && calc.legality.is_legal() && score > best_score {
+            *candidate = trial;
+            best_score = score;
         }
     }
 
-    if niche.offense == OffenseAxis::Poison {
-        presets.swap(0, 2);
+    // 2. Choose best 0-Spirit Curse (at most 1).
+    let curse_candidates: &[&str] = match candidate.niche.offense {
+        OffenseAxis::Poison => &[
+            "DespairPlayer",
+            "VulnerabilityPlayer",
+            "ElementalWeaknessPlayer",
+        ],
+        _ => &[
+            "ElementalWeaknessPlayer",
+            "VulnerabilityPlayer",
+            "DespairPlayer",
+        ],
+    };
+    let mut best_curse: Option<(f64, CandidateBuild)> = None;
+    for &cid in curse_candidates {
+        let Some(curse) = eligible(cid) else {
+            continue;
+        };
+        let mut trial = candidate.clone();
+        trial.calc_input.auxiliary_skills.push(curse);
+        sync_earned_conditions(ir, &mut trial);
+        let calc = engine.evaluate(ir, &trial.calc_input, scratch);
+        evals += 1;
+        let score = fast_scalar_score_from_calc(&calc, budget);
+        if calc.spirit_unreserved >= 0.0
+            && calc.legality.is_legal()
+            && score > best_score
+            && best_curse.as_ref().is_none_or(|(bs, _)| score > *bs)
+        {
+            best_curse = Some((score, trial));
+        }
     }
-    presets
+    if let Some((score, next_cand)) = best_curse {
+        *candidate = next_cand;
+        best_score = score;
+    }
+
+    // 3. Greedily add Spirit-reserving buffs/heralds/charge generators within `spirit_unreserved >= 0.0`.
+    let spirit_bundles: &[&[&str]] = match candidate.niche.offense {
+        OffenseAxis::Poison => &[
+            &["WindDancerPlayer"],
+            &["CombatFrenzyPlayer", "ChargeRegulationPlayer"],
+            &["ChargeRegulationPlayer"],
+            &["HeraldOfPlaguePlayer"],
+            &["GhostDancePlayer"],
+            &["LingeringIllusionPlayer"],
+            &["CombatFrenzyPlayer"],
+        ],
+        _ => &[
+            &["CombatFrenzyPlayer", "ChargeRegulationPlayer"],
+            &["ChargeRegulationPlayer"],
+            &["LingeringIllusionPlayer"],
+            &["WindDancerPlayer"],
+            &["HeraldOfThunderPlayer"],
+            &["HeraldOfIcePlayer"],
+            &["HeraldOfAshPlayer"],
+            &["GhostDancePlayer"],
+            &["CombatFrenzyPlayer"],
+        ],
+    };
+
+    for _ in 0..6 {
+        let cur_calc = engine.evaluate(ir, &candidate.calc_input, scratch);
+        evals += 1;
+        if cur_calc.spirit_unreserved < 25.0 {
+            break;
+        }
+        let mut best_step: Option<(f64, CandidateBuild)> = None;
+        for &bundle in spirit_bundles {
+            let to_add: Vec<ActiveSkillInput> = bundle
+                .iter()
+                .filter(|&&id| {
+                    !candidate
+                        .calc_input
+                        .auxiliary_skills
+                        .iter()
+                        .any(|s| s.skill_id == id)
+                })
+                .filter_map(|&id| eligible(id))
+                .collect();
+            if to_add.len() != bundle.len() || to_add.is_empty() {
+                continue;
+            }
+            let mut trial = candidate.clone();
+            trial.calc_input.auxiliary_skills.extend(to_add);
+            sync_earned_conditions(ir, &mut trial);
+            let calc = engine.evaluate(ir, &trial.calc_input, scratch);
+            evals += 1;
+            if calc.spirit_unreserved < 0.0 || !calc.legality.is_legal() {
+                continue;
+            }
+            let score = fast_scalar_score_from_calc(&calc, budget);
+            let accept_tie = candidate.niche.offense == OffenseAxis::Poison
+                && bundle == ["HeraldOfPlaguePlayer"]
+                && score >= best_score - 1e-6;
+            if (score > best_score || accept_tie)
+                && best_step.as_ref().is_none_or(|(bs, _)| score > *bs)
+            {
+                best_step = Some((score, trial));
+            }
+        }
+        let Some((score, next_cand)) = best_step else {
+            break;
+        };
+        *candidate = next_cand;
+        best_score = score;
+    }
+
+    // Safety guard: never leave negative unreserved Spirit if gear/ascendancy changed.
+    loop {
+        let check = engine.evaluate(ir, &candidate.calc_input, scratch);
+        evals += 1;
+        if check.spirit_unreserved >= 0.0 || candidate.calc_input.auxiliary_skills.is_empty() {
+            break;
+        }
+        candidate.calc_input.auxiliary_skills.pop();
+        sync_earned_conditions(ir, candidate);
+    }
+
+    evals
 }
 
 fn slot_for_unique_type(item_type: &str) -> Option<ItemSlot> {
@@ -2033,11 +2873,15 @@ fn slot_mut(equipment: &mut EquipmentSet, slot: ItemSlot) -> &mut Option<ParsedI
 }
 
 fn cmod(stat: StatId, mod_type: ModType, value: f32) -> CompiledMod {
+    cmod_flags(stat, mod_type, value, ModFlags::empty())
+}
+
+fn cmod_flags(stat: StatId, mod_type: ModType, value: f32, flags: ModFlags) -> CompiledMod {
     CompiledMod {
         stat: stat.as_u16(),
         mod_type,
         value,
-        flags: 0,
+        flags: flags.bits(),
         keyword_flags: 0,
         tag_offset: 0,
         tag_len: 0,

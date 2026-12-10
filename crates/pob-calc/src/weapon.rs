@@ -496,6 +496,8 @@ pub struct ResolvedWeapon {
     pub aps: f64,
     /// Weapon range.
     pub range: f64,
+    /// Local flat accuracy rating on this weapon (`AccuracyOnWeapon`).
+    pub accuracy: f64,
     /// Weapon flags.
     pub flags: ModFlags,
     /// Whether this is a two-handed weapon.
@@ -517,6 +519,7 @@ impl Default for ResolvedWeapon {
             crit: 0.0,
             aps: 0.0,
             range: 0.0,
+            accuracy: 0.0,
             flags: ModFlags::empty(),
             is_two_hand: false,
             is_melee: false,
@@ -942,7 +945,48 @@ pub fn resolve_weapon(ir: &GameIr, item: Option<&ParsedItem>, _off_hand: bool) -
     }
     let mut rune_mods = Vec::new();
     collect_rune_mods(ir, item, &mut rune_mods);
+    let mut accuracy = 0.0_f64;
+    let mut add_if_weapon_accuracy = |compiled: &CompiledMod| {
+        if compiled.mod_type == ModType::Base
+            && compiled.flags == 0
+            && compiled.keyword_flags == 0
+            && compiled.tag_len == 0
+            && stat_name(ir, compiled) == "Accuracy"
+        {
+            accuracy += f64::from(compiled.value);
+        }
+    };
+    for compiled in &local_mods {
+        add_if_weapon_accuracy(compiled);
+    }
+    for compiled in &item.global_mods {
+        let scaled = scale_explicit_mod(ir, item, *compiled);
+        add_if_weapon_accuracy(&scaled);
+    }
+    for compiled in &item.desecrated_mods {
+        let scaled = scale_explicit_mod(ir, item, *compiled);
+        if !is_local_weapon_stat(stat_name(ir, &scaled)) {
+            add_if_weapon_accuracy(&scaled);
+        }
+    }
+    if item.provenance.corrupted {
+        for compiled in &item.corrupted_implicits {
+            if !is_local_weapon_stat(stat_name(ir, compiled)) {
+                add_if_weapon_accuracy(compiled);
+            }
+        }
+    }
+    if !item.skip_base_implicits
+        && let Some(base) = base
+    {
+        for compiled in mods_in(ir, base.implicit_mod_offset, base.implicit_mod_len) {
+            if !is_local_weapon_stat(stat_name(ir, compiled)) {
+                add_if_weapon_accuracy(compiled);
+            }
+        }
+    }
     for (compiled, local) in rune_mods {
+        add_if_weapon_accuracy(&compiled);
         if local {
             local_mods.push(compiled);
         }
@@ -1101,6 +1145,7 @@ pub fn resolve_weapon(ir: &GameIr, item: Option<&ParsedItem>, _off_hand: bool) -
         crit,
         aps,
         range,
+        accuracy,
         flags,
         is_two_hand,
         is_melee,
@@ -1189,7 +1234,48 @@ pub fn resolve_armour(ir: &GameIr, item: Option<&ParsedItem>) -> GearDefences {
     }
     let mut rune_mods = Vec::new();
     collect_rune_mods(ir, item, &mut rune_mods);
+    let mut accuracy = 0.0_f64;
+    let mut add_if_weapon_accuracy = |compiled: &CompiledMod| {
+        if compiled.mod_type == ModType::Base
+            && compiled.flags == 0
+            && compiled.keyword_flags == 0
+            && compiled.tag_len == 0
+            && stat_name(ir, compiled) == "Accuracy"
+        {
+            accuracy += f64::from(compiled.value);
+        }
+    };
+    for compiled in &local_mods {
+        add_if_weapon_accuracy(compiled);
+    }
+    for compiled in &item.global_mods {
+        let scaled = scale_explicit_mod(ir, item, *compiled);
+        add_if_weapon_accuracy(&scaled);
+    }
+    for compiled in &item.desecrated_mods {
+        let scaled = scale_explicit_mod(ir, item, *compiled);
+        if !is_local_weapon_stat(stat_name(ir, &scaled)) {
+            add_if_weapon_accuracy(&scaled);
+        }
+    }
+    if item.provenance.corrupted {
+        for compiled in &item.corrupted_implicits {
+            if !is_local_weapon_stat(stat_name(ir, compiled)) {
+                add_if_weapon_accuracy(compiled);
+            }
+        }
+    }
+    if !item.skip_base_implicits
+        && let Some(base) = base
+    {
+        for compiled in mods_in(ir, base.implicit_mod_offset, base.implicit_mod_len) {
+            if !is_local_weapon_stat(stat_name(ir, compiled)) {
+                add_if_weapon_accuracy(compiled);
+            }
+        }
+    }
     for (compiled, local) in rune_mods {
+        add_if_weapon_accuracy(&compiled);
         if local {
             local_mods.push(compiled);
         }
@@ -1415,9 +1501,21 @@ pub fn resolve_equipment_for_set(
             }
         }
 
+        let is_off_hand_weapon =
+            local_weapon && matches!(slot, ItemSlot::Weapon2 | ItemSlot::Weapon2Swap);
+        let skip_off_hand_local = |compiled: &CompiledMod| {
+            is_off_hand_weapon
+                && compiled.flags == 0
+                && compiled.tag_len == 0
+                && matches!(stat_name(ir, compiled), "Accuracy" | "CritMultiplier")
+        };
+
         // Global item mods (scaled by Sanctification / Catalyst quality).
         for compiled in &item.global_mods {
-            global_mods.push(scale_explicit_mod(ir, item, *compiled));
+            let scaled = scale_explicit_mod(ir, item, *compiled);
+            if !skip_off_hand_local(&scaled) {
+                global_mods.push(scaled);
+            }
         }
 
         // Desecrated mods that are not local.
@@ -1426,7 +1524,7 @@ pub fn resolve_equipment_for_set(
             let name = stat_name(ir, &scaled);
             let local = (local_weapon && is_local_weapon_stat(name))
                 || (local_armour && is_local_armour_stat(name));
-            if !local {
+            if !local && !skip_off_hand_local(&scaled) {
                 global_mods.push(scaled);
             }
         }
@@ -1437,7 +1535,7 @@ pub fn resolve_equipment_for_set(
                 let name = stat_name(ir, compiled);
                 let local = (local_weapon && is_local_weapon_stat(name))
                     || (local_armour && is_local_armour_stat(name));
-                if !local {
+                if !local && !skip_off_hand_local(compiled) {
                     global_mods.push(*compiled);
                 }
             }
@@ -1454,7 +1552,7 @@ pub fn resolve_equipment_for_set(
                 let name = stat_name(ir, compiled);
                 let local = (local_weapon && is_local_weapon_stat(name))
                     || (local_armour && is_local_armour_stat(name));
-                if !local {
+                if !local && !skip_off_hand_local(compiled) {
                     global_mods.push(*compiled);
                 }
             }
@@ -1464,14 +1562,18 @@ pub fn resolve_equipment_for_set(
         if item.is_unique
             && let Some(unique) = find_unique(ir, &item.unique_name)
         {
-            global_mods.extend_from_slice(mods_in(ir, unique.mod_offset, unique.mod_len));
+            for compiled in mods_in(ir, unique.mod_offset, unique.mod_len) {
+                if !skip_off_hand_local(compiled) {
+                    global_mods.push(*compiled);
+                }
+            }
         }
 
         // Rune mods that were not resolved locally.
         let mut rune_mods = Vec::new();
         collect_rune_mods(ir, item, &mut rune_mods);
         for (compiled, local) in rune_mods {
-            if !local {
+            if !local && !skip_off_hand_local(&compiled) {
                 global_mods.push(compiled);
             }
         }
