@@ -23,8 +23,8 @@ use crate::legality::{
 };
 use crate::mod_db::{
     ConditionTable, DenseSnapshot, DynamicMod, EvalContext, ModApplier, ModDb, ModDbArrays,
-    ModDisposition, MultiplierTable, ScratchEval, SkillTypes, lua_round, lua_round_dec, lua_trunc,
-    tag_string_id,
+    ModDisposition, MultiplierTable, ResourcePools, ScratchEval, SkillTypes, lua_round,
+    lua_round_dec, lua_trunc, tag_string_id,
 };
 use crate::weapon::{
     DamageType, EquipmentSet, GearDefences, ItemSlot, WeaponSetResolution, is_local_armour_stat,
@@ -892,6 +892,7 @@ impl CalcEngine {
             &conditions,
             &enemy_conditions,
             &input.main_skill,
+            true,
         );
         let skill = resolve_skill(ir, &input.main_skill, eff_main_level);
         add_skill_mods(
@@ -1110,6 +1111,7 @@ impl CalcEngine {
         // resolve against the synced multipliers. Fold their evaluated bases
         // in so the snapshot tables match PoB's `skillModList` sums.
         let mut gain_arrays = db.arrays.clone();
+        let gain_pools = compute_resource_pools(&equipment.defences, &db.arrays);
         for dynamic_mod in &db.dynamic {
             if dynamic_mod.mod_type != ModType::Base {
                 continue;
@@ -1120,7 +1122,7 @@ impl CalcEngine {
             {
                 continue;
             }
-            if let Some(value) = dynamic_mod.evaluate(&db.arrays, &multipliers) {
+            if let Some(value) = dynamic_mod.evaluate(&db.arrays, &multipliers, &gain_pools) {
                 gain_arrays.add_base(stat, value);
             }
         }
@@ -1790,11 +1792,23 @@ fn resolve_effective_gem_level_and_quality(
     base_conditions: &ConditionTable,
     enemy_conditions: &ConditionTable,
     skill_input: &crate::input::ActiveSkillInput,
+    apply_gem_bonuses: bool,
 ) -> (u16, u8) {
     let base_level = skill_input.effective_level();
     let Some(skill) = find_skill(ir, &skill_input.skill_id) else {
         return (base_level, skill_input.quality);
     };
+    if !apply_gem_bonuses
+        && !skill
+            .tags
+            .iter()
+            .any(|tag| tag.eq_ignore_ascii_case("spell"))
+    {
+        // Item gem-level/quality bonuses are spell-scoped in practice, and
+        // PoB2 keeps non-spell auxiliary groups (marks, buffs) at their
+        // socketed gem level.
+        return (base_level, skill_input.quality);
+    }
     let mut gem_conds = base_conditions.clone();
     populate_gem_tag_conditions(ir, skill, &mut gem_conds);
 
@@ -2177,6 +2191,7 @@ fn add_auxiliary_skills(
             conditions,
             enemy_conditions,
             aux,
+            false,
         );
         // Tree-granted skills are not socketed gems: PoB2 keeps their
         // quality at zero regardless of gear gem-quality bonuses.
@@ -2255,7 +2270,9 @@ fn add_auxiliary_skills(
                     .position(|l| l.level == eff_level)
                     .unwrap_or_else(|| ss.levels.len().saturating_sub(1));
                 for q_stat in &ss.quality_stats {
-                    let delta = (f64::from(q_stat.per_quality) * f64::from(eff_quality)).trunc();
+                    // PoB2's buff/curse quality path keeps the fractional
+                    // product; scaling then rounds the final per-mod value.
+                    let delta = f64::from(q_stat.per_quality) * f64::from(eff_quality);
                     if delta == 0.0 {
                         continue;
                     }
@@ -2537,7 +2554,32 @@ fn add_auxiliary_skills(
                     } else {
                         curse_scale
                     };
-                    let scaled_val = scale_buff_value(f64::from(m.value), scale, true);
+                    let stat_name = m.stat_id().as_str();
+                    let scaled_val = if let Some(element) = stat_name.strip_suffix("Exposure") {
+                        // PoB2 `CalcPerform.lua` exposure pass: raw magnitude
+                        // plus flat extra exposure, scaled by exposure effect,
+                        // then halved against Unique enemies
+                        // (`ExposureEffectOnSelf`).
+                        let element_effect = StatId::from_name(&format!("{element}ExposureEffect"));
+                        let inc = StatId::from_name("ExposureEffect")
+                            .map_or(0.0, |s| aux_db.arrays.inc(s))
+                            + element_effect.map_or(0.0, |s| aux_db.arrays.inc(s));
+                        let more = StatId::from_name("ExposureEffect")
+                            .map_or(1.0, |s| aux_db.arrays.raw_more(s))
+                            * element_effect.map_or(1.0, |s| aux_db.arrays.raw_more(s));
+                        let extra = StatId::from_name("ExtraExposure")
+                            .map_or(0.0, |s| aux_db.arrays.base(s))
+                            + StatId::from_name(&format!("Extra{element}Exposure"))
+                                .map_or(0.0, |s| aux_db.arrays.base(s));
+                        let mut magnitude =
+                            ((f64::from(m.value) + extra) * (1.0 + inc / 100.0) * more).floor();
+                        if input.enemy_config.enemy_is_unique {
+                            magnitude = (magnitude * 0.5).floor();
+                        }
+                        magnitude
+                    } else {
+                        scale_buff_value(f64::from(m.value), scale, true)
+                    };
                     apply_scaled_enemy_curse_mod(&mut debuffs, m.stat_id(), m.mod_type, scaled_val);
                 }
             }
@@ -3308,10 +3350,14 @@ fn resolve_dynamic_mods_fixpoint(
     }
     sync_fixpoint_multipliers(snapshot, scratch);
     scratch.dynamic_values.clear();
+    // `PerStat`/`PercentStat` tags read PoB's final actor output, so resolve
+    // them against the derived resource pools rather than the raw dense
+    // totals (which lack item-slot flats and attribute bonuses).
+    let pools = compute_resource_pools(&snapshot.gear, &scratch.arrays);
 
     // Pass 1: evaluate and apply dynamic modifiers while recording their values.
     for dynamic in snapshot.dense.dynamic.iter().chain(delta_dynamic.iter()) {
-        if let Some(value) = dynamic.evaluate(&scratch.arrays, &scratch.multipliers) {
+        if let Some(value) = dynamic.evaluate(&scratch.arrays, &scratch.multipliers, &pools) {
             if scratch.dynamic_values.len() < scratch.dynamic_values.capacity() {
                 scratch.dynamic_values.push(value);
             }
@@ -3322,6 +3368,10 @@ fn resolve_dynamic_mods_fixpoint(
     }
 
     sync_fixpoint_multipliers(snapshot, scratch);
+    let next_pools = compute_resource_pools(&snapshot.gear, &scratch.arrays);
+    let pools_changed = (next_pools.life - pools.life).abs() > 1e-9
+        || (next_pools.mana - pools.mana).abs() > 1e-9
+        || (next_pools.energy_shield - pools.energy_shield).abs() > 1e-9;
 
     // Check whether any dynamic modifier changed after Pass 1.
     scratch.dynamic_values_next.clear();
@@ -3334,7 +3384,7 @@ fn resolve_dynamic_mods_fixpoint(
         .enumerate()
     {
         let next = dynamic
-            .evaluate(&scratch.arrays, &scratch.multipliers)
+            .evaluate(&scratch.arrays, &scratch.multipliers, &next_pools)
             .unwrap_or(f64::NAN);
         if scratch.dynamic_values_next.len() < scratch.dynamic_values_next.capacity() {
             scratch.dynamic_values_next.push(next);
@@ -3351,7 +3401,7 @@ fn resolve_dynamic_mods_fixpoint(
         }
     }
 
-    if !changed {
+    if !changed && !pools_changed {
         return;
     }
 
@@ -3814,7 +3864,7 @@ fn unarmed_phys_min_max(class_id: u32) -> (f64, f64) {
 /// Evaluate global + per-slot `[Armour, Evasion, EnergyShield, Ward]` and any
 /// `extra_life`/`extra_mana` produced by slot conversions (`CalcDefence.lua`).
 fn evaluate_defences_per_slot(
-    snapshot: &CalcSnapshot,
+    gear: &GearDefences,
     arrays: &ModDbArrays,
     global_conv: [f64; 6],
 ) -> (f64, f64, f64, f64, f64, f64) {
@@ -3852,7 +3902,7 @@ fn evaluate_defences_per_slot(
     // PoB accumulates Helmet, Gloves, Boots, Body Armour, then offhand
     // before adding global defences. Preserve that order at half-point ties.
     for slot_idx in [0, 2, 3, 1, 4] {
-        let slot = &snapshot.gear.slots[slot_idx];
+        let slot = &gear.slots[slot_idx];
         if slot.armour == 0.0
             && slot.evasion == 0.0
             && slot.energy_shield == 0.0
@@ -3908,6 +3958,57 @@ fn evaluate_defences_per_slot(
     (armour, evasion, energy_shield, ward, extra_life, extra_mana)
 }
 
+/// Final Life/Mana/Energy Shield pools, matching the values PoB2's
+/// `GetStat` returns for `PerStat`/`PercentStat` tags.
+fn compute_resource_pools(gear: &GearDefences, arrays: &ModDbArrays) -> ResourcePools {
+    let strength = lua_round(arrays.total(StatId::Str)).max(0.0);
+    let intelligence = lua_round(arrays.total(StatId::Int)).max(0.0);
+    let raw_life_base = arrays.base(StatId::Life)
+        + if arrays.flag(StatId::NoStrBonusToLife) {
+            0.0
+        } else if arrays.flag(StatId::HalvesLifeFromStrength) {
+            strength
+        } else {
+            strength * 2.0
+        };
+    let raw_mana_base = arrays.base(StatId::Mana)
+        + if arrays.flag(StatId::NoIntBonusToMana) {
+            0.0
+        } else {
+            intelligence * 2.0
+        };
+    let global_conv = apply_defence_conversions(
+        arrays,
+        [
+            arrays.base(StatId::Armour) + arrays.base(StatId::ArmourAndEvasion),
+            arrays.base(StatId::Evasion) + arrays.base(StatId::ArmourAndEvasion),
+            arrays.base(StatId::EnergyShield),
+            raw_life_base,
+            raw_mana_base,
+            arrays.base(StatId::Ward),
+        ],
+    );
+    let (_, _, energy_shield, _, slot_extra_life, slot_extra_mana) =
+        evaluate_defences_per_slot(gear, arrays, global_conv);
+    let life_base = global_conv[3] + slot_extra_life;
+    let mana_base = global_conv[4] + slot_extra_mana;
+    ResourcePools {
+        life: lua_round_f64(
+            life_base
+                * (1.0 + arrays.inc(StatId::Life) / 100.0)
+                * lua_round_dec(arrays.raw_more(StatId::Life), 2),
+        )
+        .max(1.0),
+        mana: lua_round_f64(
+            mana_base
+                * (1.0 + arrays.inc(StatId::Mana) / 100.0)
+                * lua_round_dec(arrays.raw_more(StatId::Mana), 2),
+        )
+        .max(1.0),
+        energy_shield,
+    }
+}
+
 fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
     let arrays = &scratch.arrays;
     let enemy = snapshot.enemy;
@@ -3945,7 +4046,7 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
         ],
     );
     let (armour, evasion, energy_shield, ward, slot_extra_life, slot_extra_mana) =
-        evaluate_defences_per_slot(snapshot, arrays, global_conv);
+        evaluate_defences_per_slot(&snapshot.gear, arrays, global_conv);
     let life_base = global_conv[3] + slot_extra_life;
     let mana_base = global_conv[4] + slot_extra_mana;
     let life = lua_round_f64(

@@ -16,6 +16,18 @@ pub const STAT_COUNT: usize = StatId::COUNT;
 const WORD_BITS: usize = 64;
 const WORD_COUNT: usize = STAT_COUNT.div_ceil(WORD_BITS);
 
+/// Final derived resource pools used when resolving `PerStat`/`PercentStat`
+/// tags the way PoB2's `GetStat` reads the actor output.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ResourcePools {
+    /// Final maximum life.
+    pub life: f64,
+    /// Final maximum mana.
+    pub mana: f64,
+    /// Final maximum energy shield.
+    pub energy_shield: f64,
+}
+
 /// Lua's `round()` helper: `floor(value + 0.5)`.
 #[inline]
 #[must_use]
@@ -330,26 +342,20 @@ impl ModDbArrays {
         self.total_index(stat.as_u16() as usize)
     }
 
-    /// PoB2 `GetStat` total: the dense total plus derived attribute bonuses.
+    /// PoB2 `GetStat` total: the final derived pool for resources, otherwise
+    /// the dense total.
     ///
-    /// PoB resolves `PerStat`/`PercentStat` tags against the actor's final
-    /// output, so `Mana` already includes the Intelligence bonus and `Life`
-    /// the Strength bonus that are otherwise added later in the pool pass.
+    /// PoB resolves `PerStat`/`PercentStat` tags lazily against the actor's
+    /// final output, so `Mana` includes Intelligence and item-slot flat mana,
+    /// and `Life` includes Strength and slot flat life.
     #[inline]
     #[must_use]
-    pub fn stat_total(&self, index: u16) -> f64 {
-        let stat = StatId::from_u16(index);
-        let total = self.total_index(index as usize);
-        match stat {
-            StatId::Mana if !self.flag(StatId::NoIntBonusToMana) => {
-                total + lua_round(self.total(StatId::Int)).max(0.0) * 2.0
-            }
-            StatId::Life if self.flag(StatId::NoStrBonusToLife) => total,
-            StatId::Life if self.flag(StatId::HalvesLifeFromStrength) => {
-                total + lua_round(self.total(StatId::Str)).max(0.0)
-            }
-            StatId::Life => total + lua_round(self.total(StatId::Str)).max(0.0) * 2.0,
-            _ => total,
+    pub fn stat_total(&self, index: u16, pools: &ResourcePools) -> f64 {
+        match StatId::from_u16(index) {
+            StatId::Life if pools.life > 0.0 => pools.life,
+            StatId::Mana if pools.mana > 0.0 => pools.mana,
+            StatId::EnergyShield if pools.energy_shield > 0.0 => pools.energy_shield,
+            _ => self.total_index(index as usize),
         }
     }
 
@@ -922,13 +928,18 @@ impl DynamicMod {
     /// Evaluate this modifier against the current arrays.
     ///
     /// Returns `false` when a threshold gate failed.
-    pub fn evaluate(&self, arrays: &ModDbArrays, multipliers: &MultiplierTable) -> Option<f64> {
+    pub fn evaluate(
+        &self,
+        arrays: &ModDbArrays,
+        multipliers: &MultiplierTable,
+        pools: &ResourcePools,
+    ) -> Option<f64> {
         let mut value = self.value;
         for scale in self.scales.iter().take(self.scale_len as usize) {
             match *scale {
                 ScaleTag::None => {}
                 ScaleTag::PerStat { stat, div, limit } => {
-                    let base = arrays.stat_total(stat);
+                    let base = arrays.stat_total(stat, pools);
                     let divisor = if div == 0.0 { 1.0 } else { div };
                     let mut mult = (base / divisor + 0.0001).floor();
                     if limit > 0.0 {
@@ -941,7 +952,7 @@ impl DynamicMod {
                         .iter()
                         .copied()
                         .filter(|&s| s != 0)
-                        .map(|s| arrays.stat_total(s))
+                        .map(|s| arrays.stat_total(s, pools))
                         .sum();
                     let divisor = if div == 0.0 { 1.0 } else { div };
                     let mut mult = (base / divisor + 0.0001).floor();
@@ -956,7 +967,7 @@ impl DynamicMod {
                     limit,
                     floor,
                 } => {
-                    let base = arrays.stat_total(stat);
+                    let base = arrays.stat_total(stat, pools);
                     let mut mult = base * (percent / 100.0);
                     if floor {
                         mult = mult.floor();
@@ -1628,7 +1639,9 @@ impl DenseSnapshot {
             match applier.classify(ir, *compiled) {
                 ModDisposition::Apply(modifier) => total += f64::from(modifier.value),
                 ModDisposition::Dynamic(dynamic) => {
-                    if let Some(value) = dynamic.evaluate(&self.arrays, &self.multipliers) {
+                    if let Some(value) =
+                        dynamic.evaluate(&self.arrays, &self.multipliers, &ResourcePools::default())
+                    {
                         total += value;
                     }
                 }

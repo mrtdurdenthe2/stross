@@ -256,9 +256,10 @@ fn compare_pareto_desc(a: &EvaluatedCandidate, b: &EvaluatedCandidate) -> Orderi
 
 /// Build the Shadow-scope MAP-Elites niche grid from the compiled IR.
 ///
-/// Covers Shadow-quadrant classes (`Monk`, `Ranger`, `Huntress`, `Shadow`)
-/// across Hit/Crit, Poison, and Trap offence axes and Evasion/ES, Life/Evasion,
-/// and CI defence axes for canonical Shadow-scope skills.
+/// Covers every tree class across Hit/Crit, Poison, and Trap offence axes and
+/// Evasion/ES, Life/Evasion, and CI defence axes for canonical skills
+/// (attacks and spells). Each skill gets two representative class/ascendancy
+/// pairs, chosen by skill archetype.
 #[must_use]
 pub fn shadow_niche_grid(ir: &GameIr) -> Vec<NicheKey> {
     let skill_specs: &[(&[&str], OffenseAxis)] = &[
@@ -325,13 +326,6 @@ pub fn shadow_niche_grid(ir: &GameIr) -> Vec<NicheKey> {
 
     let mut shadow_classes: Vec<(u32, u32, &str)> = Vec::new();
     for class in &ir.passive_graph.classes {
-        let is_shadow_quad = matches!(
-            class.name.as_str(),
-            "Monk" | "Ranger" | "Huntress" | "Shadow"
-        );
-        if !is_shadow_quad {
-            continue;
-        }
         if class.ascendancies.is_empty() {
             shadow_classes.push((class.class_id, 0, class.name.as_str()));
         } else {
@@ -368,6 +362,12 @@ pub fn shadow_niche_grid(ir: &GameIr) -> Vec<NicheKey> {
             &["Ranger", "Huntress", "Shadow", "Monk"]
         } else if lower.contains("whirling") || lower.contains("spear") {
             &["Huntress", "Ranger", "Shadow", "Monk"]
+        } else if lower.contains("orb")
+            || lower.contains("spark")
+            || lower.contains("nova")
+            || lower.contains("storm")
+        {
+            &["Witch", "Sorceress", "Monk", "Shadow"]
         } else {
             &["Monk", "Shadow", "Ranger", "Huntress"]
         };

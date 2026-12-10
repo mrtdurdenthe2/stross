@@ -44,17 +44,18 @@ fn gate5_audit_suite_passes() {
         report.adversarial_perturbations.passed
     );
 
-    // (A) Zero-drift export across top-10 builds.
+    // (A) Zero-drift export across the raw Top-10 plus one winner per main
+    // skill family.
     let z = &report.zero_drift_export;
     assert!(z.passed);
-    assert_eq!(z.evaluated_builds, 10);
-    assert_eq!(z.passed_builds, 10);
+    assert!(z.evaluated_builds >= 10);
+    assert_eq!(z.passed_builds, z.evaluated_builds);
     assert!(
         z.max_drift_overall < 0.0001,
         "expected max_drift_overall < 0.0001, got {}",
         z.max_drift_overall
     );
-    assert_eq!(z.builds.len(), 10);
+    assert_eq!(z.builds.len(), z.evaluated_builds);
     for b in &z.builds {
         assert!(
             b.passed,

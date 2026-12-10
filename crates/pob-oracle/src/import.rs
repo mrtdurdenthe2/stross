@@ -14,7 +14,7 @@ use pob_calc::weapon::{
     ArmourBaseStats, CatalystKind, CatalystQuality, EquipmentSet, ItemSlot, ParsedItem, RuneSocket,
     WeaponBaseStats, is_local_armour_stat, is_local_weapon_mod,
 };
-use pob_calc::{CompiledMod, KeywordFlags, ModFlags, ModType};
+use pob_calc::{CompiledMod, KeywordFlags, ModFlags, ModType, Tag};
 use pob_ir::schema::{GameIr, SkillIr};
 use pob_ir::{DisconnectedAllocations, GrantedSkillSource, HighwayAttributePool, PassiveNodeType};
 
@@ -232,15 +232,40 @@ fn parse_hand_mod_line(ir: &GameIr, line: &str) -> Option<Vec<CompiledMod>> {
         ]);
     }
     if line.starts_with('+') && line.contains(" to Level of all ") {
-        let (v, _) = leading_number(&line[1..])?;
-        return Some(vec![cmod(
-            ir,
-            "GemLevelBonus",
-            ModType::Base,
-            v,
-            ModFlags::empty(),
-            0,
-        )?]);
+        let (v, rest) = leading_number(&line[1..])?;
+        // "+5 to Level of all Lightning Spell Skills" only applies to gems
+        // matching every qualifier; reproduce PoB2's SkillType tags through
+        // the GemTag conditions the calculator already understands.
+        let qualifiers = rest
+            .split(" to Level of all ")
+            .nth(1)
+            .unwrap_or("")
+            .trim()
+            .strip_suffix(" Skills")
+            .unwrap_or("");
+        let mut wanted = Vec::new();
+        for word in qualifiers.split_whitespace() {
+            if word.eq_ignore_ascii_case("all") {
+                continue;
+            }
+            let name = format!("GemTag:{}", word.to_ascii_lowercase());
+            if let Ok(id) = ir.tag_strings.binary_search_by(|c| c.as_str().cmp(&name)) {
+                wanted.push(Tag::Condition {
+                    var_id: id as u32,
+                    neg: false,
+                });
+            }
+        }
+        let tags = find_tags(ir, &wanted).or_else(|| {
+            wanted
+                .iter()
+                .find_map(|tag| find_tags(ir, std::slice::from_ref(tag)))
+        });
+        let (tag_offset, tag_len) = tags.unwrap_or((0, 0));
+        let mut modifier = cmod(ir, "GemLevelBonus", ModType::Base, v, ModFlags::empty(), 0)?;
+        modifier.tag_offset = tag_offset;
+        modifier.tag_len = tag_len;
+        return Some(vec![modifier]);
     }
     if line.contains("% of ") && line.contains(" Damage Converted to ") {
         let (v, _) = leading_number(line)?;
@@ -519,9 +544,23 @@ fn parse_hand_mod_line(ir: &GameIr, line: &str) -> Option<Vec<CompiledMod>> {
             "Armour" => ("Armour", ModFlags::empty()),
             "Evasion Rating" => ("Evasion", ModFlags::empty()),
             "Energy Shield" => ("EnergyShield", ModFlags::empty()),
+            "Armour, Evasion and Energy Shield" => {
+                return Some(vec![
+                    cmod(ir, "Armour", ModType::Inc, v, ModFlags::empty(), 0)?,
+                    cmod(ir, "Evasion", ModType::Inc, v, ModFlags::empty(), 0)?,
+                    cmod(ir, "EnergyShield", ModType::Inc, v, ModFlags::empty(), 0)?,
+                ]);
+            }
             "Armour and Evasion" => ("ArmourAndEvasion", ModFlags::empty()),
             "Armour and Energy Shield" => ("ArmourAndEnergyShield", ModFlags::empty()),
             "Evasion and Energy Shield" => ("EvasionAndEnergyShield", ModFlags::empty()),
+            "Global Evasion Rating and Energy Shield" => {
+                // PoB2 splits this into independent modifiers.
+                return Some(vec![
+                    cmod(ir, "Evasion", ModType::Inc, v, ModFlags::empty(), 0)?,
+                    cmod(ir, "EnergyShield", ModType::Inc, v, ModFlags::empty(), 0)?,
+                ]);
+            }
             "Cast Speed" => ("Speed", ModFlags::Spell),
             "Attack Speed" => ("Speed", ModFlags::Attack),
             "Movement Speed" => ("MovementSpeed", ModFlags::empty()),

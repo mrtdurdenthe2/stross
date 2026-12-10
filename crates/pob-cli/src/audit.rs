@@ -100,7 +100,7 @@ pub struct AuditOptions {
     pub top_k: usize,
     pub max_drift: f64,
     pub shadow_overlay: bool,
-    /// One Top-K winner per main skill family instead of the raw ranking.
+    /// Keep one Top-K winner per main skill family instead of the raw ranking.
     pub diverse: bool,
 }
 

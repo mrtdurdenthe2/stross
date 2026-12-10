@@ -129,7 +129,7 @@ enum CommandKind {
         /// Enable the modular Day-0 1.0.0 Shadow mechanics overlay for the primary sweep.
         #[arg(long)]
         shadow_overlay: bool,
-        /// Keep one Top-K winner per main skill family for a diverse display.
+        /// Keep one Top-K winner per main skill family for a diverse audit.
         #[arg(long)]
         diverse: bool,
         /// Optional output JSON file path (prints to stdout when omitted).
