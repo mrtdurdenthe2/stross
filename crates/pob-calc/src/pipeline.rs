@@ -459,6 +459,10 @@ pub struct CalcOutput {
     pub duration_mult: f64,
     /// Mana cost.
     pub mana_cost: f64,
+    /// Life cost.
+    pub life_cost: f64,
+    /// Net life recovery per second after degens (no ES regeneration).
+    pub life_recovery: f64,
     /// Mana regeneration per second.
     pub mana_regen: f64,
     /// Whether the main skill (after supports) can inflict Freeze.
@@ -657,7 +661,7 @@ impl CalcEngine {
         // FullLife is always true for CI builds. Pre-scan allocated tree
         // nodes and gear for the CI flag so life-conditional mods (e.g.
         // Pain Attunement) classify correctly in this single pass.
-        {
+        let has_ci = {
             let grants_ci = |m: &CompiledMod| {
                 m.stat_id() == StatId::ChaosInoculation
                     && m.mod_type == ModType::Flag
@@ -686,7 +690,8 @@ impl CalcEngine {
                 conditions.set_name(ir, "FullLife", true);
                 conditions.set_name(ir, "Condition:FullLife", true);
             }
-        }
+            has_ci
+        };
         // PoB2 CalcPerform marks every equipped, enabled flask as in use while
         // it processes flask effects, which drives `during any Flask Effect`
         // modifiers (and the per-kind conditions).
@@ -914,6 +919,9 @@ impl CalcEngine {
         });
         let granted_aux: Vec<ActiveSkillInput> = granted_skills
             .iter()
+            // PoB2 `ConfigOptions.lua`: you need at least 2 Life to enter
+            // Demon Form, so Chaos Inoculation cannot sustain it.
+            .filter(|(skill, _)| !(has_ci && skill.id == "DemonFormPlayer"))
             .map(|(skill, _)| {
                 // PoB2 resolves the granted level from character level and
                 // attributes (`getGrantedSkillLevel`) but never above the gem's
@@ -4179,11 +4187,31 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
     } else {
         (generic_cost_more * mana_cost).floor().max(0.0)
     };
+    let mana_cost_pre_efficiency = mana_cost;
     if cost_efficiency > 0.0 && cost_efficiency != 1.0 {
         mana_cost = (mana_cost / cost_efficiency).max(0.0);
     }
     let flat_mana_cost = arrays.base(StatId::ManaCost) + arrays.base(StatId::Cost);
     let mana_cost = (lua_round_f64(mana_cost) + flat_mana_cost).max(0.0);
+
+    // Life cost (`CalcOffence.lua` costs block): Sanguimancy and similar
+    // effects convert part of the mana cost into an additional life cost.
+    let additional_life_cost = arrays.base(StatId::BaseManaCostAsLifeCost) / 100.0;
+    let hybrid_life_cost = arrays.base(StatId::HybridManaAndLifeCostLife).min(100.0) / 100.0;
+    let mut life_cost = if additional_life_cost > 0.0 || hybrid_life_cost > 0.0 {
+        let scaled = (mana_base * snapshot.support_mana_multiplier).floor();
+        (scaled * additional_life_cost).round()
+            + (mana_cost_pre_efficiency * hybrid_life_cost).round()
+    } else {
+        0.0
+    };
+    life_cost += arrays.base(StatId::LifeCostBase);
+    life_cost = (life_cost
+        * (1.0 + arrays.inc(StatId::LifeCost) / 100.0)
+        * lua_round_dec(arrays.raw_more(StatId::LifeCost), 2))
+    .floor()
+    .max(0.0)
+        + arrays.base(StatId::LifeCost);
 
     // Offence.
     let weapon_set = &snapshot.weapons[(snapshot.ctx.weapon_set as usize).saturating_sub(1)];
@@ -4473,6 +4501,7 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
     );
 
     // Legality.
+    let life_degen = arrays.base(StatId::LifeDegen).max(0.0);
     let mut legality = snapshot.static_legality;
     validate_attribute_requirements(
         &snapshot.item_requirements,
@@ -4495,7 +4524,7 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
         unwavering_stance: arrays.flag(StatId::ConditionHaveUnwaveringStance),
         vaal_pact: arrays.flag(StatId::ConditionHaveVaalPact),
     };
-    let recovery_per_sec = compute_recovery_per_sec(
+    let (recovery_per_sec, life_recovery_per_sec) = compute_recovery_per_sec(
         snapshot,
         arrays,
         pools,
@@ -4503,6 +4532,22 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
         taken_hit_total,
         keystones.life_flasks_disabled,
     );
+    if life_cost > 0.0 && life_cost >= life {
+        legality.push(LegalityViolation::SkillLifeCostExceedsLife {
+            cost: life_cost,
+            life,
+        });
+    }
+    if life_degen > 0.0 && life_recovery_per_sec < 0.0 {
+        legality.push(LegalityViolation::UnsustainableLifeDegen {
+            degen: life_degen,
+            recovery: life_recovery_per_sec,
+        });
+    }
+    if life_degen > 0.0 && life <= 1.0 {
+        legality.push(LegalityViolation::LifeDegenWithOneLife { degen: life_degen });
+    }
+
     // Pre-mitigation hit components used by the temporal simulator in
     // `pob-sim`. `stored_hit_avg` / `stored_crit_avg` are already scaled by
     // increased/more damage modifiers but deliberately exclude enemy armour
@@ -4634,6 +4679,8 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
         ailment_magnitude_mult,
         duration_mult,
         mana_cost,
+        life_cost,
+        life_recovery: life_recovery_per_sec,
         mana_regen,
         can_inflict_freeze,
         can_inflict_electrocute,
@@ -5511,7 +5558,7 @@ fn compute_recovery_per_sec(
     total_dps: f64,
     taken_hit_total: f64,
     life_flasks_disabled: bool,
-) -> f64 {
+) -> (f64, f64) {
     let life_regen =
         if arrays.flag(StatId::NoLifeRegen) || arrays.flag(StatId::CannotRecoverLifeOutsideLeech) {
             0.0
@@ -5566,7 +5613,8 @@ fn compute_recovery_per_sec(
         })
     .max(0.0)
         / 100.0;
-    let recoup_per_sec = taken_hit_total * (life_recoup_pct + es_recoup_pct) / 8.0;
+    let life_recoup = taken_hit_total * life_recoup_pct / 8.0;
+    let es_recoup = taken_hit_total * es_recoup_pct / 8.0;
 
     let flask_life_recovery = if life_flasks_disabled {
         0.0
@@ -5578,14 +5626,9 @@ fn compute_recovery_per_sec(
     // buff when ranking builds.
     let life_degen = arrays.base(StatId::LifeDegen).max(0.0);
 
-    life_regen
-        + es_regen
-        + ward_regen
-        + life_leech
-        + es_leech
-        + recoup_per_sec
-        + flask_life_recovery
-        - life_degen
+    let life_recovery = life_regen + life_leech + flask_life_recovery + life_recoup - life_degen;
+    let recovery = life_recovery + es_regen + es_leech + ward_regen + es_recoup;
+    (recovery, life_recovery)
 }
 
 /// Simulate PoB2's `reducePoolsByDamage` / `numberOfHitsToDie` for the simple

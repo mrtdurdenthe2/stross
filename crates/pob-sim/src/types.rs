@@ -294,6 +294,18 @@ pub struct SimBuildProfile {
     pub charm_mana_recovery: f64,
     /// Passive Meta Skill energy accumulated per second.
     pub meta_energy_per_s: f64,
+    /// Maximum life (0 disables life simulation).
+    #[serde(default)]
+    pub max_life: f64,
+    /// Life paid per main-skill cast (Sanguimancy and similar).
+    #[serde(default)]
+    pub life_cost_per_cast: f64,
+    /// Net life recovery per second after degens (no ES regeneration).
+    #[serde(default)]
+    pub life_recovery_per_s: f64,
+    /// Life lost per second to degens, reported separately from recovery.
+    #[serde(default)]
+    pub life_degen_per_s: f64,
 }
 
 impl Default for SimBuildProfile {
@@ -317,6 +329,10 @@ impl Default for SimBuildProfile {
             charm_cooldown_s: 0.0,
             charm_mana_recovery: 0.0,
             meta_energy_per_s: 0.0,
+            max_life: 0.0,
+            life_cost_per_cast: 0.0,
+            life_recovery_per_s: 0.0,
+            life_degen_per_s: 0.0,
         }
     }
 }
@@ -447,6 +463,12 @@ pub struct SimReport {
     pub crits_landed: u32,
     pub oom_events: u32,
     pub is_oom: bool,
+    /// The main skill's life cost could not be paid from the life pool.
+    #[serde(default)]
+    pub is_life_depleted: bool,
+    /// Lowest life observed during the fight.
+    #[serde(default)]
+    pub min_life_observed: f64,
     pub min_mana_observed: f64,
     pub peak_poison_dps: f64,
     pub average_active_poison_stacks: f64,

@@ -369,6 +369,12 @@ pub fn score_from_calc_and_sim(
         }
     }
 
+    // A life-cost skill that drains the life pool is the Sanguimancy analogue
+    // of going OOM; degen sustainability is a hard legality check in the calc.
+    if sim.is_life_depleted {
+        violations.push("Life cost could not be sustained during boss sim".to_string());
+    }
+
     // Flask-charge starvation is the Concoction analogue of going OOM: the
     // sim ran casts dry before the fight ended because passive charge
     // generation cannot sustain full-rate throws past the opening bank.
@@ -383,6 +389,9 @@ pub fn score_from_calc_and_sim(
     }
 
     let mut penalty = calc_feasibility_penalty(calc, budget);
+    if sim.is_life_depleted {
+        penalty += 8.0;
+    }
     if !mana_sustained {
         let ratio = if sim.is_oom {
             1.0

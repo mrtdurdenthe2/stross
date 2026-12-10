@@ -137,6 +137,8 @@ pub struct BossSimulator {
     impale_stacks: Vec<ImpaleStack>,
     mana: f64,
     min_mana: f64,
+    life: f64,
+    min_life: f64,
     flask_charges: f64,
     charm_ready_at_s: f64,
     busy_until_s: f64,
@@ -190,6 +192,7 @@ impl BossSimulator {
 
         let max_poison_stacks = profile.main_skill.poison_max_stacks.max(1);
         let mana = profile.max_mana.max(0.0);
+        let life = profile.max_life.max(0.0);
         let flask_charges = profile.mana_flask_max_charges.max(0.0);
         let active_weapon_set = profile.main_skill.weapon_set.clamp(1, 2);
 
@@ -214,6 +217,8 @@ impl BossSimulator {
             impale_stacks: Vec::new(),
             mana,
             min_mana: mana,
+            life,
+            min_life: life,
             flask_charges,
             charm_ready_at_s: 0.0,
             busy_until_s: 0.0,
@@ -293,6 +298,11 @@ impl BossSimulator {
         if self.profile.meta_energy_per_s > 0.0 {
             self.meta_energy += self.profile.meta_energy_per_s.max(0.0) * dt_s;
         }
+        if self.profile.max_life > 0.0 {
+            self.life = (self.life + self.profile.life_recovery_per_s * dt_s)
+                .clamp(0.0, self.profile.max_life);
+            self.min_life = self.min_life.min(self.life);
+        }
 
         // Existing ailments tick through downtime.
         let poison_tick = self.poison.tick(now_s, dt_s);
@@ -318,6 +328,10 @@ impl BossSimulator {
             .peak_poison_dps
             .max(self.poison.active_dps(now_s));
         self.report.min_mana_observed = self.min_mana;
+        self.report.min_life_observed = self.min_life;
+        if self.profile.max_life > 0.0 && self.min_life <= 0.0 {
+            self.report.is_life_depleted = true;
+        }
     }
 
     fn tick_bleed(&mut self, now_s: f64, dt_s: f64) -> f64 {
@@ -545,6 +559,18 @@ impl BossSimulator {
 
         self.mana -= cost;
         self.min_mana = self.min_mana.min(self.mana);
+
+        // Life costs (Sanguimancy and similar) are paid from the life pool;
+        // a cast that would exceed current life is held like an OOM hold.
+        let life_cost = self.profile.life_cost_per_cast.max(0.0);
+        if life_cost > 0.0 && self.profile.max_life > 0.0 {
+            if self.life + TIME_EPS < life_cost {
+                self.report.is_life_depleted = true;
+                return false;
+            }
+            self.life -= life_cost;
+            self.min_life = self.min_life.min(self.life);
+        }
 
         // Flask-charge-cost skills (Concoction throws) additionally gate on
         // the Mana Flask charge pool; the cast is delayed tick-by-tick until
@@ -1357,6 +1383,10 @@ pub fn profile_from_calc_output(
         auxiliary_skills: Vec::new(),
         max_mana: output.mana.max(0.0),
         mana_regen_per_s: output.mana_regen.max(0.0),
+        max_life: output.life.max(0.0),
+        life_cost_per_cast: output.life_cost.max(0.0),
+        life_recovery_per_s: output.life_recovery,
+        life_degen_per_s: output.life_degen,
         ignite: output.ignite,
         movement_speed_inc: 0.0,
         aoe_radius_mult: 1.0,
@@ -1495,6 +1525,10 @@ impl SimBuildProfile {
             auxiliary_skills: Vec::new(),
             max_mana: output.mana.max(0.0),
             mana_regen_per_s: output.mana_regen.max(0.0),
+            max_life: output.life.max(0.0),
+            life_cost_per_cast: output.life_cost.max(0.0),
+            life_recovery_per_s: output.life_recovery,
+            life_degen_per_s: output.life_degen,
             ignite: output.ignite,
             mana_remnants: snapshot.mana_remnants,
             movement_speed_inc: 0.0,

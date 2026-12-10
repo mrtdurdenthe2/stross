@@ -109,6 +109,25 @@ pub enum LegalityViolation {
         /// Number of available attribute nodes.
         available: u32,
     },
+    /// The skill's life cost is at least the character's maximum life.
+    SkillLifeCostExceedsLife {
+        /// Life cost per cast.
+        cost: f64,
+        /// Maximum life.
+        life: f64,
+    },
+    /// Life degen outpaces life recovery.
+    UnsustainableLifeDegen {
+        /// Life lost per second.
+        degen: f64,
+        /// Net life recovery per second.
+        recovery: f64,
+    },
+    /// Life degen is active with only one point of life (e.g. Chaos Inoculation).
+    LifeDegenWithOneLife {
+        /// Life lost per second.
+        degen: f64,
+    },
     /// A keystone downside is active.
     KeystoneDownside {
         /// Downside kind.
