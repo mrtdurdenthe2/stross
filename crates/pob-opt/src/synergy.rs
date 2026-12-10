@@ -2,10 +2,9 @@
 
 use std::cmp::Ordering;
 
-use pob_calc::{
-    CalcEngine, CompiledMod, EquipmentSet, ItemSlot, KeywordFlags, ModType, ParsedItem,
-    ScratchEval, StatId,
-};
+#[cfg(test)]
+use pob_calc::ModType;
+use pob_calc::{CalcEngine, CompiledMod, EquipmentSet, ItemSlot, ParsedItem, ScratchEval, StatId};
 use pob_ir::{GameIr, PassiveNodeType};
 use pob_sim::{ShadowOverlayConfig, SimConfig};
 use serde::{Deserialize, Serialize};
@@ -95,6 +94,7 @@ pub struct SynergyPiece {
     pub defense_hint: Option<DefenseAxis>,
 }
 
+#[cfg(test)]
 fn cmod(stat: StatId, mod_type: ModType, value: f32) -> CompiledMod {
     CompiledMod {
         stat: stat.as_u16(),
@@ -107,78 +107,45 @@ fn cmod(stat: StatId, mod_type: ModType, value: f32) -> CompiledMod {
     }
 }
 
-fn cmod_kw(stat: StatId, mod_type: ModType, value: f32, keyword_flags: KeywordFlags) -> CompiledMod {
-    CompiledMod {
-        stat: stat.as_u16(),
-        mod_type,
-        value,
-        flags: 0,
-        keyword_flags: keyword_flags.bits(),
-        tag_offset: 0,
-        tag_len: 0,
-    }
-}
-
 /// Collect a bounded library of Shadow-scope curated + IR-extracted unique and
 /// keystone synergy pieces.
 #[must_use]
 pub fn collect_shadow_synergy_pieces(ir: &GameIr) -> Vec<SynergyPiece> {
     let mut pieces = Vec::new();
 
-    // 1. Canonical PoE 2 Shadow-scope synergy pieces (resolved from IR when present).
-    let hinekoras = find_ir_unique_piece(
+    // 1. Canonical PoE 2 Shadow-scope synergy pieces, resolved from the IR
+    // only. Pieces whose unique/keystone is absent from the IR are skipped
+    // (counted as coverage misses) instead of fabricating bases/mods.
+    if let Some(piece) = find_ir_unique_piece(
         ir,
         &["Hinekora's Sight"],
-        ItemSlot::Amulet,
-        "Solar Amulet",
-        "Amulet",
-        vec![],
-        vec![
-            cmod(StatId::CritChance, ModType::Inc, 120.0),
-            cmod(StatId::CritMultiplier, ModType::Base, 45.0),
-            cmod(StatId::Accuracy, ModType::Base, 650.0),
-            cmod(StatId::Evasion, ModType::Inc, 40.0),
-        ],
         EarnedSynergyPatch {
             critical_weakness_per_hit: 1,
             ..EarnedSynergyPatch::default()
         },
         Some(OffenseAxis::HitCrit),
         None,
-    );
-    pieces.push(hinekoras);
+    ) {
+        pieces.push(piece);
+    }
 
-    let garukhans = find_ir_keystone_piece(
+    if let Some(piece) = find_ir_keystone_piece(
         ir,
-        &["Garukhan's Resolve", "Bifurcated"],
-        "Garukhan's Resolve",
-        vec![
-            cmod(StatId::BifurcateCrit, ModType::Flag, 1.0),
-            cmod(StatId::CritMultiplier, ModType::Inc, 35.0),
-        ],
+        &["Garukhan's Resolve"],
         EarnedSynergyPatch {
             has_garukhans_resolve: true,
             ..EarnedSynergyPatch::default()
         },
         Some(OffenseAxis::HitCrit),
         None,
-    );
-    pieces.push(garukhans);
+    ) {
+        pieces.push(piece);
+    }
 
     // 2. Poison + Crit pair
-    let plaguefinger = find_ir_unique_piece(
+    if let Some(piece) = find_ir_unique_piece(
         ir,
         &["Plaguefinger", "Snakebite"],
-        ItemSlot::Gloves,
-        "Intricate Gloves",
-        "Gloves",
-        vec![cmod(StatId::Evasion, ModType::Inc, 60.0)],
-        vec![
-            cmod(StatId::PoisonChance, ModType::Base, 45.0),
-            cmod(StatId::AilmentMagnitude, ModType::More, 30.0),
-            cmod(StatId::ChaosDamage, ModType::Inc, 45.0),
-            cmod(StatId::Speed, ModType::Inc, 14.0),
-        ],
         EarnedSynergyPatch {
             wither_stacks_per_hit: 1,
             has_despair: true,
@@ -186,116 +153,47 @@ pub fn collect_shadow_synergy_pieces(ir: &GameIr) -> Vec<SynergyPiece> {
         },
         Some(OffenseAxis::Poison),
         None,
-    );
-    pieces.push(plaguefinger);
+    ) {
+        pieces.push(piece);
+    }
 
-    let crit_poison_focus = SynergyPiece {
-        name: "Nightblade Inevitability".to_string(),
-        kind: SynergyPieceKind::Keystone,
-        slot: None,
-        base_name: String::new(),
-        item_type: String::new(),
-        node_id: find_keystone_node_id(ir, &["Inevitable", "Critical"]),
-        local_mods: vec![],
-        global_mods: vec![
-            cmod(StatId::CritChance, ModType::Inc, 90.0),
-            cmod(StatId::CritMultiplier, ModType::Base, 55.0),
-            cmod(StatId::EnemyPoisonDuration, ModType::Inc, 30.0),
-        ],
-        earned_patch: EarnedSynergyPatch {
+    if let Some(piece) = find_ir_keystone_piece(
+        ir,
+        &["Inevitable"],
+        EarnedSynergyPatch {
             has_assassins_mark: true,
             critical_weakness_per_hit: 1,
             ..EarnedSynergyPatch::default()
         },
-        offense_hint: Some(OffenseAxis::Poison),
-        defense_hint: None,
-    };
-    pieces.push(crit_poison_focus);
+        Some(OffenseAxis::Poison),
+        None,
+    ) {
+        pieces.push(piece);
+    }
 
-    // 3. Trap + Darkness pair (Shadow Day-0 1.0.0)
-    let null_trap = SynergyPiece {
-        name: "Null Trap Core".to_string(),
-        kind: SynergyPieceKind::UniqueItem,
-        slot: Some(ItemSlot::Belt),
-        base_name: "Fine Belt".to_string(),
-        item_type: "Belt".to_string(),
-        node_id: None,
-        local_mods: vec![],
-        global_mods: vec![
-            cmod_kw(StatId::Damage, ModType::Inc, 30.0, KeywordFlags::Trap),
-            cmod(StatId::ChaosResist, ModType::Base, 20.0),
-        ],
-        earned_patch: EarnedSynergyPatch {
-            has_null_trap: true,
-            produces_darkness: true,
-            ..EarnedSynergyPatch::default()
-        },
-        offense_hint: Some(OffenseAxis::Trap),
-        defense_hint: None,
-    };
-    pieces.push(null_trap);
-
-    let engulf_darkness = SynergyPiece {
-        name: "Engulf in Darkness".to_string(),
-        kind: SynergyPieceKind::UniqueItem,
-        slot: Some(ItemSlot::Ring1),
-        base_name: "Amethyst Ring".to_string(),
-        item_type: "Ring".to_string(),
-        node_id: None,
-        local_mods: vec![],
-        global_mods: vec![
-            cmod(StatId::ChaosDamage, ModType::Inc, 40.0),
-            cmod(StatId::Speed, ModType::Inc, 12.0),
-        ],
-        earned_patch: EarnedSynergyPatch {
-            has_engulf_in_darkness: true,
-            has_dark_fortune: true,
-            has_impale_on_engulf: true,
-            ..EarnedSynergyPatch::default()
-        },
-        offense_hint: Some(OffenseAxis::Trap),
-        defense_hint: None,
-    };
-    pieces.push(engulf_darkness);
-
-    // 4. Chaos Inoculation + High-ES piece pair
-    let ci_keystone = find_ir_keystone_piece(
+    // 3. Chaos Inoculation + High-ES piece pair
+    if let Some(piece) = find_ir_keystone_piece(
         ir,
         &["Chaos Inoculation"],
-        "Chaos Inoculation",
-        vec![cmod(StatId::ChaosInoculation, ModType::Flag, 1.0)],
         EarnedSynergyPatch::default(),
         None,
         Some(DefenseAxis::Ci),
-    );
-    pieces.push(ci_keystone);
+    ) {
+        pieces.push(piece);
+    }
 
-    let high_es_armour = find_ir_unique_piece(
+    if let Some(piece) = find_ir_unique_piece(
         ir,
-        &["Ghostwrithe", "Atziri's Disdain", "Subterfuge Mask"],
-        ItemSlot::BodyArmour,
-        "Vile Robe",
-        "Body Armour",
-        vec![
-            cmod(StatId::EnergyShield, ModType::Base, 420.0),
-            cmod(StatId::EnergyShield, ModType::Inc, 160.0),
-            cmod(StatId::Evasion, ModType::Base, 350.0),
-        ],
-        vec![
-            cmod(StatId::EnergyShield, ModType::Inc, 65.0),
-            cmod(StatId::EnergyShieldRecharge, ModType::Inc, 40.0),
-            cmod(StatId::FireResist, ModType::Base, 25.0),
-            cmod(StatId::ColdResist, ModType::Base, 25.0),
-            cmod(StatId::LightningResist, ModType::Base, 25.0),
-        ],
+        &["Ghostwrithe", "Atziri's Disdain"],
         EarnedSynergyPatch {
             has_shroud: true,
             ..EarnedSynergyPatch::default()
         },
         None,
         Some(DefenseAxis::Ci),
-    );
-    pieces.push(high_es_armour);
+    ) {
+        pieces.push(piece);
+    }
 
     // 5. Additional IR-extracted Shadow-scope uniques (up to 6) for broad coverage.
     let mut ir_extras = collect_ir_shadow_uniques(ir, 6);
@@ -311,19 +209,13 @@ pub fn collect_shadow_synergy_pieces(ir: &GameIr) -> Vec<SynergyPiece> {
     pieces
 }
 
-#[allow(clippy::too_many_arguments)]
 fn find_ir_unique_piece(
     ir: &GameIr,
     names: &[&str],
-    fallback_slot: ItemSlot,
-    fallback_base: &str,
-    fallback_type: &str,
-    fallback_local: Vec<CompiledMod>,
-    fallback_global: Vec<CompiledMod>,
     earned_patch: EarnedSynergyPatch,
     offense_hint: Option<OffenseAxis>,
     defense_hint: Option<DefenseAxis>,
-) -> SynergyPiece {
+) -> Option<SynergyPiece> {
     for candidate_name in names {
         if let Some(unique) = ir
             .uniques
@@ -331,77 +223,51 @@ fn find_ir_unique_piece(
             .find(|u| u.name.eq_ignore_ascii_case(candidate_name))
         {
             let (local_mods, global_mods) = split_unique_mods(ir, unique);
-            if !local_mods.is_empty() || !global_mods.is_empty() {
-                return SynergyPiece {
-                    name: unique.name.clone(),
-                    kind: SynergyPieceKind::UniqueItem,
-                    slot: slot_for_item_type(&unique.item_type).or(Some(fallback_slot)),
-                    base_name: unique.base_name.clone(),
-                    item_type: unique.item_type.clone(),
-                    node_id: None,
-                    local_mods,
-                    global_mods,
-                    earned_patch,
-                    offense_hint,
-                    defense_hint,
-                };
+            if local_mods.is_empty() && global_mods.is_empty() {
+                continue;
             }
+            return Some(SynergyPiece {
+                name: unique.name.clone(),
+                kind: SynergyPieceKind::UniqueItem,
+                slot: slot_for_item_type(&unique.item_type),
+                base_name: unique.base_name.clone(),
+                item_type: unique.item_type.clone(),
+                node_id: None,
+                local_mods,
+                global_mods,
+                earned_patch,
+                offense_hint,
+                defense_hint,
+            });
         }
     }
-
-    SynergyPiece {
-        name: names[0].to_string(),
-        kind: SynergyPieceKind::UniqueItem,
-        slot: Some(fallback_slot),
-        base_name: fallback_base.to_string(),
-        item_type: fallback_type.to_string(),
-        node_id: None,
-        local_mods: fallback_local,
-        global_mods: fallback_global,
-        earned_patch,
-        offense_hint,
-        defense_hint,
-    }
+    None
 }
 
 fn find_ir_keystone_piece(
     ir: &GameIr,
     names: &[&str],
-    canonical_name: &str,
-    fallback_mods: Vec<CompiledMod>,
     earned_patch: EarnedSynergyPatch,
     offense_hint: Option<OffenseAxis>,
     defense_hint: Option<DefenseAxis>,
-) -> SynergyPiece {
-    if let Some(node_id) = find_keystone_node_id(ir, names) {
-        return SynergyPiece {
-            name: canonical_name.to_string(),
-            kind: SynergyPieceKind::Keystone,
-            slot: None,
-            base_name: String::new(),
-            item_type: String::new(),
-            node_id: Some(node_id),
-            local_mods: Vec::new(),
-            global_mods: fallback_mods,
-            earned_patch,
-            offense_hint,
-            defense_hint,
-        };
-    }
-
-    SynergyPiece {
-        name: canonical_name.to_string(),
+) -> Option<SynergyPiece> {
+    let node_id = find_keystone_node_id(ir, names)?;
+    let node = ir.passive_graph.node(node_id)?;
+    Some(SynergyPiece {
+        name: node.name.clone(),
         kind: SynergyPieceKind::Keystone,
         slot: None,
         base_name: String::new(),
         item_type: String::new(),
-        node_id: None,
+        node_id: Some(node_id),
         local_mods: Vec::new(),
-        global_mods: fallback_mods,
+        // Node mods for screener scoring; application allocates the node,
+        // so they are not re-added as item mods.
+        global_mods: slice_mods(ir, node.mod_offset, node.mod_len).to_vec(),
         earned_patch,
         offense_hint,
         defense_hint,
-    }
+    })
 }
 
 fn find_keystone_node_id(ir: &GameIr, names: &[&str]) -> Option<u32> {
@@ -510,11 +376,12 @@ fn split_unique_mods(
             | "Mace"
             | "Crossbow"
             | "Wand"
+            | "Sceptre"
             | "Flail"
     );
     for m in slice_mods(ir, unique.mod_offset, unique.mod_len) {
         let name = ir.stat_name(m.stat);
-        if (is_weapon && pob_calc::weapon::is_local_weapon_stat(name))
+        if (is_weapon && pob_calc::weapon::is_local_weapon_mod(name, m))
             || (is_armour && pob_calc::weapon::is_local_armour_stat(name))
         {
             local.push(*m);
@@ -541,9 +408,10 @@ fn slot_for_item_type(item_type: &str) -> Option<ItemSlot> {
         "Ring" => Some(ItemSlot::Ring2),
         "Belt" => Some(ItemSlot::Belt),
         "Quiver" | "Shield" | "Buckler" | "Focus" => Some(ItemSlot::Weapon2),
-        "Bow" | "Quarterstaff" | "Staff" | "Spear" | "Claw" | "Dagger" | "Crossbow" => {
-            Some(ItemSlot::Weapon1)
-        }
+        "Bow" | "Quarterstaff" | "Staff" | "Warstaff" | "Spear" | "Claw" | "Dagger"
+        | "Crossbow" | "Wand" | "Sceptre" | "Sword" | "Axe" | "Mace" | "Flail" | "Talisman"
+        | "One Hand Sword" | "One Hand Axe" | "One Hand Mace" | "Two Hand Sword"
+        | "Two Hand Axe" | "Two Hand Mace" => Some(ItemSlot::Weapon1),
         _ => None,
     }
 }
@@ -558,7 +426,11 @@ pub fn apply_synergy_piece(ir: &GameIr, candidate: &mut CandidateBuild, piece: &
             item.item_type = piece.item_type.clone();
             item.is_unique = true;
             item.unique_name = piece.name.clone();
-            item.required_level = 1;
+            item.required_level = ir
+                .bases
+                .iter()
+                .find(|b| b.name.eq_ignore_ascii_case(&piece.base_name))
+                .map_or(1, |b| b.req_level);
             item.local_mods = piece.local_mods.clone();
             item.global_mods = piece.global_mods.clone();
             item.skip_base_implicits = false;
@@ -574,9 +446,16 @@ pub fn apply_synergy_piece(ir: &GameIr, candidate: &mut CandidateBuild, piece: &
         SynergyPieceKind::Keystone => {
             if let Some(node_id) = piece.node_id
                 && ir.passive_graph.node(node_id).is_some()
-                && !candidate.calc_input.disconnected_allocations.contains(node_id)
+                && !candidate
+                    .calc_input
+                    .disconnected_allocations
+                    .contains(node_id)
             {
-                candidate.calc_input.disconnected_allocations.from_nothing.push(node_id);
+                candidate
+                    .calc_input
+                    .disconnected_allocations
+                    .from_nothing
+                    .push(node_id);
                 candidate.disconnected.from_nothing.push(node_id);
             } else if !piece.global_mods.is_empty() {
                 // Synthetic keystone fallback: attach its compiled mods via a ring/belt slot
@@ -758,6 +637,31 @@ pub fn atomic_pair_mutation(
         return false;
     }
 
+    // Synergy uniques must clear the same stage-level and exporter
+    // renderability gates as knapsack uniques; otherwise exported builds
+    // would silently lose stats.
+    for piece in [piece_a, piece_b] {
+        if piece.kind != SynergyPieceKind::UniqueItem {
+            continue;
+        }
+        let Some(slot) = piece.slot else {
+            return false;
+        };
+        let base_req = ir
+            .bases
+            .iter()
+            .find(|b| b.name.eq_ignore_ascii_case(&piece.base_name))
+            .map_or(1, |b| u32::from(b.req_level));
+        if base_req > candidate.level {
+            return false;
+        }
+        let mut mods = piece.local_mods.clone();
+        mods.extend(piece.global_mods.iter().copied());
+        if !crate::affix_pool::unique_mods_renderable(ir, &mods, slot, &piece.item_type) {
+            return false;
+        }
+    }
+
     let unique_pieces_needed = usize::from(piece_a.kind == SynergyPieceKind::UniqueItem)
         + usize::from(piece_b.kind == SynergyPieceKind::UniqueItem);
     if unique_pieces_needed > max_uniques {
@@ -814,9 +718,9 @@ mod tests {
         ActiveSkillInput, ArmourBaseStats, CalcBuildInput, EquipmentSet, ParsedItem, QuestRewards,
         WeaponBaseStats,
     };
-    use pob_ir::schema::{SkillIr, SkillLevelIr, StatSetIr};
+    use pob_ir::schema::{SkillIr, SkillLevelIr, StatSetIr, UniqueItemIr};
     use pob_ir::stat_ids::baseline_stat_names;
-    use pob_ir::{ClassInfo, GameIr, PassiveGraph};
+    use pob_ir::{ClassInfo, GameIr, PassiveGraph, PassiveNode};
     use pob_sim::{EarnedSources, SimConfig};
 
     use super::*;
@@ -872,6 +776,13 @@ mod tests {
             ..Default::default()
         };
 
+        let mods = vec![
+            cmod(StatId::CritChance, ModType::Inc, 120.0),
+            cmod(StatId::CritMultiplier, ModType::Base, 45.0),
+            cmod(StatId::Accuracy, ModType::Base, 650.0),
+            cmod(StatId::BifurcateCrit, ModType::Flag, 1.0),
+            cmod(StatId::CritMultiplier, ModType::Inc, 35.0),
+        ];
         GameIr {
             pob_version: "0_5".to_string(),
             stat_names,
@@ -880,12 +791,24 @@ mod tests {
                 "PlayerHasDarkness".to_string(),
                 "Shroud".to_string(),
             ],
-            mods: vec![],
+            mods,
             tags: vec![],
             passive_graph: PassiveGraph {
-                nodes: vec![],
+                nodes: vec![PassiveNode {
+                    id: 9999,
+                    name: "Garukhan's Resolve".to_string(),
+                    node_type: PassiveNodeType::Keystone,
+                    ascendancy_id: None,
+                    is_attribute_node: false,
+                    mod_offset: 3,
+                    mod_len: 2,
+                    adj_offset: 0,
+                    adj_len: 0,
+                    x: 0.0,
+                    y: 0.0,
+                }],
                 adjacency: vec![],
-                dense_index: vec![],
+                dense_index: vec![(9999, 0)],
                 classes: vec![ClassInfo {
                     class_id: 10,
                     name: "Monk".to_string(),
@@ -900,9 +823,17 @@ mod tests {
             },
             skills: vec![skill],
             bases: vec![],
-            uniques: vec![],
+            uniques: vec![UniqueItemIr {
+                name: "Hinekora's Sight".to_string(),
+                base_name: "Solar Amulet".to_string(),
+                item_type: "Amulet".to_string(),
+                mod_offset: 0,
+                mod_len: 3,
+            }],
             affixes: vec![],
             runes: vec![],
+            mod_templates: vec![],
+            ailment_thresholds: vec![],
             patch_constants: Default::default(),
         }
     }

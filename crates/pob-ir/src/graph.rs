@@ -139,8 +139,16 @@ impl AttributeChoice {
 /// attribute highway node. The assignment is stored as three counters instead
 /// of baking a fixed attribute into the tree.
 #[derive(
-    Debug, Clone, Default, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
-    serde::Serialize, serde::Deserialize,
+    Debug,
+    Clone,
+    Default,
+    PartialEq,
+    Eq,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+    serde::Serialize,
+    serde::Deserialize,
 )]
 pub struct HighwayAttributePool {
     /// Node ids that may receive an attribute assignment.
@@ -215,8 +223,16 @@ impl HighwayAttributePool {
 
 /// Passive nodes that are legal without a path back to the class start.
 #[derive(
-    Debug, Clone, Default, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
-    serde::Serialize, serde::Deserialize,
+    Debug,
+    Clone,
+    Default,
+    PartialEq,
+    Eq,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+    serde::Serialize,
+    serde::Deserialize,
 )]
 pub struct DisconnectedAllocations {
     /// Anointed nodes.
@@ -338,7 +354,9 @@ pub enum GraphError {
         ascendancy_id: u32,
     },
     /// A node does not belong to the selected ascendancy subtree.
-    #[error("passive node {node_id} does not belong to ascendancy {ascendancy_id} of class {class_id}")]
+    #[error(
+        "passive node {node_id} does not belong to ascendancy {ascendancy_id} of class {class_id}"
+    )]
     NodeNotInAscendancy {
         /// Node id.
         node_id: u32,
@@ -660,11 +678,9 @@ impl PassiveGraph {
         }
 
         let is_connected = |allocated: &[u32]| match disconnected {
-            Some(disconnected) => self.is_connected_with_disconnected(
-                class_start_node_id,
-                allocated,
-                disconnected,
-            ),
+            Some(disconnected) => {
+                self.is_connected_with_disconnected(class_start_node_id, allocated, disconnected)
+            }
             None => self.is_connected(class_start_node_id, allocated),
         };
 
@@ -1105,11 +1121,9 @@ impl ArchivedPassiveGraph {
         }
 
         let is_connected = |allocated: &[u32]| match disconnected {
-            Some(disconnected) => self.is_connected_with_disconnected(
-                class_start_node_id,
-                allocated,
-                disconnected,
-            ),
+            Some(disconnected) => {
+                self.is_connected_with_disconnected(class_start_node_id, allocated, disconnected)
+            }
             None => self.is_connected(class_start_node_id, allocated),
         };
 
@@ -1486,7 +1500,12 @@ mod tests {
     fn nodes_in_radius_filters_by_euclidean_distance() {
         let mut g = line_graph();
         // Set coordinates for nodes 1, 2, 3, 4.
-        for (id, x, y) in [(1, 0.0, 0.0), (2, 30.0, 40.0), (3, 100.0, 0.0), (4, 0.0, 200.0)] {
+        for (id, x, y) in [
+            (1, 0.0, 0.0),
+            (2, 30.0, 40.0),
+            (3, 100.0, 0.0),
+            (4, 0.0, 200.0),
+        ] {
             let idx = g.node_index(id).expect("node exists");
             g.nodes[idx].x = x;
             g.nodes[idx].y = y;
@@ -1512,8 +1531,15 @@ mod tests {
             megalomaniac: Vec::new(),
         };
         assert!(g.is_connected_with_disconnected(1, &[2, 200, 300], &disconnected));
-        g.validate_dual_weapon_set_with_disconnected(1, &[2, 200], &[100], &[300], 24, &disconnected)
-            .expect("anoints and From Nothing pass connectivity");
+        g.validate_dual_weapon_set_with_disconnected(
+            1,
+            &[2, 200],
+            &[100],
+            &[300],
+            24,
+            &disconnected,
+        )
+        .expect("anoints and From Nothing pass connectivity");
     }
 
     #[test]
@@ -1554,14 +1580,14 @@ mod tests {
     fn ascendancy_nodes_and_validation_work() {
         use super::{AscendancyInfo, ClassInfo};
         let mut g = graph(&[
-            (1, &[2]),          // main class start
-            (2, &[1, 10]),      // main tree node touching asc start or path
-            (10, &[11, 12]),    // asc 1 start
-            (11, &[10, 13]),    // asc 1 small
-            (12, &[10]),        // asc 1 small
-            (13, &[11, 2]),     // asc 1 notable (connects out to main node 2 like Pathfinder!)
-            (20, &[21]),        // asc 2 start (even same ascend_id in diff class)
-            (21, &[20]),        // asc 2 small
+            (1, &[2]),       // main class start
+            (2, &[1, 10]),   // main tree node touching asc start or path
+            (10, &[11, 12]), // asc 1 start
+            (11, &[10, 13]), // asc 1 small
+            (12, &[10]),     // asc 1 small
+            (13, &[11, 2]),  // asc 1 notable (connects out to main node 2 like Pathfinder!)
+            (20, &[21]),     // asc 2 start (even same ascend_id in diff class)
+            (21, &[20]),     // asc 2 small
         ]);
         for id in [10_u32, 20] {
             let idx = g.node_index(id).unwrap();

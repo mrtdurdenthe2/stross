@@ -132,6 +132,11 @@ pub struct BuildExportAudit {
     pub rank: usize,
     pub build_id: String,
     pub stage: ProgressionStage,
+    pub effective_dps: f64,
+    pub pob_sheet_dps: f64,
+    pub smooth_ehp: f64,
+    pub weapon: Option<String>,
+    pub offhand: Option<String>,
     pub max_drift: f64,
     pub worst_metric: String,
     pub all_legal: bool,
@@ -310,6 +315,11 @@ pub fn run_audit(options: &AuditOptions) -> Result<AuditReport> {
         &options.pob_dir,
         workers,
         options.max_drift,
+        &SimConfig {
+            seed: options.seed,
+            shadow_overlay: primary_cfg.shadow_overlay.clone(),
+            ..SimConfig::default()
+        },
     )?;
 
     // Suite (B): Blind Historical Sanity Test on PoE 2 `0_5` (unconstrained, overlay off).
@@ -361,6 +371,7 @@ fn run_zero_drift_export(
     pob_dir: &std::path::Path,
     workers: usize,
     max_drift: f64,
+    sim_config: &SimConfig,
 ) -> Result<ZeroDriftExportReport> {
     let mut exported_builds = Vec::with_capacity(winners.len());
     for winner in winners {
@@ -547,7 +558,8 @@ fn run_zero_drift_export(
         };
 
         // 2. Legality & clean config audit.
-        let native = engine.evaluate(ir, &exported.calc_input, &mut scratch);
+        let snapshot = engine.prepare_snapshot(ir, &exported.calc_input);
+        let native = engine.evaluate_tree_delta(ir, &snapshot, &[], &[], &mut scratch);
         let mut all_legal = native.legality.is_legal();
         if !all_legal {
             for v in native.legality.iter() {
@@ -610,9 +622,7 @@ fn run_zero_drift_export(
                     }
                     "enemyDistance" => {
                         cfg.number
-                            == Some(f64::from(
-                                exported.calc_input.enemy_config.enemy_distance,
-                            ))
+                            == Some(f64::from(exported.calc_input.enemy_config.enemy_distance))
                     }
                     _ => false,
                 };
@@ -657,10 +667,29 @@ fn run_zero_drift_export(
             passed_builds += 1;
         }
 
+        let mut profile =
+            SimBuildProfile::from_calc_output(&snapshot, &native, candidate.earned_sources.clone());
+        profile.main_skill.weapon_set = exported.calc_input.effective_weapon_set();
+        let exported_sim = simulate_boss(&profile, sim_config);
         audits.push(BuildExportAudit {
             rank: idx + 1,
             build_id: exported.build_id.clone(),
             stage: exported.stage,
+            effective_dps: exported_sim.effective_dps,
+            pob_sheet_dps: oracle.total_dps,
+            smooth_ehp: native.smooth_ehp,
+            weapon: exported
+                .calc_input
+                .items
+                .weapon1
+                .as_ref()
+                .map(|item| item.base_name.clone()),
+            offhand: exported
+                .calc_input
+                .items
+                .weapon2
+                .as_ref()
+                .map(|item| item.base_name.clone()),
             max_drift: build_max_drift,
             worst_metric,
             all_legal,

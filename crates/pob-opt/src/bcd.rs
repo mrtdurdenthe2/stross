@@ -7,14 +7,15 @@ use std::cmp::Ordering;
 
 use pob_calc::{
     ActiveSkillInput, ArmourBaseStats, CalcBuildInput, CalcEngine, CalcOutput, CatalystKind,
-    CatalystQuality, CharmInput, CompiledMod, EquipmentSet, FlaskInput, FlaskKind, ItemSlot,
-    KeywordFlags, ModFlags, ModType, ParsedItem, PersistentSpiritSkill, QuestRewards, RuneSocket,
-    ScratchEval, StatId, SupportGemInput, WeaponBaseStats,
+    CatalystQuality, CompiledMod, EquipmentSet, FlaskInput, FlaskKind, ItemSlot, KeywordFlags,
+    ModFlags, ModType, ParsedItem, QuestRewards, RuneSocket, ScratchEval, StatId, SupportGemInput,
+    WeaponBaseStats,
 };
 use pob_ir::schema::{BaseItemIr, GameIr, SkillIr};
 use pob_ir::{DisconnectedAllocations, HighwayAttributePool, PassiveNodeType, Tag};
 use pob_sim::{EarnedSources, SimConfig};
 use rand::Rng;
+use rand::seq::IteratorRandom;
 use rand_chacha::ChaCha8Rng;
 use rustc_hash::FxHashSet;
 
@@ -39,6 +40,12 @@ pub struct BcdOutcome {
     pub best: EvaluatedCandidate,
     pub cycle_snapshots: Vec<EvaluatedCandidate>,
     pub evaluations_performed: u64,
+    /// Unique indices actually trial-equipped during the knapsack.
+    pub considered_uniques: Vec<usize>,
+    /// Affix indices admitted by a concrete, legal equipment slot.
+    pub considered_affixes: FxHashSet<usize>,
+    /// Auxiliary skill ids actually trialled during aux optimisation.
+    pub considered_aux: Vec<String>,
 }
 
 /// Run `config.bcd_cycles` cycles of Block Coordinate Descent for `(niche, stage)`.
@@ -103,7 +110,10 @@ pub fn run_bcd_with_tree(
         shadow_overlay: config.shadow_overlay.clone(),
         ..SimConfig::default()
     };
+    crate::affix_pool::start_slot_pools();
 
+    let mut considered_uniques: Vec<usize> = Vec::new();
+    let mut considered_aux: Vec<String> = Vec::new();
     let (mut candidate, mut selected_terminals) = build_initial_candidate(
         ir,
         niche,
@@ -113,6 +123,8 @@ pub fn run_bcd_with_tree(
         contracted,
         jewel_radii,
         pruned,
+        &mut considered_aux,
+        &sim_cfg,
     );
 
     let engine = CalcEngine::new();
@@ -122,6 +134,15 @@ pub fn run_bcd_with_tree(
     let cycles = config.bcd_cycles.max(1);
     for cycle in 0..cycles {
         // Block 1: Freeze gear/supports -> Graph-Aware SA over contracted passive tree.
+        // Late searches a strictly larger space (more passives, ilvl-100
+        // affixes, 5 supports) than Mid/Early; equal budgets under-converge
+        // Late and let Mid winners dominate pooled rankings. Scale the SA
+        // budget by stage to compensate.
+        let sa_iterations = match stage {
+            ProgressionStage::Early => (config.sa_iterations_per_cycle.max(10) * 3) / 4,
+            ProgressionStage::Mid => config.sa_iterations_per_cycle.max(10),
+            ProgressionStage::Late => (config.sa_iterations_per_cycle.max(10) * 3) / 2,
+        };
         let b1_evals = optimize_tree_sa(
             ir,
             &engine,
@@ -129,7 +150,7 @@ pub fn run_bcd_with_tree(
             &budget,
             &mut candidate,
             &mut selected_terminals,
-            config.sa_iterations_per_cycle.max(10),
+            sa_iterations,
             &mut scratch,
             rng,
         );
@@ -147,6 +168,7 @@ pub fn run_bcd_with_tree(
             &mut scratch,
             cycle,
             rng,
+            &mut considered_uniques,
         );
         evals += b2_evals;
 
@@ -156,16 +178,93 @@ pub fn run_bcd_with_tree(
             &engine,
             &budget,
             pruned,
-            config.top_support_candidates,
-            cycle,
+            if cycle == 0 {
+                config.top_support_candidates.clamp(16, 32)
+            } else {
+                16
+            },
             &mut candidate,
             &mut scratch,
+            None,
         );
         evals += b3_evals;
     }
 
     if stage != ProgressionStage::Early && !ir.skills.is_empty() {
-        evals += optimize_auxiliary_skills(ir, &engine, &budget, &mut candidate, &mut scratch);
+        evals += optimize_auxiliary_skills(
+            ir,
+            &engine,
+            &budget,
+            &mut candidate,
+            &mut scratch,
+            &mut considered_aux,
+            &sim_cfg,
+        );
+    }
+    if find_active_skill(ir, &candidate.main_skill_id).is_some_and(|skill| {
+        skill
+            .tags
+            .iter()
+            .any(|tag| tag.eq_ignore_ascii_case("spell"))
+    }) {
+        evals += optimize_supports_sweep(
+            ir,
+            &engine,
+            &budget,
+            pruned,
+            config.top_support_candidates,
+            &mut candidate,
+            &mut scratch,
+            Some(&sim_cfg),
+        );
+        let mut sustain_trial = candidate.clone();
+        sustain_trial.calc_input.auxiliary_skills.retain(|active| {
+            !find_active_skill(ir, &active.skill_id)
+                .is_some_and(|skill| skill.stat_sets.iter().any(|set| set.spirit_cost > 0.0))
+        });
+        if sustain_trial.calc_input.auxiliary_skills.len()
+            != candidate.calc_input.auxiliary_skills.len()
+        {
+            sync_earned_conditions(ir, &mut sustain_trial);
+            evals += optimize_supports_sweep(
+                ir,
+                &engine,
+                &budget,
+                pruned,
+                config.top_support_candidates,
+                &mut sustain_trial,
+                &mut scratch,
+                Some(&sim_cfg),
+            );
+            let score = |candidate: &CandidateBuild, scratch: &mut ScratchEval| {
+                let summary =
+                    evaluate_candidate(ir, &engine, candidate, &budget, &sim_cfg, scratch);
+                (summary.feasible, summary.sim.effective_dps)
+            };
+            evals += 2;
+            if score(&sustain_trial, &mut scratch) > score(&candidate, &mut scratch) {
+                candidate = sustain_trial;
+            }
+        }
+        let mut incumbent =
+            evaluate_candidate(ir, &engine, &candidate, &budget, &sim_cfg, &mut scratch);
+        evals += 1;
+        if incumbent.sim.is_oom {
+            let mut trial = candidate.clone();
+            let level = trial.calc_input.main_skill.level;
+            for lower_level in ((level.saturating_sub(4).max(1))..level).rev() {
+                trial.calc_input.main_skill.level = lower_level;
+                let summary =
+                    evaluate_candidate(ir, &engine, &trial, &budget, &sim_cfg, &mut scratch);
+                evals += 1;
+                if (summary.feasible, summary.sim.effective_dps)
+                    > (incumbent.feasible, incumbent.sim.effective_dps)
+                {
+                    candidate = trial.clone();
+                    incumbent = summary;
+                }
+            }
+        }
     }
     let summary = evaluate_candidate(ir, &engine, &candidate, &budget, &sim_cfg, &mut scratch);
     evals += 1;
@@ -178,6 +277,9 @@ pub fn run_bcd_with_tree(
         cycle_snapshots: vec![best.clone()],
         best,
         evaluations_performed: evals,
+        considered_uniques,
+        considered_affixes: crate::affix_pool::finish_slot_pools(),
+        considered_aux,
     }
 }
 
@@ -266,6 +368,18 @@ pub fn discover_jewel_radii(
         })
         .collect();
     sockets.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+    // Radius-jewel labels come from the IR's jewel uniques (sorted by name),
+    // never from hardcoded item names.
+    let mut jewel_labels: Vec<&str> = ir
+        .uniques
+        .iter()
+        .filter(|u| u.item_type.eq_ignore_ascii_case("Jewel"))
+        .map(|u| u.name.as_str())
+        .collect();
+    jewel_labels.sort_unstable();
+    if jewel_labels.len() < 2 {
+        jewel_labels = vec!["Jewel"; 2];
+    }
     sockets
         .into_iter()
         .take(2)
@@ -273,11 +387,7 @@ pub fn discover_jewel_radii(
         .map(|(idx, (_, socket_node_id))| JewelRadiusMod {
             socket_node_id,
             radius: 1200.0,
-            label: if idx == 0 {
-                "Against the Darkness".to_string()
-            } else {
-                "Time-Lost Diamond".to_string()
-            },
+            label: jewel_labels[idx].to_string(),
             small_node_bonus_pct: 12.0,
             notable_bonus_pct: 25.0,
         })
@@ -294,6 +404,8 @@ fn build_initial_candidate(
     contracted: &ContractedTree,
     jewel_radii: &[JewelRadiusMod],
     pruned: &PrunedSearchSpace,
+    considered_aux: &mut Vec<String>,
+    sim_config: &SimConfig,
 ) -> (CandidateBuild, Vec<usize>) {
     let stage = budget.stage;
     let level = stage.level();
@@ -346,12 +458,27 @@ fn build_initial_candidate(
         .map(|s| s.skill_id.clone())
         .collect();
 
-    let (weapon_type, offhand_type) = choose_weapon_types(skill_ir, niche);
+    let weapon_combos = weapon_candidates(ir, skill_ir, niche);
+    let primary_combo = weapon_combos.first().cloned().unwrap_or(WeaponCombo {
+        weapon_type: "Quarterstaff".to_string(),
+        offhand_type: None,
+    });
+    let weapon_type: &str = &primary_combo.weapon_type;
+    let offhand_type: Option<&str> = primary_combo.offhand_type.as_deref();
+    let is_caster_weapon =
+        skill_ir.is_some_and(|s| s.tags.iter().any(|t| t.eq_ignore_ascii_case("spell")));
     let skill_tag = skill_gem_level_tag(skill_ir, weapon_type, niche);
     let (weapon1, weapon_base_name) = if weapon_type == "None" {
         (None, "Unarmed".to_string())
     } else {
-        let weapon_base = pick_best_base(ir, weapon_type, level, true, niche.defense);
+        let weapon_base = pick_best_base_for(
+            ir,
+            weapon_type,
+            level,
+            true,
+            niche.defense,
+            is_caster_weapon,
+        );
         let name = weapon_base
             .map(|b| b.name.clone())
             .unwrap_or_else(|| format!("Rare {weapon_type}"));
@@ -455,13 +582,7 @@ fn build_initial_candidate(
 
     let disconnected = DisconnectedAllocations::default();
 
-    let flasks = default_flasks(stage, niche.defense);
-    let charms = default_charms(stage);
-    let persistent_spirit_skills = if stage == ProgressionStage::Early || !ir.skills.is_empty() {
-        Vec::new()
-    } else {
-        default_spirit_skills(niche, stage)
-    };
+    let flasks = default_flasks(ir, stage, niche.defense);
 
     // Secondary skill parts (e.g. Snipe's Explosion) are damage components of
     // the main part, not standalone main parts: PoB2 evaluates the selected
@@ -481,10 +602,10 @@ fn build_initial_candidate(
         disconnected_allocations: disconnected.clone(),
         active_weapon_set: 1,
         items: equipment,
-        charms,
+        charms: Vec::new(),
         flasks,
         jewels: Vec::new(),
-        persistent_spirit_skills,
+        persistent_spirit_skills: Vec::new(),
         main_skill: ActiveSkillInput {
             skill_id: niche.main_skill.clone(),
             level: gem_level,
@@ -505,9 +626,10 @@ fn build_initial_candidate(
     // at melee range. IR tags are lowercase, so compare case-insensitively
     // (this also covers thrown Concoctions, which are projectiles).
     let is_ranged = skill_ir.is_some_and(|s| {
-        s.tags.iter().any(|t| {
-            t.eq_ignore_ascii_case("projectile") || t.eq_ignore_ascii_case("bow")
-        }) || s.weapon_types.iter().any(|w| w.eq_ignore_ascii_case("Bow"))
+        s.tags
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("projectile") || t.eq_ignore_ascii_case("bow"))
+            || s.weapon_types.iter().any(|w| w.eq_ignore_ascii_case("Bow"))
     });
     if is_ranged {
         calc_input.enemy_config.enemy_distance = 45.0;
@@ -559,18 +681,25 @@ fn build_initial_candidate(
     candidate.suffix_tax = suffix_tax;
     candidate.highway_pool = candidate.calc_input.attribute_pool.clone();
     if stage != ProgressionStage::Early && !ir.skills.is_empty() {
-        optimize_auxiliary_skills(ir, &engine, budget, &mut candidate, &mut scratch);
+        optimize_auxiliary_skills(
+            ir,
+            &engine,
+            budget,
+            &mut candidate,
+            &mut scratch,
+            considered_aux,
+            sim_config,
+        );
     }
     sync_earned_conditions(ir, &mut candidate);
 
     (candidate, selected_terminals)
 }
 
-fn base_sub_type(ir: &GameIr, item: &ParsedItem) -> String {
+fn item_base<'a>(ir: &'a GameIr, item: &ParsedItem) -> Option<&'a BaseItemIr> {
     ir.bases
         .iter()
         .find(|b| b.name.eq_ignore_ascii_case(&item.base_name))
-        .map_or_else(|| item.item_type.clone(), |b| b.sub_type.clone())
 }
 
 /// Replace template mods on every equipped slot with real per-slot IR affix
@@ -596,144 +725,92 @@ fn apply_initial_affixes(
         ItemSlot::Ring2,
         ItemSlot::Belt,
     ] {
-        let sub_type = match slot_mut(equipment, slot).as_ref() {
-            Some(item) if !item.is_unique => base_sub_type(ir, item),
-            _ => continue,
-        };
-        let item = slot_mut(equipment, slot).as_mut().expect("checked above");
-        let pool = slot_pool(
-            ir,
-            &pruned.candidate_affix_indices,
-            slot,
-            &item.item_type.clone(),
-            &sub_type,
-            is_two_hand_weapon(&item.item_type),
-            niche,
-        );
-        // Reserve one suffix slot per item for the defensive suffix tax
-        // (resists/chaos/attributes); offensive suffixes are topped up by
-        // `fill_remaining_offensive_suffixes` after the tax is placed.
-        let chosen = pick_affixes(ir, &pool, 3, 2);
-        if chosen.is_empty() {
+        let Some(item) = slot_mut(equipment, slot)
+            .as_mut()
+            .filter(|item| !item.is_unique)
+        else {
             continue;
-        }
-        let mut local = Vec::new();
-        let mut globals = Vec::new();
-        let mut prefixes = 0_u8;
-        let mut suffixes = 0_u8;
-        for &idx in &chosen {
-            route_affix_mods(ir, slot, &item.item_type.clone(), idx, &mut local, &mut globals);
-            match ir.affixes[idx].affix_type.as_str() {
-                "Prefix" => prefixes = prefixes.saturating_add(1),
-                _ => suffixes = suffixes.saturating_add(1),
-            }
-            picks.push(AffixPick {
-                slot,
-                affix_index: idx,
-            });
-        }
-        item.local_mods = local;
-        item.global_mods = globals;
-        item.prefix_count = prefixes;
-        item.suffix_count = suffixes;
+        };
+        picks.extend(apply_slot_affixes(ir, slot, item, niche, pruned));
     }
     picks
 }
 
-fn default_flasks(stage: ProgressionStage, defense: DefenseAxis) -> Vec<FlaskInput> {
-    let (life_rec, mana_rec) = match stage {
-        ProgressionStage::Early => (220.0, 120.0),
-        ProgressionStage::Mid => (650.0, 320.0),
-        ProgressionStage::Late => (1050.0, 480.0),
+fn apply_slot_affixes(
+    ir: &GameIr,
+    slot: ItemSlot,
+    item: &mut ParsedItem,
+    niche: &NicheKey,
+    pruned: &PrunedSearchSpace,
+) -> Vec<AffixPick> {
+    let Some(base) = item_base(ir, item) else {
+        return Vec::new();
     };
-    let mut flasks = vec![FlaskInput {
-        name: "Ultimate Mana Flask".to_string(),
-        kind: FlaskKind::Mana,
-        active: true,
-        recovery_amount: mana_rec,
-        duration_s: 3.5,
-        instant_fraction: 0.25,
-        // Ultimate Mana Flask: 80 max charges, 10 per use; passive generation
-        // 0.15/s base (scales with stage flask quality/tree belt mods in calc).
-        max_charges: 80.0,
-        charges_per_use: 10.0,
-        charges_per_s: 0.15,
-        mods: vec![],
-    }];
-    if defense != DefenseAxis::Ci {
-        flasks.push(FlaskInput {
-            name: "Ultimate Life Flask".to_string(),
-            kind: FlaskKind::Life,
-            active: true,
-            recovery_amount: life_rec,
-            duration_s: 3.5,
-            instant_fraction: 0.25,
-            max_charges: 50.0,
-            charges_per_use: 10.0,
-            charges_per_s: 0.0,
-            mods: vec![],
-        });
-    }
-    flasks
-}
-
-fn default_charms(stage: ProgressionStage) -> Vec<CharmInput> {
-    let res_val = match stage {
-        ProgressionStage::Early => 10.0,
-        ProgressionStage::Mid => 15.0,
-        ProgressionStage::Late => 20.0,
-    };
-    vec![CharmInput {
-        name: "Thawing Charm".to_string(),
-        active: true,
-        mods: vec![cmod(StatId::ColdResist, ModType::Base, res_val)],
-        charges_used: 40,
-        max_charges: 80,
-        duration_s: 3.0,
-    }]
-}
-
-fn default_spirit_skills(niche: &NicheKey, stage: ProgressionStage) -> Vec<PersistentSpiritSkill> {
-    if stage == ProgressionStage::Early {
+    let pool = slot_pool(ir, &pruned.candidate_affix_indices, slot, base, niche);
+    // Reserve one suffix slot per item for the defensive suffix tax
+    // (resists/chaos/attributes); offensive suffixes are topped up by
+    // `fill_remaining_offensive_suffixes` after the tax is placed.
+    let chosen = pick_affixes(ir, &pool, 3, 2);
+    if chosen.is_empty() {
         return Vec::new();
     }
-    let mut skills = Vec::new();
-    match niche.defense {
-        DefenseAxis::EvasionEs | DefenseAxis::Ci => {
-            skills.push(PersistentSpiritSkill {
-                skill_id: "Ghost Dance".to_string(),
-                spirit_cost: 30.0,
-                active_in_ws1: true,
-                active_in_ws2: true,
-                mods: vec![
-                    cmod(StatId::Evasion, ModType::Inc, 20.0),
-                    cmod(StatId::EnergyShieldRecharge, ModType::Inc, 20.0),
-                ],
-            });
-        }
-        DefenseAxis::LifeEvasion => {
-            skills.push(PersistentSpiritSkill {
-                skill_id: "Wind Dancer".to_string(),
-                spirit_cost: 30.0,
-                active_in_ws1: true,
-                active_in_ws2: true,
-                mods: vec![cmod(StatId::Evasion, ModType::More, 15.0)],
-            });
+    let mut local = Vec::new();
+    let mut globals = Vec::new();
+    let mut prefixes = 0_u8;
+    let mut suffixes = 0_u8;
+    for &idx in &chosen {
+        route_affix_mods(
+            ir,
+            slot,
+            &item.item_type.clone(),
+            idx,
+            &mut local,
+            &mut globals,
+        );
+        match ir.affixes[idx].affix_type.as_str() {
+            "Prefix" => prefixes = prefixes.saturating_add(1),
+            _ => suffixes = suffixes.saturating_add(1),
         }
     }
-    if stage == ProgressionStage::Late {
-        skills.push(PersistentSpiritSkill {
-            skill_id: "Combat Precision".to_string(),
-            spirit_cost: 30.0,
-            active_in_ws1: true,
-            active_in_ws2: false,
-            mods: vec![
-                cmod(StatId::CritChance, ModType::Inc, 30.0),
-                cmod(StatId::Accuracy, ModType::Inc, 25.0),
-            ],
-        });
-    }
-    skills
+    item.local_mods = local;
+    item.global_mods = globals;
+    item.prefix_count = prefixes;
+    item.suffix_count = suffixes;
+    chosen
+        .into_iter()
+        .map(|affix_index| AffixPick { slot, affix_index })
+        .collect()
+}
+
+fn default_flasks(ir: &GameIr, stage: ProgressionStage, defense: DefenseAxis) -> Vec<FlaskInput> {
+    [(FlaskKind::Mana, "Mana"), (FlaskKind::Life, "Life")]
+        .into_iter()
+        .filter(|(kind, _)| *kind != FlaskKind::Life || defense != DefenseAxis::Ci)
+        .filter_map(|(kind, subtype)| {
+            let (base, properties) = ir
+                .bases
+                .iter()
+                .filter(|base| {
+                    base.item_type == "Flask"
+                        && base.sub_type == subtype
+                        && u32::from(base.req_level) <= stage.level()
+                })
+                .filter_map(|base| Some((base, base.consumable?)))
+                .max_by_key(|(base, _)| (base.req_level, &base.name))?;
+            Some(FlaskInput {
+                name: base.name.clone(),
+                kind,
+                active: true,
+                recovery_amount: f64::from(properties.recovery) * 1.2,
+                duration_s: f64::from(properties.duration),
+                instant_fraction: 0.0,
+                max_charges: f64::from(properties.charges_max),
+                charges_per_use: f64::from(properties.charges_used),
+                charges_per_s: 0.0,
+                mods: Vec::new(),
+            })
+        })
+        .collect()
 }
 
 /// Block 1: Graph-Aware Simulated Annealing over `ContractedTree`.
@@ -933,10 +1010,8 @@ fn eval_tree_delta_with_mods(
 ) -> (f64, CalcOutput) {
     added_mods.clear();
     let mut attr_nodes = 0_usize;
-    let mut notables = 0_usize;
     for &node_id in nodes {
         if let Some(node) = ir.passive_graph.node(node_id) {
-            notables += usize::from(node.node_type == PassiveNodeType::Notable);
             if node.is_attribute_node {
                 attr_nodes += 1;
             }
@@ -982,12 +1057,7 @@ fn eval_tree_delta_with_mods(
     }
 
     let calc = engine.evaluate_tree_delta(ir, snapshot, added_mods, &[], scratch);
-    let mut score = fast_scalar_score_from_calc(&calc, budget);
-    if budget.stage == ProgressionStage::Late {
-        // Favor stat packages over long runs of travel nodes, while keeping
-        // the normal stat and feasibility scoring within dense trees.
-        score -= 0.08 * (22_usize.saturating_sub(notables) as f64);
-    }
+    let score = fast_scalar_score_from_calc(&calc, budget);
     (score, calc)
 }
 
@@ -1070,37 +1140,46 @@ fn remove_mod_once(item: &mut ParsedItem, needle: &CompiledMod) {
 }
 
 /// Per-slot prefix swap trials against the recorded IR affix picks.
-fn affix_prefix_swap_trials(
+#[allow(clippy::too_many_arguments)]
+fn affix_swap_trials(
     ir: &GameIr,
     engine: &CalcEngine,
     pruned: &PrunedSearchSpace,
     best_cand: &mut CandidateBuild,
     best_score: &mut f64,
     scratch: &mut ScratchEval,
+    want_prefix: bool,
+    rng: &mut ChaCha8Rng,
 ) -> u64 {
     let mut evals = 0_u64;
     for slot in GEAR_SLOTS_ALL {
-        let slot_picks: Vec<usize> = best_cand
-            .affix_picks
-            .iter()
-            .filter(|p| p.slot == slot && ir.affixes[p.affix_index].affix_type == "Prefix")
-            .map(|p| p.affix_index)
-            .collect();
-        if slot_picks.is_empty() {
-            continue;
-        }
-        let Some(item) = best_cand.calc_input.items.get(slot) else {
-            continue;
-        };
-        if item.is_unique {
-            continue;
-        }
-        let item_type = item.item_type.clone();
-        let sub_type = base_sub_type(ir, item);
-        let weakest = slot_picks
-            .iter()
-            .copied()
-            .min_by(|&a, &b| {
+        // Restart after each accepted swap so group exclusivity and pick
+        // indices always reflect the incumbent candidate.
+        'restart: loop {
+            let slot_picks: Vec<usize> = best_cand
+                .affix_picks
+                .iter()
+                .filter(|p| {
+                    p.slot == slot
+                        && ((ir.affixes[p.affix_index].affix_type == "Prefix") == want_prefix)
+                        && ir.affixes[p.affix_index].affix_type != "Other"
+                })
+                .map(|p| p.affix_index)
+                .collect();
+            if slot_picks.is_empty() {
+                break;
+            }
+            let Some(item) = best_cand.calc_input.items.get(slot) else {
+                break;
+            };
+            if item.is_unique {
+                break;
+            }
+            let Some(base) = item_base(ir, item) else {
+                break;
+            };
+            let mut ordered_picks = slot_picks.clone();
+            ordered_picks.sort_by(|&a, &b| {
                 let sa = crate::affix_pool::score_affix(
                     ir,
                     crate::affix_pool::affix_mods(ir, a),
@@ -1113,63 +1192,126 @@ fn affix_prefix_swap_trials(
                     &best_cand.niche,
                     slot,
                 );
-                sa.partial_cmp(&sb).unwrap_or(Ordering::Equal)
-            })
-            .expect("non-empty picks");
-        let picked_groups: Vec<String> = slot_picks
-            .iter()
-            .filter_map(|&pi| ir.affixes.get(pi))
-            .map(|a| a.group.clone())
-            .collect();
-        let pool = slot_pool(
-            ir,
-            &pruned.candidate_affix_indices,
-            slot,
-            &item_type,
-            &sub_type,
-            is_two_hand_weapon(&item_type),
-            &best_cand.niche,
-        );
-        let alts: Vec<usize> = pool
-            .iter()
-            .filter(|e| e.is_prefix)
-            .map(|e| e.index)
-            .filter(|idx| !slot_picks.contains(idx))
-            .filter(|&idx| {
-                ir.affixes
-                    .get(idx)
-                    .is_none_or(|a| a.group.is_empty() || !picked_groups.contains(&a.group))
-            })
-            .take(2)
-            .collect();
-        for alt in alts {
-            let mut trial = best_cand.clone();
-            let item = slot_mut(&mut trial.calc_input.items, slot)
-                .as_mut()
-                .expect("checked above");
-            for m in crate::affix_pool::affix_mods(ir, weakest).to_vec() {
-                remove_mod_once(item, &m);
-            }
-            let mut local = Vec::new();
-            let mut globals = Vec::new();
-            route_affix_mods(ir, slot, &item.item_type.clone(), alt, &mut local, &mut globals);
-            item.local_mods.extend(local);
-            item.global_mods.extend(globals);
-            for pick in &mut trial.affix_picks {
-                if pick.slot == slot && pick.affix_index == weakest {
-                    pick.affix_index = alt;
+                sa.partial_cmp(&sb)
+                    .unwrap_or(Ordering::Equal)
+                    .then_with(|| a.cmp(&b))
+            });
+            let pool = slot_pool(
+                ir,
+                &pruned.candidate_affix_indices,
+                slot,
+                base,
+                &best_cand.niche,
+            );
+            let mut accepted = false;
+            for &pick in &ordered_picks {
+                let other_groups: Vec<String> = slot_picks
+                    .iter()
+                    .filter(|&&pi| pi != pick)
+                    .filter_map(|&pi| ir.affixes.get(pi))
+                    .map(|a| a.group.clone())
+                    .collect();
+                let mut alts: Vec<usize> = Vec::new();
+                let mut seen: Vec<usize> = Vec::new();
+                let side_alts = pool
+                    .iter()
+                    .filter(|e| e.is_prefix == want_prefix)
+                    .filter(|e| !slot_picks.contains(&e.index))
+                    .filter(|e| {
+                        ir.affixes
+                            .get(e.index)
+                            .is_none_or(|a| a.group.is_empty() || !other_groups.contains(&a.group))
+                    });
+                // Top overall alternates.
+                for entry in side_alts.clone().take(4) {
+                    if !seen.contains(&entry.index) {
+                        seen.push(entry.index);
+                        alts.push(entry.index);
+                    }
+                }
+                // Top damage-family alternates (pool is score-sorted, so the
+                // first matches are the best of their family) so resists /
+                // life cannot crowd offensive affixes out of the trial set.
+                let damage_stats = [
+                    StatId::Damage,
+                    StatId::SpellDamage,
+                    StatId::Speed,
+                    StatId::CritChance,
+                    StatId::CritMultiplier,
+                    StatId::ElementalDamage,
+                    StatId::ColdDamage,
+                    StatId::FireDamage,
+                    StatId::LightningDamage,
+                    StatId::ChaosDamage,
+                    StatId::PhysicalDamage,
+                    StatId::GemLevelBonus,
+                ];
+                let mut damage_taken = 0_usize;
+                for entry in side_alts.clone() {
+                    if damage_taken >= 4 {
+                        break;
+                    }
+                    let touches_damage = crate::affix_pool::affix_mods(ir, entry.index)
+                        .iter()
+                        .any(|m| damage_stats.contains(&m.stat_id()));
+                    if touches_damage && !seen.contains(&entry.index) {
+                        seen.push(entry.index);
+                        alts.push(entry.index);
+                        damage_taken += 1;
+                    }
+                }
+                // Low-ranked affixes can still matter after other gear or
+                // supports change. Give every legal entry a seeded trial path.
+                if let Some(entry) = side_alts.filter(|e| !seen.contains(&e.index)).choose(rng) {
+                    alts.push(entry.index);
+                }
+                for alt in alts {
+                    let mut trial = best_cand.clone();
+                    let item = slot_mut(&mut trial.calc_input.items, slot)
+                        .as_mut()
+                        .expect("checked above");
+                    for m in crate::affix_pool::affix_mods(ir, pick).to_vec() {
+                        remove_mod_once(item, &m);
+                    }
+                    let mut local = Vec::new();
+                    let mut globals = Vec::new();
+                    route_affix_mods(
+                        ir,
+                        slot,
+                        &item.item_type.clone(),
+                        alt,
+                        &mut local,
+                        &mut globals,
+                    );
+                    item.local_mods.extend(local);
+                    item.global_mods.extend(globals);
+                    for p in &mut trial.affix_picks {
+                        if p.slot == slot && p.affix_index == pick {
+                            p.affix_index = alt;
+                            break;
+                        }
+                    }
+                    let calc = engine.evaluate(ir, &trial.calc_input, scratch);
+                    evals += 1;
+                    if calc.legality.is_legal() {
+                        let score = fast_scalar_score_from_calc(
+                            &calc,
+                            &StageBudget::for_stage(trial.stage),
+                        );
+                        if score > *best_score {
+                            *best_score = score;
+                            *best_cand = trial;
+                            accepted = true;
+                            break;
+                        }
+                    }
+                }
+                if accepted {
                     break;
                 }
             }
-            let calc = engine.evaluate(ir, &trial.calc_input, scratch);
-            evals += 1;
-            if calc.legality.is_legal() {
-                let score = fast_scalar_score_from_calc(&calc, &StageBudget::for_stage(trial.stage));
-                if score > *best_score {
-                    *best_score = score;
-                    *best_cand = trial;
-                    break;
-                }
+            if !accepted {
+                break 'restart;
             }
         }
     }
@@ -1199,15 +1341,24 @@ fn jewel_variants(
         {
             continue;
         }
-        if !crate::affix_pool::affix_renderable(ir, idx, ItemSlot::Amulet, "Amulet") {
+        if !crate::affix_pool::affix_renderable(ir, idx) {
             continue;
         }
-        let score = crate::affix_pool::score_affix(ir, crate::affix_pool::affix_mods(ir, idx), niche, ItemSlot::Ring1);
+        let score = crate::affix_pool::score_affix(
+            ir,
+            crate::affix_pool::affix_mods(ir, idx),
+            niche,
+            ItemSlot::Ring1,
+        );
         if score > 0.0 {
             pool.push((score, idx));
         }
     }
-    pool.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal).then_with(|| a.1.cmp(&b.1)));
+    pool.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.1.cmp(&b.1))
+    });
 
     let build = |boost: &dyn Fn(StatId, &str) -> f64| -> Vec<CompiledMod> {
         let mut scored: Vec<(f64, usize)> = pool
@@ -1220,7 +1371,11 @@ fn jewel_variants(
                 (s + extra, idx)
             })
             .collect();
-        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal).then_with(|| a.1.cmp(&b.1)));
+        scored.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        });
         let mut mods: Vec<CompiledMod> = Vec::new();
         let mut groups: Vec<String> = Vec::new();
         let mut picked = 0_usize;
@@ -1235,10 +1390,10 @@ fn jewel_variants(
                 continue;
             }
             let cand = crate::affix_pool::affix_mods(ir, idx);
-            if cand
-                .iter()
-                .any(|m| mods.iter().any(|e| e.stat == m.stat && e.mod_type == m.mod_type))
-            {
+            if cand.iter().any(|m| {
+                mods.iter()
+                    .any(|e| e.stat == m.stat && e.mod_type == m.mod_type)
+            }) {
                 continue;
             }
             if !affix.group.is_empty() {
@@ -1305,6 +1460,16 @@ fn optimize_jewels(
         .calc_input
         .jewels
         .retain(|j| socket_set.contains(&j.node_id));
+    // Rare-jewel display name/base derive from the IR's jewel bases
+    // (deterministic first by name), never hardcoded item names.
+    let jewel_base_name: String = ir
+        .bases
+        .iter()
+        .filter(|b| b.item_type.eq_ignore_ascii_case("Jewel"))
+        .map(|b| b.name.clone())
+        .min()
+        .unwrap_or_else(|| "Jewel".to_string());
+    let jewel_item_name = format!("Forged {jewel_base_name}");
     let variants = jewel_variants(ir, pruned, &best_cand.niche, budget);
     if variants.is_empty() {
         return 0;
@@ -1313,14 +1478,11 @@ fn optimize_jewels(
     for node_id in sockets {
         for variant in &variants {
             let mut trial = best_cand.clone();
-            trial
-                .calc_input
-                .jewels
-                .retain(|j| j.node_id != node_id);
+            trial.calc_input.jewels.retain(|j| j.node_id != node_id);
             trial.calc_input.jewels.push(pob_calc::SocketedJewel {
                 node_id,
-                name: "Forged Sapphire".to_string(),
-                base_name: "Sapphire".to_string(),
+                name: jewel_item_name.clone(),
+                base_name: jewel_base_name.clone(),
                 mods: variant.clone(),
                 radius_small_mods: Vec::new(),
                 radius_notable_mods: Vec::new(),
@@ -1341,6 +1503,72 @@ fn optimize_jewels(
     evals
 }
 
+/// Rebuild weapon + offhand slots for `combo` (optionally forcing a specific
+/// weapon base), resetting their affixes through the normal IR pool and
+/// dropping any weapon-slot unique names from the candidate.
+fn rebuild_weapon_slots(
+    ir: &GameIr,
+    trial: &mut CandidateBuild,
+    combo: &WeaponCombo,
+    budget: &StageBudget,
+    pruned: &PrunedSearchSpace,
+    weapon_base_override: Option<&BaseItemIr>,
+    offhand_base_override: Option<&BaseItemIr>,
+) {
+    let skill_ir = find_active_skill(ir, &trial.main_skill_id);
+    let caster = skill_ir.is_some_and(|s| s.tags.iter().any(|t| t.eq_ignore_ascii_case("spell")));
+    let skill_tag = skill_gem_level_tag(skill_ir, &combo.weapon_type, &trial.niche);
+    if combo.weapon_type.eq_ignore_ascii_case("None") {
+        trial.calc_input.items.weapon1 = None;
+        trial.weapon_base = "Unarmed".to_string();
+    } else {
+        let base = weapon_base_override.or_else(|| {
+            pick_best_base_for(
+                ir,
+                &combo.weapon_type,
+                trial.level,
+                true,
+                trial.niche.defense,
+                caster,
+            )
+        });
+        trial.weapon_base = base
+            .map(|b| b.name.clone())
+            .unwrap_or_else(|| format!("Rare {}", combo.weapon_type));
+        trial.calc_input.items.weapon1 = Some(build_weapon_item(
+            ir,
+            base,
+            &combo.weapon_type,
+            skill_tag,
+            &trial.niche,
+            budget,
+        ));
+    }
+    trial.calc_input.items.weapon2 = combo.offhand_type.as_ref().map(|off_type| {
+        let off_base = offhand_base_override
+            .or_else(|| pick_best_base(ir, off_type, trial.level, false, trial.niche.defense));
+        build_offhand_item(ir, off_base, off_type, &trial.niche, budget)
+    });
+    trial.unique_names.retain(|name| {
+        ir.uniques
+            .iter()
+            .find(|u| u.name.eq_ignore_ascii_case(name))
+            .is_none_or(|u| {
+                !matches!(
+                    slot_for_unique_type(&u.item_type),
+                    Some(ItemSlot::Weapon1 | ItemSlot::Weapon2)
+                )
+            })
+    });
+    trial.affix_picks = apply_initial_affixes(
+        ir,
+        &mut trial.calc_input.items,
+        &trial.niche,
+        budget,
+        pruned,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn optimize_gear_knapsack(
     ir: &GameIr,
@@ -1352,7 +1580,8 @@ fn optimize_gear_knapsack(
     candidate: &mut CandidateBuild,
     scratch: &mut ScratchEval,
     cycle: usize,
-    _rng: &mut ChaCha8Rng,
+    rng: &mut ChaCha8Rng,
+    considered_uniques: &mut Vec<usize>,
 ) -> u64 {
     let mut evals = 0_u64;
     let mut best_cand = candidate.clone();
@@ -1360,9 +1589,201 @@ fn optimize_gear_knapsack(
     evals += 1;
     let mut best_score = fast_scalar_score_from_calc(&base_calc, budget);
 
+    // 0. Weapon archetype trials: alternate (weapon, offhand) combos from
+    // the skill's IR-derived candidates, plus the next-best bases within
+    // the current weapon type. Ensures spell builds are not forced onto
+    // melee/bow templates and vice versa.
+    if cycle == 0 {
+        let skill_ir = find_active_skill(ir, &best_cand.main_skill_id);
+        let combos = weapon_candidates(ir, skill_ir, &best_cand.niche);
+        let current_weapon = best_cand
+            .calc_input
+            .items
+            .weapon1
+            .as_ref()
+            .map_or_else(|| "None".to_string(), |w| w.item_type.clone());
+        let current_offhand = best_cand
+            .calc_input
+            .items
+            .weapon2
+            .as_ref()
+            .map(|w| w.item_type.clone());
+        let caster =
+            skill_ir.is_some_and(|s| s.tags.iter().any(|t| t.eq_ignore_ascii_case("spell")));
+        for combo in &combos {
+            let same_offhand = match (&combo.offhand_type, &current_offhand) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                _ => false,
+            };
+            let weapons = scored_bases(
+                ir,
+                &combo.weapon_type,
+                best_cand.level,
+                true,
+                best_cand.niche.defense,
+                caster,
+            );
+            let offhands = combo
+                .offhand_type
+                .as_deref()
+                .map_or_else(Vec::new, |offhand| {
+                    scored_bases(
+                        ir,
+                        offhand,
+                        best_cand.level,
+                        false,
+                        best_cand.niche.defense,
+                        false,
+                    )
+                });
+            let mut trials = Vec::new();
+            if !combo.weapon_type.eq_ignore_ascii_case(&current_weapon) || !same_offhand {
+                trials.push((None, None));
+            }
+            let mut profiles = FxHashSet::default();
+            for (rank, base) in weapons.into_iter().enumerate() {
+                let new_profile = profiles.insert(&base.spawn_tags);
+                if rank > 0 && (rank < 4 || new_profile) {
+                    trials.push((Some(base), None));
+                }
+            }
+            profiles.clear();
+            for (rank, base) in offhands.into_iter().enumerate() {
+                let new_profile = profiles.insert(&base.spawn_tags);
+                if rank > 0 && new_profile {
+                    trials.push((None, Some(base)));
+                }
+            }
+            for (weapon, offhand) in trials {
+                let mut trial = best_cand.clone();
+                rebuild_weapon_slots(ir, &mut trial, combo, budget, pruned, weapon, offhand);
+                let calc = engine.evaluate(ir, &trial.calc_input, scratch);
+                evals += 1;
+                if calc.legality.is_legal() {
+                    let score = fast_scalar_score_from_calc(&calc, budget);
+                    if score > best_score {
+                        best_score = score;
+                        best_cand = trial;
+                    }
+                }
+            }
+        }
+    }
+
+    if cycle == 0 {
+        let skill = find_active_skill(ir, &best_cand.main_skill_id);
+        let weapon_type = best_cand
+            .calc_input
+            .items
+            .weapon1
+            .as_ref()
+            .map_or("None", |weapon| weapon.item_type.as_str());
+        let skill_tag = skill_gem_level_tag(skill, weapon_type, &best_cand.niche);
+        for slot in GEAR_SLOTS_ALL
+            .into_iter()
+            .filter(|&slot| slot != ItemSlot::Weapon1)
+        {
+            let Some(current) = best_cand
+                .calc_input
+                .items
+                .get(slot)
+                .filter(|item| !item.is_unique)
+            else {
+                continue;
+            };
+            let item_type = current.item_type.clone();
+            let current_base = current.base_name.clone();
+            let mut spawn_profiles = FxHashSet::default();
+            for base in scored_bases(
+                ir,
+                &item_type,
+                best_cand.level,
+                false,
+                best_cand.niche.defense,
+                false,
+            ) {
+                if !spawn_profiles.insert(&base.spawn_tags) || base.name == current_base {
+                    continue;
+                }
+                let mut trial = best_cand.clone();
+                let mut item = match slot {
+                    ItemSlot::Weapon2 => {
+                        build_offhand_item(ir, Some(base), &item_type, &trial.niche, budget)
+                    }
+                    ItemSlot::Helmet
+                    | ItemSlot::BodyArmour
+                    | ItemSlot::Gloves
+                    | ItemSlot::Boots => build_armour_item(
+                        ir,
+                        Some(base),
+                        &item_type,
+                        skill_tag,
+                        &trial.niche,
+                        budget,
+                        if slot == ItemSlot::BodyArmour { 2 } else { 1 },
+                    ),
+                    _ => build_jewellery_item(
+                        ir,
+                        Some(base),
+                        &item_type,
+                        skill_tag,
+                        &trial.niche,
+                        budget,
+                    ),
+                };
+                trial.affix_picks.retain(|pick| pick.slot != slot);
+                trial.affix_picks.extend(apply_slot_affixes(
+                    ir,
+                    slot,
+                    &mut item,
+                    &trial.niche,
+                    pruned,
+                ));
+                *slot_mut(&mut trial.calc_input.items, slot) = Some(item);
+                trial.suffix_tax = rebalance_suffix_pool(
+                    ir,
+                    engine,
+                    &mut trial.calc_input,
+                    &trial.affix_picks,
+                    budget,
+                    scratch,
+                );
+                let calc = engine.evaluate(ir, &trial.calc_input, scratch);
+                evals += 1;
+                if calc.legality.is_legal() {
+                    let score = fast_scalar_score_from_calc(&calc, budget);
+                    if score > best_score {
+                        best_score = score;
+                        best_cand = trial;
+                    }
+                }
+            }
+        }
+    }
+
     // 1. Per-slot IR affix prefix swaps: try replacing the weakest picked
     // prefix on each slot with the next-best group-exclusive pool affixes.
-    evals += affix_prefix_swap_trials(ir, engine, pruned, &mut best_cand, &mut best_score, scratch);
+    evals += affix_swap_trials(
+        ir,
+        engine,
+        pruned,
+        &mut best_cand,
+        &mut best_score,
+        scratch,
+        true,
+        rng,
+    );
+    evals += affix_swap_trials(
+        ir,
+        engine,
+        pruned,
+        &mut best_cand,
+        &mut best_score,
+        scratch,
+        false,
+        rng,
+    );
 
     // 2. Jewellery Catalyst optimization (capped at `budget.catalyst_quality_cap`).
     if cycle == 0 && budget.catalyst_quality_cap > 0 {
@@ -1451,7 +1872,22 @@ fn optimize_gear_knapsack(
             .map_or(String::new(), |w| w.item_type.clone());
         let mut tried_per_slot: std::collections::HashMap<ItemSlot, usize> =
             std::collections::HashMap::new();
-        for &u_idx in &pruned.candidate_unique_indices {
+        let renderable_index = crate::affix_pool::RenderableIndex::build(ir);
+        // Order the pruned uniques by a per-candidate hash so the per-slot
+        // trial cap reaches different uniques across tasks (a plain rotation
+        // window clusters when candidate ids share long prefixes).
+        let seed: u64 = best_cand.id.bytes().fold(0_u64, |acc, b| {
+            acc.wrapping_mul(31).wrapping_add(u64::from(b))
+        });
+        let mut rotated_uniques: Vec<usize> = pruned.candidate_unique_indices.clone();
+        rotated_uniques.sort_by_key(|&idx| {
+            let mut x = seed ^ (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            x ^= x >> 33;
+            x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+            x ^= x >> 33;
+            x
+        });
+        for &u_idx in &rotated_uniques {
             let unique = &ir.uniques[u_idx];
             let Some(slot) = slot_for_unique_type(&unique.item_type) else {
                 continue;
@@ -1462,8 +1898,7 @@ fn optimize_gear_knapsack(
             let type_ok = match slot {
                 ItemSlot::Weapon1 => unique.item_type.eq_ignore_ascii_case(&weapon_type),
                 ItemSlot::Weapon2 => {
-                    !offhand_type.is_empty()
-                        && unique.item_type.eq_ignore_ascii_case(&offhand_type)
+                    !offhand_type.is_empty() && unique.item_type.eq_ignore_ascii_case(&offhand_type)
                 }
                 _ => true,
             };
@@ -1471,7 +1906,7 @@ fn optimize_gear_knapsack(
                 continue;
             }
             let tried = tried_per_slot.entry(slot).or_insert(0);
-            if *tried >= 3 {
+            if *tried >= 20 {
                 continue;
             }
             // Stage-appropriate: the unique's base must be equippable now.
@@ -1484,6 +1919,7 @@ fn optimize_gear_knapsack(
                 continue;
             }
             *tried += 1;
+            considered_uniques.push(u_idx);
             let mut trial = best_cand.clone();
             if equip_ir_unique(&mut trial, ir, unique, slot, budget.max_uniques) {
                 let calc = engine.evaluate(ir, &trial.calc_input, scratch);
@@ -1498,12 +1934,7 @@ fn optimize_gear_knapsack(
                     .is_some_and(|item| {
                         let mut mods = item.local_mods.clone();
                         mods.extend(item.global_mods.iter().copied());
-                        crate::affix_pool::unique_mods_renderable(
-                            ir,
-                            &mods,
-                            slot,
-                            &item.item_type,
-                        )
+                        renderable_index.unique_mods_renderable(ir, &mods, slot, &item.item_type)
                     });
                 if !renderable {
                     continue;
@@ -1519,7 +1950,15 @@ fn optimize_gear_knapsack(
 
     // 5. Socketed-jewel optimisation on allocated tree jewel sockets.
     if cycle < 2 {
-        evals += optimize_jewels(ir, engine, pruned, budget, &mut best_cand, &mut best_score, scratch);
+        evals += optimize_jewels(
+            ir,
+            engine,
+            pruned,
+            budget,
+            &mut best_cand,
+            &mut best_score,
+            scratch,
+        );
     }
 
     // 6. Final legal suffix-pool + open-offensive-suffix polish.
@@ -1628,11 +2067,7 @@ fn place_extra_suffix(equipment: &mut EquipmentSet, compiled: CompiledMod) -> bo
     false
 }
 
-fn strip_generated_suffixes(
-    equipment: &mut EquipmentSet,
-    ir: &GameIr,
-    affix_picks: &[AffixPick],
-) {
+fn strip_generated_suffixes(equipment: &mut EquipmentSet, ir: &GameIr, affix_picks: &[AffixPick]) {
     const GEAR_SLOTS: [ItemSlot; 8] = [
         ItemSlot::Helmet,
         ItemSlot::BodyArmour,
@@ -1655,7 +2090,11 @@ fn strip_generated_suffixes(
             let mut preserved: Vec<CompiledMod> = affix_picks
                 .iter()
                 .filter(|p| p.slot == slot)
-                .flat_map(|p| crate::affix_pool::affix_mods(ir, p.affix_index).iter().copied())
+                .flat_map(|p| {
+                    crate::affix_pool::affix_mods(ir, p.affix_index)
+                        .iter()
+                        .copied()
+                })
                 .collect();
             let mut kept: Vec<CompiledMod> = Vec::with_capacity(item.global_mods.len());
             let mut removed = 0_u8;
@@ -1739,19 +2178,20 @@ fn fill_remaining_offensive_suffixes(
         ItemSlot::BodyArmour,
         ItemSlot::Weapon2,
     ] {
-        let (item_type, sub_type) = match candidate.calc_input.items.get(slot) {
-            Some(item) if !item.is_unique && item.suffix_count < 3 => {
-                (item.item_type.clone(), base_sub_type(ir, item))
-            }
-            _ => continue,
+        let Some(base) = candidate
+            .calc_input
+            .items
+            .get(slot)
+            .filter(|item| !item.is_unique && item.suffix_count < 3)
+            .and_then(|item| item_base(ir, item))
+        else {
+            continue;
         };
         let pool = slot_pool(
             ir,
             &pruned.candidate_affix_indices,
             slot,
-            &item_type,
-            &sub_type,
-            is_two_hand_weapon(&item_type),
+            base,
             &candidate.niche,
         );
         let picked_groups: Vec<String> = candidate
@@ -1786,7 +2226,14 @@ fn fill_remaining_offensive_suffixes(
             }
             let mut local = Vec::new();
             let mut globals = Vec::new();
-            route_affix_mods(ir, slot, &item.item_type.clone(), entry.index, &mut local, &mut globals);
+            route_affix_mods(
+                ir,
+                slot,
+                &item.item_type.clone(),
+                entry.index,
+                &mut local,
+                &mut globals,
+            );
             item.local_mods.extend(local);
             item.global_mods.extend(globals);
             item.suffix_count += 1;
@@ -1799,11 +2246,7 @@ fn fill_remaining_offensive_suffixes(
     fill_template_suffixes(&mut candidate.calc_input.items, &candidate.niche, &budget);
 }
 
-fn fill_template_suffixes(
-    equipment: &mut EquipmentSet,
-    niche: &NicheKey,
-    budget: &StageBudget,
-) {
+fn fill_template_suffixes(equipment: &mut EquipmentSet, niche: &NicheKey, budget: &StageBudget) {
     let scale = match budget.stage {
         ProgressionStage::Early => 0.45_f32,
         ProgressionStage::Mid => 0.80_f32,
@@ -1926,15 +2369,45 @@ fn fill_template_suffixes(
 
 /// Block 3: Freeze tree/gear -> Pruned exhaustive sweep over candidate supports.
 #[allow(clippy::too_many_arguments)]
+/// Damage-primary score for the support sweep.
+///
+/// The shared fast scalar includes feasibility penalties (resist floors,
+/// mana sustain, ...) that can reach tens of points and swamp the DPS term
+/// entirely — under those, a support that merely slows the skill down
+/// (Hourglass: 10s cooldown) "wins" by draining mana slowly. Support choice
+/// is a damage question; gear/tree blocks own feasibility, so the sweep
+/// ranks by combined DPS with legality as a hard gate.
+fn support_combo_score(calc: &pob_calc::CalcOutput, mana_horizon: f64) -> f64 {
+    if !calc.legality.is_legal() {
+        return -1.0;
+    }
+    if calc.combined_dps.is_finite() {
+        let spend = calc.mana_cost * calc.speed * mana_horizon;
+        let available = calc.mana
+            + calc.mana_regen * mana_horizon
+            + (calc.mana_flask_max_charges / calc.mana_flask_charges_per_use.max(1.0)).floor()
+                * calc.mana_flask_recovery;
+        calc.combined_dps.max(0.0)
+            * if spend > 0.0 {
+                (available / spend).clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
+    } else {
+        0.0
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn optimize_supports_sweep(
     ir: &GameIr,
     engine: &CalcEngine,
     budget: &StageBudget,
     pruned: &PrunedSearchSpace,
-    top_k: usize,
-    cycle: usize,
+    support_cap: usize,
     candidate: &mut CandidateBuild,
     scratch: &mut ScratchEval,
+    sim_config: Option<&SimConfig>,
 ) -> u64 {
     let max_supports = budget.stage.max_support_count();
     if max_supports == 0 || pruned.candidate_supports.is_empty() {
@@ -1946,34 +2419,36 @@ fn optimize_supports_sweep(
         budget.stage.level(),
     );
     let gem_quality = stage_gem_quality(budget.stage);
+    let mana_horizon = sim_config.map_or(0.0, |config| config.duration_s);
 
     let mut evals = 0_u64;
     let mut ranked: Vec<(f64, String, bool)> = Vec::new();
-    let cap = if cycle == 0 {
-        pruned.candidate_supports.len().min(top_k.clamp(8, 12))
-    } else {
-        pruned.candidate_supports.len().min(8)
-    };
-
+    let mut cheapest = None;
     // Step 3a: Score each candidate support individually on the frozen tree+gear.
-    for sup_id in pruned.candidate_supports.iter().take(cap) {
+    for sup_id in pruned.candidate_supports.iter().take(support_cap) {
         let is_lineage = ir
             .skills
             .iter()
             .find(|s| s.id == *sup_id || s.name == *sup_id)
             .is_some_and(|s| s.is_lineage);
         let mut trial_input = candidate.calc_input.clone();
-        let sup_lvl = clamp_skill_level_for_char(
-            find_any_skill(ir, sup_id),
-            gem_level,
-            budget.stage.level(),
-        );
+        let sup_lvl =
+            clamp_skill_level_for_char(find_any_skill(ir, sup_id), gem_level, budget.stage.level());
         let mut sup = SupportGemInput::new(sup_id, sup_lvl);
         sup.quality = gem_quality;
         trial_input.main_skill.supports = vec![sup];
         let calc = engine.evaluate(ir, &trial_input, scratch);
         evals += 1;
-        let score = fast_scalar_score_from_calc(&calc, budget);
+        let score = support_combo_score(&calc, mana_horizon);
+        if sim_config.is_some()
+            && calc.legality.is_legal()
+            && calc.combined_dps > 0.0
+            && cheapest
+                .as_ref()
+                .is_none_or(|&(cost, _)| calc.mana_cost < cost)
+        {
+            cheapest = Some((calc.mana_cost, sup_id.as_str()));
+        }
         ranked.push((score, sup_id.clone(), is_lineage));
     }
 
@@ -1982,6 +2457,12 @@ fn optimize_supports_sweep(
             .unwrap_or(Ordering::Equal)
             .then_with(|| a.1.cmp(&b.1))
     });
+    if let Some((_, id)) = cheapest
+        && let Some(index) = ranked.iter().position(|(_, candidate, _)| candidate == id)
+    {
+        let sustain = ranked.remove(index);
+        ranked.insert(0, sustain);
+    }
 
     // Deduplicate support families (using IR `gem_families` + normalized ID fallback)
     // so we never stack e.g. RapidAttacks I + II + III or same-family gems.
@@ -2030,8 +2511,30 @@ fn optimize_supports_sweep(
         false,
         &mut current,
         &mut combos,
-        MAX_SUPPORT_COMBO_EVALS,
+        if mana_horizon > 0.0 {
+            64
+        } else {
+            MAX_SUPPORT_COMBO_EVALS
+        },
     );
+    if sim_config.is_some() {
+        // A smaller link setup can outperform a full one when the boss
+        // rotation otherwise runs out of mana.
+        for size in (1..target_len).rev() {
+            let mut smaller = Vec::new();
+            generate_support_combos(
+                &unique_ranked,
+                0,
+                size,
+                false,
+                &mut current,
+                &mut smaller,
+                16,
+            );
+            combos.extend(smaller);
+        }
+        combos.push(Vec::new());
+    }
 
     if combos.is_empty() {
         // Fallback: greedy non-lineage + at most 1 lineage prefix.
@@ -2053,13 +2556,28 @@ fn optimize_supports_sweep(
     }
 
     let mut best_supports = candidate.support_names.clone();
-    let baseline_calc = engine.evaluate(ir, &candidate.calc_input, scratch);
+    let score_combo = |trial: &CandidateBuild, scratch: &mut ScratchEval| {
+        if let Some(config) = sim_config {
+            let summary = evaluate_candidate(ir, engine, trial, budget, config, scratch);
+            (
+                summary.feasible,
+                if summary.calc.legality.is_legal() {
+                    summary.sim.effective_dps
+                } else {
+                    -1.0
+                },
+            )
+        } else {
+            let calc = engine.evaluate(ir, &trial.calc_input, scratch);
+            (false, support_combo_score(&calc, 0.0))
+        }
+    };
     evals += 1;
-    let mut best_score = fast_scalar_score_from_calc(&baseline_calc, budget);
+    let mut best_score = score_combo(candidate, scratch);
+    let mut trial = candidate.clone();
 
     for combo in combos {
-        let mut trial_input = candidate.calc_input.clone();
-        trial_input.main_skill.supports = combo
+        trial.calc_input.main_skill.supports = combo
             .iter()
             .map(|id| {
                 let lvl = clamp_skill_level_for_char(
@@ -2072,9 +2590,9 @@ fn optimize_supports_sweep(
                 sup
             })
             .collect();
-        let calc = engine.evaluate(ir, &trial_input, scratch);
+        trial.support_names.clone_from(&combo);
+        let score = score_combo(&trial, scratch);
         evals += 1;
-        let score = fast_scalar_score_from_calc(&calc, budget);
         if score > best_score {
             best_score = score;
             best_supports = combo;
@@ -2192,39 +2710,158 @@ fn clamp_skill_level_for_char(
         .max(1)
 }
 
-fn choose_weapon_types(
+/// One legal (weapon, offhand) pairing derived from IR data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeaponCombo {
+    pub weapon_type: String,
+    pub offhand_type: Option<String>,
+}
+
+fn ir_has_item_type(ir: &GameIr, item_type: &str) -> bool {
+    ir.bases
+        .iter()
+        .any(|b| b.item_type.eq_ignore_ascii_case(item_type))
+}
+
+fn offhand_candidates(ir: &GameIr, weapon_type: &str) -> Vec<Option<String>> {
+    if weapon_type.eq_ignore_ascii_case("None")
+        || is_two_hand_weapon(weapon_type)
+        || weapon_type.eq_ignore_ascii_case("Bow")
+    {
+        let quiver = weapon_type.eq_ignore_ascii_case("Bow") && ir_has_item_type(ir, "Quiver");
+        return if quiver {
+            vec![Some("Quiver".to_string())]
+        } else {
+            vec![None]
+        };
+    }
+    // One-handed weapons: shield-family off-hands plus dual wielding the
+    // same weapon type. Order encodes the archetype preference; only types
+    // actually present in the IR are offered.
+    let caster = weapon_type.eq_ignore_ascii_case("Wand")
+        || weapon_type.eq_ignore_ascii_case("Sceptre")
+        || weapon_type.eq_ignore_ascii_case("Talisman");
+    let preferred: &[&str] = if caster {
+        &["Focus", "Sceptre", "Buckler", "Shield"]
+    } else {
+        &["Buckler", "Shield"]
+    };
+    let mut out: Vec<Option<String>> = preferred
+        .iter()
+        .filter(|t| ir_has_item_type(ir, t))
+        .map(|t| Some((*t).to_string()))
+        .collect();
+    out.push(None);
+    out
+}
+
+/// Data-driven weapon archetypes for a main skill: explicit IR
+/// `weapon_types` verbatim, spell defaults (Wand + Focus / Staff), or
+/// tag-derived families. No weapon type is forced by offense axis alone
+/// when the skill declares its own types.
+#[must_use]
+pub fn weapon_candidates(
+    ir: &GameIr,
     skill: Option<&SkillIr>,
     niche: &NicheKey,
-) -> (&'static str, Option<&'static str>) {
+) -> Vec<WeaponCombo> {
+    let mut combos: Vec<WeaponCombo> = Vec::new();
+    let push_combo = |combos: &mut Vec<WeaponCombo>, weapon: &str, offhand: Option<String>| {
+        let combo = WeaponCombo {
+            weapon_type: weapon.to_string(),
+            offhand_type: offhand,
+        };
+        if !combos.contains(&combo) {
+            combos.push(combo);
+        }
+    };
     if let Some(s) = skill {
         if !s.weapon_types.is_empty() && s.weapon_types.iter().all(|w| w == "None") {
-            return ("None", None);
+            return vec![WeaponCombo {
+                weapon_type: "None".to_string(),
+                offhand_type: None,
+            }];
         }
-        for wt in &s.weapon_types {
-            match wt.as_str() {
-                "Quarterstaff" | "Staff" | "Warstaff" => return ("Quarterstaff", None),
-                "Bow" => return ("Bow", Some("Quiver")),
-                "Spear" => return ("Spear", Some("Buckler")),
-                "Claw" => return ("Claw", Some("Buckler")),
-                "Dagger" => return ("Dagger", Some("Buckler")),
-                "Crossbow" => return ("Crossbow", None),
-                _ => {}
+        let is_spell = s.tags.iter().any(|t| t.eq_ignore_ascii_case("spell"));
+        let explicit: Vec<&str> = s
+            .weapon_types
+            .iter()
+            .map(String::as_str)
+            .filter(|w| !w.eq_ignore_ascii_case("None"))
+            .collect();
+        if is_spell {
+            let allows = |weapon: &str| {
+                (explicit.is_empty() || explicit.iter().any(|w| w.eq_ignore_ascii_case(weapon)))
+                    && ir_has_item_type(ir, weapon)
+            };
+            if allows("Wand") && ir_has_item_type(ir, "Focus") {
+                push_combo(&mut combos, "Wand", Some("Focus".to_string()));
+            }
+            if allows("Staff") {
+                push_combo(&mut combos, "Staff", None);
+            }
+            if !combos.is_empty() {
+                return combos;
             }
         }
-        if s.id.to_ascii_lowercase().contains("arrow")
-            || s.id.to_ascii_lowercase().contains("snipe")
-        {
-            return ("Bow", Some("Quiver"));
+        if !explicit.is_empty() {
+            for wt in explicit {
+                for off in offhand_candidates(ir, wt) {
+                    push_combo(&mut combos, wt, off);
+                }
+            }
+            return combos;
         }
-        if s.id.to_ascii_lowercase().contains("whirling") {
-            return ("Spear", Some("Buckler"));
+        // No declared weapon types and not a spell: derive from skill tags.
+        let has_projectile = s.tags.iter().any(|t| t.eq_ignore_ascii_case("projectile"));
+        let has_melee = s.tags.iter().any(|t| t.eq_ignore_ascii_case("melee"));
+        if has_projectile {
+            if ir_has_item_type(ir, "Bow") {
+                push_combo(&mut combos, "Bow", Some("Quiver".to_string()));
+            }
+            if ir_has_item_type(ir, "Crossbow") {
+                push_combo(&mut combos, "Crossbow", None);
+            }
+        }
+        if has_melee {
+            for wt in ["Quarterstaff", "Spear", "Claw", "Dagger"] {
+                if ir_has_item_type(ir, wt) {
+                    for off in offhand_candidates(ir, wt) {
+                        push_combo(&mut combos, wt, off);
+                    }
+                }
+            }
+        }
+        if !combos.is_empty() {
+            return combos;
         }
     }
     match niche.offense {
-        OffenseAxis::HitCrit => ("Quarterstaff", None),
-        OffenseAxis::Poison => ("Bow", Some("Quiver")),
-        OffenseAxis::Trap => ("Dagger", Some("Buckler")),
+        OffenseAxis::HitCrit => {
+            if ir_has_item_type(ir, "Quarterstaff") {
+                push_combo(&mut combos, "Quarterstaff", None);
+            }
+        }
+        OffenseAxis::Poison => {
+            if ir_has_item_type(ir, "Bow") {
+                push_combo(&mut combos, "Bow", Some("Quiver".to_string()));
+            }
+        }
+        OffenseAxis::Trap => {
+            if ir_has_item_type(ir, "Dagger") {
+                for off in offhand_candidates(ir, "Dagger") {
+                    push_combo(&mut combos, "Dagger", off);
+                }
+            }
+        }
     }
+    if combos.is_empty() {
+        combos.push(WeaponCombo {
+            weapon_type: "Quarterstaff".to_string(),
+            offhand_type: None,
+        });
+    }
+    combos
 }
 
 fn pick_best_base<'a>(
@@ -2234,36 +2871,103 @@ fn pick_best_base<'a>(
     is_weapon: bool,
     defense: DefenseAxis,
 ) -> Option<&'a BaseItemIr> {
-    let candidates: Vec<&BaseItemIr> = ir
+    pick_best_base_for(ir, item_type, level, is_weapon, defense, false)
+}
+
+fn pick_best_base_for<'a>(
+    ir: &'a GameIr,
+    item_type: &str,
+    level: u32,
+    is_weapon: bool,
+    defense: DefenseAxis,
+    caster: bool,
+) -> Option<&'a BaseItemIr> {
+    let scored = scored_bases(ir, item_type, level, is_weapon, defense, caster);
+    scored.into_iter().next()
+}
+
+/// All legal bases for a slot sorted by archetype score (best first).
+/// Legal = equippable at `level` and (for attack weapons) dealing damage;
+/// caster weapons accept any base of the type since their damage comes from
+/// modifiers, not weapon flat damage.
+#[must_use]
+pub fn scored_bases<'a>(
+    ir: &'a GameIr,
+    item_type: &str,
+    level: u32,
+    is_weapon: bool,
+    defense: DefenseAxis,
+    caster: bool,
+) -> Vec<&'a BaseItemIr> {
+    let mut candidates: Vec<&BaseItemIr> = ir
         .bases
         .iter()
         .filter(|b| b.item_type.eq_ignore_ascii_case(item_type))
         .filter(|b| u32::from(b.req_level) <= level)
-        .filter(|b| !b.name.starts_with("Runeforged") && !b.name.starts_with("Runemastered"))
-        .filter(|b| {
-            if is_weapon {
-                b.phys_max > 0.0 && b.aps_base > 0.0
-            } else {
-                true
-            }
-        })
+        .filter(|b| !is_weapon || weapon_base_matches_skill(b, caster))
         .collect();
-
-    if candidates.is_empty() {
-        return ir
-            .bases
-            .iter()
-            .find(|b| b.item_type.eq_ignore_ascii_case(item_type));
-    }
-
-    candidates.into_iter().max_by(|a, b| {
-        let sa = score_base_for_defense(a, is_weapon, defense);
-        let sb = score_base_for_defense(b, is_weapon, defense);
-        sa.partial_cmp(&sb)
+    candidates.sort_by(|a, b| {
+        let sa = score_base_for_slot(ir, a, is_weapon, defense, caster);
+        let sb = score_base_for_slot(ir, b, is_weapon, defense, caster);
+        sb.partial_cmp(&sa)
             .unwrap_or(Ordering::Equal)
             .then_with(|| a.req_level.cmp(&b.req_level))
             .then_with(|| a.name.cmp(&b.name))
-    })
+    });
+    candidates
+}
+
+pub(crate) fn weapon_base_matches_skill(base: &BaseItemIr, caster: bool) -> bool {
+    if caster {
+        // PoB's Staff class contains both spell staves and quarterstaves.
+        !base.spawn_tags.iter().any(|tag| tag == "warstaff")
+    } else {
+        base.aps_base > 0.0
+            && [
+                base.phys_max,
+                base.fire_max,
+                base.cold_max,
+                base.lightning_max,
+                base.chaos_max,
+            ]
+            .into_iter()
+            .any(|maximum| maximum > 0.0)
+    }
+}
+
+fn score_base_for_slot(
+    ir: &GameIr,
+    base: &BaseItemIr,
+    is_weapon: bool,
+    defense: DefenseAxis,
+    caster: bool,
+) -> f64 {
+    if is_weapon && caster {
+        // Caster weapons are stat sticks; their attack speed and weapon
+        // critical chance do not improve a spell.
+        let mut implicit_score = 0.0_f64;
+        let start = base.implicit_mod_offset as usize;
+        let end = start.saturating_add(base.implicit_mod_len as usize);
+        for compiled in ir.mods.get(start..end).unwrap_or(&[]) {
+            let value = f64::from(compiled.value);
+            implicit_score += match compiled.stat_id() {
+                StatId::GemLevelBonus => value * 60.0,
+                StatId::Damage
+                | StatId::SpellDamage
+                | StatId::ElementalDamage
+                | StatId::FireDamage
+                | StatId::ColdDamage
+                | StatId::LightningDamage
+                | StatId::ChaosDamage => value * 2.0,
+                StatId::CritChance => value * 0.5,
+                StatId::Speed => value * 0.3,
+                StatId::CooldownRecovery => value * 0.3,
+                _ => 0.0,
+            };
+        }
+        return implicit_score + f64::from(base.req_level) * 0.5;
+    }
+    score_base_for_defense(base, is_weapon, defense)
 }
 
 fn score_base_for_defense(base: &BaseItemIr, is_weapon: bool, defense: DefenseAxis) -> f64 {
@@ -2440,8 +3144,8 @@ fn build_weapon_item(
             p.base_weapon = Some(WeaponBaseStats {
                 phys_min: b.phys_min,
                 phys_max: b.phys_max,
-                crit: b.crit_base.max(5.0),
-                aps: b.aps_base.max(1.1),
+                crit: b.crit_base,
+                aps: b.aps_base,
                 range: b.range,
             });
             p
@@ -2929,40 +3633,40 @@ fn build_jewellery_item(
             )]
         } else {
             match niche.offense {
-            OffenseAxis::Poison => vec![
-                cmod(
-                    StatId::PhysicalMin,
-                    ModType::Base,
-                    (14.0 * scale).round().max(2.0),
-                ),
-                cmod(
-                    StatId::PhysicalMax,
-                    ModType::Base,
-                    (26.0 * scale).round().max(4.0),
-                ),
-                cmod(
-                    StatId::ChaosMin,
-                    ModType::Base,
-                    (12.0 * scale).round().max(2.0),
-                ),
-                cmod(
-                    StatId::ChaosMax,
-                    ModType::Base,
-                    (24.0 * scale).round().max(4.0),
-                ),
-            ],
-            _ => vec![
-                cmod(
-                    StatId::PhysicalMin,
-                    ModType::Base,
-                    (16.0 * scale).round().max(2.0),
-                ),
-                cmod(
-                    StatId::PhysicalMax,
-                    ModType::Base,
-                    (30.0 * scale).round().max(4.0),
-                ),
-            ],
+                OffenseAxis::Poison => vec![
+                    cmod(
+                        StatId::PhysicalMin,
+                        ModType::Base,
+                        (14.0 * scale).round().max(2.0),
+                    ),
+                    cmod(
+                        StatId::PhysicalMax,
+                        ModType::Base,
+                        (26.0 * scale).round().max(4.0),
+                    ),
+                    cmod(
+                        StatId::ChaosMin,
+                        ModType::Base,
+                        (12.0 * scale).round().max(2.0),
+                    ),
+                    cmod(
+                        StatId::ChaosMax,
+                        ModType::Base,
+                        (24.0 * scale).round().max(4.0),
+                    ),
+                ],
+                _ => vec![
+                    cmod(
+                        StatId::PhysicalMin,
+                        ModType::Base,
+                        (16.0 * scale).round().max(2.0),
+                    ),
+                    cmod(
+                        StatId::PhysicalMax,
+                        ModType::Base,
+                        (30.0 * scale).round().max(4.0),
+                    ),
+                ],
             }
         };
         item.global_mods.extend(dmg_prefix);
@@ -3005,14 +3709,15 @@ fn make_aux_skill_input(
     Some(input)
 }
 
+fn aux_skill_name_contains(candidate: &CandidateBuild, needle: &str) -> bool {
+    candidate
+        .calc_input
+        .auxiliary_skills
+        .iter()
+        .any(|s| s.skill_id.to_ascii_lowercase().contains(needle))
+}
+
 fn sync_earned_conditions(ir: &GameIr, candidate: &mut CandidateBuild) {
-    let has_aux = |id: &str| {
-        candidate
-            .calc_input
-            .auxiliary_skills
-            .iter()
-            .any(|s| s.skill_id == id)
-    };
     let has_resonance = candidate
         .shared_nodes
         .iter()
@@ -3026,18 +3731,20 @@ fn sync_earned_conditions(ir: &GameIr, candidate: &mut CandidateBuild) {
                 .is_some_and(|n| n.name == "Resonance")
         });
 
-    // Sniper's Mark is consumed by the next crit (boss-viable at any real crit
-    // chance); Combat Frenzy requires a post-support ailment trigger: the
-    // main skill must actually be able to Freeze/Electrocute/Pin after its
-    // supports (e.g. Elemental Focus blocks Shattering Concoction entirely).
+    // Sniper's Mark consumption on crit and Combat Frenzy (with a real
+    // post-support ailment trigger) are the boss-viable frenzy producers.
     let ailment_capability = pob_calc::main_skill_ailment_capability(ir, &candidate.calc_input);
-    let frenzy_producer = has_aux("SnipersMarkPlayer")
-        || (has_aux("CombatFrenzyPlayer") && ailment_capability.any());
+    let frenzy_producer = aux_skill_name_contains(candidate, "snipersmark")
+        || (aux_skill_name_contains(candidate, "combatfrenzy") && ailment_capability.any());
     // Only on-hit Power Charge generation is assumed up vs a pinnacle boss;
     // dodge-/kill-/corpse-based producers are not boss-viable charge uptime.
-    let power_producer = candidate.main_skill_id == "PowerSiphonPlayer"
-        || has_aux("PowerSiphonPlayer");
+    let power_producer = candidate
+        .main_skill_id
+        .to_ascii_lowercase()
+        .contains("powersiphon")
+        || aux_skill_name_contains(candidate, "powersiphon");
 
+    let has_wind_dancer = aux_skill_name_contains(candidate, "winddancer");
     let ec = &mut candidate.calc_input.earned_conditions;
     if has_resonance {
         ec.use_power_charges = frenzy_producer;
@@ -3048,11 +3755,7 @@ fn sync_earned_conditions(ir: &GameIr, candidate: &mut CandidateBuild) {
         ec.use_power_charges = power_producer;
         ec.use_endurance_charges = false;
     }
-    ec.wind_dancer_stacks = if has_aux("WindDancerPlayer") {
-        Some(3)
-    } else {
-        None
-    };
+    ec.wind_dancer_stacks = if has_wind_dancer { Some(3) } else { None };
 
     candidate.auxiliary_skill_names = candidate
         .calc_input
@@ -3060,9 +3763,100 @@ fn sync_earned_conditions(ir: &GameIr, candidate: &mut CandidateBuild) {
         .iter()
         .map(|s| s.skill_id.clone())
         .collect();
-    candidate.earned_sources.has_despair = has_aux("DespairPlayer");
-    candidate.earned_sources.has_assassins_mark = has_aux("AssassinsMarkPlayer");
-    candidate.earned_sources.has_snipers_mark = has_aux("SnipersMarkPlayer");
+    candidate.earned_sources.has_despair = aux_skill_name_contains(candidate, "despair");
+    candidate.earned_sources.has_assassins_mark =
+        aux_skill_name_contains(candidate, "assassinsmark");
+    candidate.earned_sources.has_snipers_mark = aux_skill_name_contains(candidate, "snipersmark");
+}
+
+/// Rank an auxiliary skill by tag overlap with the main skill (element and
+/// spell/attack affinity first), deterministic on ties.
+fn aux_rank(ir: &GameIr, main_tags_lower: &[String], skill: &SkillIr) -> i64 {
+    let _ = ir;
+    let mut score: i64 = 0;
+    for tag in &skill.tags {
+        let lower = tag.to_ascii_lowercase();
+        if main_tags_lower.contains(&lower) {
+            score += 10;
+        }
+        if matches!(
+            lower.as_str(),
+            "fire" | "cold" | "lightning" | "chaos" | "physical"
+        ) && main_tags_lower.contains(&lower)
+        {
+            score += 5;
+        }
+    }
+    score
+}
+
+/// Data-driven auxiliary pools from the IR: marks, curses and
+/// spirit-reserving skills classified by tags/stat-set costs, ranked by
+/// overlap with the main skill's tags. Replaces the former static lists
+/// (which attached e.g. Sniper's Mark to spell builds).
+pub(crate) fn aux_pools<'a>(
+    ir: &'a GameIr,
+    main_skill: Option<&SkillIr>,
+) -> (Vec<&'a SkillIr>, Vec<&'a SkillIr>, Vec<&'a SkillIr>) {
+    let main_tags_lower: Vec<String> = main_skill.map_or_else(Vec::new, |s| {
+        s.tags.iter().map(|t| t.to_ascii_lowercase()).collect()
+    });
+    let spell_only = main_tags_lower.iter().any(|tag| tag == "spell")
+        && !main_tags_lower.iter().any(|tag| tag == "attack");
+    // PoB2 Global.lua SkillType.GeneratesCharges.
+    const GENERATES_CHARGES: u16 = 147;
+    let mut marks: Vec<&SkillIr> = Vec::new();
+    let mut curses: Vec<&SkillIr> = Vec::new();
+    let mut spirit: Vec<&SkillIr> = Vec::new();
+    for skill in &ir.skills {
+        if skill.is_support || skill.hidden {
+            continue;
+        }
+        if main_skill.is_some_and(|m| m.id == skill.id) {
+            continue;
+        }
+        if spell_only && skill.skill_types.contains(&GENERATES_CHARGES) {
+            continue;
+        }
+        let has_tag = |needle: &str| skill.tags.iter().any(|t| t.eq_ignore_ascii_case(needle));
+        if has_tag("mark") {
+            marks.push(skill);
+        } else if has_tag("curse") {
+            curses.push(skill);
+        }
+        let reserves_spirit = skill.stat_sets.iter().any(|ss| ss.spirit_cost > 0.0);
+        if reserves_spirit {
+            spirit.push(skill);
+        }
+    }
+    let rank = |pool: &mut Vec<&'a SkillIr>| {
+        pool.sort_by(|a, b| {
+            aux_rank(ir, &main_tags_lower, b)
+                .cmp(&aux_rank(ir, &main_tags_lower, a))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    };
+    rank(&mut marks);
+    rank(&mut curses);
+    // Spirit skills: tag overlap first, then cheapest reservation first so
+    // generic charge/defence buffs (low overlap, low cost) stay in budget.
+    spirit.sort_by(|a, b| {
+        aux_rank(ir, &main_tags_lower, b)
+            .cmp(&aux_rank(ir, &main_tags_lower, a))
+            .then_with(|| {
+                let cost = |s: &SkillIr| {
+                    s.stat_sets
+                        .iter()
+                        .map(|ss| ss.spirit_cost)
+                        .fold(f32::INFINITY, f32::min)
+                };
+                cost(a)
+                    .partial_cmp(&cost(b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    (marks, curses, spirit)
 }
 
 fn optimize_auxiliary_skills(
@@ -3071,15 +3865,54 @@ fn optimize_auxiliary_skills(
     budget: &StageBudget,
     candidate: &mut CandidateBuild,
     scratch: &mut ScratchEval,
+    considered_aux: &mut Vec<String>,
+    sim_config: &SimConfig,
 ) -> u64 {
     let stage = budget.stage;
     let weapon = candidate.calc_input.items.weapon1.clone();
-    let eligible = |id: &str| -> Option<ActiveSkillInput> {
-        let skill = find_active_skill(ir, id)?;
+    let main_skill = find_active_skill(ir, &candidate.main_skill_id).cloned();
+    let main_ref = main_skill.as_ref();
+    let caster = main_ref.is_some_and(|skill| {
+        skill
+            .tags
+            .iter()
+            .any(|tag| tag.eq_ignore_ascii_case("spell"))
+            && !skill
+                .tags
+                .iter()
+                .any(|tag| tag.eq_ignore_ascii_case("attack"))
+    });
+    let score_trial = |trial: &CandidateBuild, scratch: &mut ScratchEval| {
+        if caster {
+            let summary = evaluate_candidate(ir, engine, trial, budget, sim_config, scratch);
+            if summary.calc.legality.is_legal() && summary.calc.spirit_unreserved >= 0.0 {
+                (summary.feasible, summary.scalar_score)
+            } else {
+                (false, f64::NEG_INFINITY)
+            }
+        } else {
+            let calc = engine.evaluate(ir, &trial.calc_input, scratch);
+            let score = if calc.legality.is_legal() && calc.spirit_unreserved >= 0.0 {
+                fast_scalar_score_from_calc(&calc, budget)
+            } else {
+                f64::NEG_INFINITY
+            };
+            (false, score)
+        }
+    };
+    let eligible = |skill: &SkillIr| -> Option<ActiveSkillInput> {
         if !skill_compatible_with_weapon(skill, weapon.as_ref()) {
             return None;
         }
-        make_aux_skill_input(ir, id, stage)
+        let has_legal_level = skill.stat_sets.first().is_some_and(|ss| {
+            ss.levels
+                .iter()
+                .any(|entry| u32::from(entry.req_level) <= stage.level())
+        });
+        if !has_legal_level {
+            return None;
+        }
+        make_aux_skill_input(ir, &skill.id, stage)
     };
 
     // Start fresh from legally eligible auxiliary skills so every choice is
@@ -3088,130 +3921,135 @@ fn optimize_auxiliary_skills(
     sync_earned_conditions(ir, candidate);
     let mut evals = 0_u64;
 
-    let base_calc = engine.evaluate(ir, &candidate.calc_input, scratch);
+    let mut best_score = score_trial(candidate, scratch);
     evals += 1;
-    let mut best_score = fast_scalar_score_from_calc(&base_calc, budget);
 
-    // 1. Choose best 0-Spirit Mark (at most 1).
-    if let Some(mark) = eligible("SnipersMarkPlayer") {
+    let (marks, curses, spirit_pool) = aux_pools(ir, main_ref);
+
+    // Each mark trial starts from the same baseline to respect the mark cap.
+    let mut best_mark = None;
+    for mark_skill in marks.iter().take(20) {
+        let Some(mark) = eligible(mark_skill) else {
+            continue;
+        };
+        considered_aux.push(mark_skill.id.clone());
         let mut trial = candidate.clone();
         trial.calc_input.auxiliary_skills.push(mark);
         sync_earned_conditions(ir, &mut trial);
-        let calc = engine.evaluate(ir, &trial.calc_input, scratch);
+        let score = score_trial(&trial, scratch);
         evals += 1;
-        let score = fast_scalar_score_from_calc(&calc, budget);
-        if calc.spirit_unreserved >= 0.0 && calc.legality.is_legal() && score > best_score {
-            *candidate = trial;
+        if score > best_score {
+            best_mark = Some(trial);
             best_score = score;
         }
     }
+    if let Some(trial) = best_mark {
+        *candidate = trial;
+    }
 
-    // 2. Choose best 0-Spirit Curse (at most 1).
-    let curse_candidates: &[&str] = match candidate.niche.offense {
-        OffenseAxis::Poison => &[
-            "DespairPlayer",
-            "VulnerabilityPlayer",
-            "ElementalWeaknessPlayer",
-        ],
-        _ => &[
-            "ElementalWeaknessPlayer",
-            "VulnerabilityPlayer",
-            "DespairPlayer",
-        ],
-    };
-    let mut best_curse: Option<(f64, CandidateBuild)> = None;
-    for &cid in curse_candidates {
-        let Some(curse) = eligible(cid) else {
+    // 2. Best 0-Spirit Curse (at most 1): try the top-ranked curses.
+    let mut best_curse = None;
+    for curse_skill in curses.iter().take(20) {
+        let Some(curse) = eligible(curse_skill) else {
             continue;
         };
+        considered_aux.push(curse_skill.id.clone());
         let mut trial = candidate.clone();
         trial.calc_input.auxiliary_skills.push(curse);
         sync_earned_conditions(ir, &mut trial);
-        let calc = engine.evaluate(ir, &trial.calc_input, scratch);
+        let score = score_trial(&trial, scratch);
         evals += 1;
-        let score = fast_scalar_score_from_calc(&calc, budget);
-        if calc.spirit_unreserved >= 0.0
-            && calc.legality.is_legal()
-            && score > best_score
-            && best_curse.as_ref().is_none_or(|(bs, _)| score > *bs)
-        {
-            best_curse = Some((score, trial));
+        if score > best_score {
+            best_curse = Some(trial);
+            best_score = score;
         }
     }
-    if let Some((score, next_cand)) = best_curse {
+    if let Some(next_cand) = best_curse {
         *candidate = next_cand;
-        best_score = score;
     }
 
-    // 3. Greedily add Spirit-reserving buffs/heralds/charge generators within `spirit_unreserved >= 0.0`.
-    let spirit_bundles: &[&[&str]] = match candidate.niche.offense {
-        OffenseAxis::Poison => &[
-            &["WindDancerPlayer"],
-            &["CombatFrenzyPlayer", "ChargeRegulationPlayer"],
-            &["ChargeRegulationPlayer"],
-            &["HeraldOfPlaguePlayer"],
-            &["GhostDancePlayer"],
-            &["LingeringIllusionPlayer"],
-            &["CombatFrenzyPlayer"],
-        ],
-        _ => &[
-            &["CombatFrenzyPlayer", "ChargeRegulationPlayer"],
-            &["ChargeRegulationPlayer"],
-            &["LingeringIllusionPlayer"],
-            &["WindDancerPlayer"],
-            &["HeraldOfThunderPlayer"],
-            &["HeraldOfIcePlayer"],
-            &["HeraldOfAshPlayer"],
-            &["GhostDancePlayer"],
-            &["CombatFrenzyPlayer"],
-        ],
-    };
+    if caster {
+        let mut best_exposure = None;
+        for skill in &ir.skills {
+            if skill.is_support || skill.hidden || skill.gem_id.is_empty() {
+                continue;
+            }
+            let applies_exposure = skill.stat_sets.iter().any(|set| {
+                let end = set.mod_offset as usize + set.mod_len as usize;
+                ir.mods[set.mod_offset as usize..end].iter().any(|modifier| {
+                    matches!(modifier.stat_id(), StatId::FireExposure | StatId::ColdExposure | StatId::LightningExposure)
+                        && modifier.tags(&ir.tags).iter().any(|tag| {
+                            matches!(*tag, Tag::GlobalEffect { effect_type_id }
+                                if ir.tag_strings.get(effect_type_id as usize).is_some_and(|kind| kind == "Debuff"))
+                        })
+                })
+            });
+            if !applies_exposure {
+                continue;
+            }
+            let Some(input) = eligible(skill) else {
+                continue;
+            };
+            considered_aux.push(skill.id.clone());
+            let mut trial = candidate.clone();
+            trial.calc_input.auxiliary_skills.push(input);
+            sync_earned_conditions(ir, &mut trial);
+            let score = score_trial(&trial, scratch);
+            evals += 1;
+            if score > best_score {
+                best_exposure = Some(trial);
+                best_score = score;
+            }
+        }
+        if let Some(trial) = best_exposure {
+            *candidate = trial;
+        }
+    }
 
+    // 3. Greedily add Spirit-reserving buffs within `spirit_unreserved >= 0.0`.
+    // Candidates are single skills ranked by main-skill tag overlap; the
+    // Combat Frenzy + Charge Regulation pairing emerges naturally because
+    // each is trialled on its own merits after the other is attached.
+    let spirit_candidates: Vec<&SkillIr> = spirit_pool
+        .iter()
+        .filter(|s| eligible(s).is_some())
+        .take(40)
+        .copied()
+        .collect();
     for _ in 0..6 {
         let cur_calc = engine.evaluate(ir, &candidate.calc_input, scratch);
         evals += 1;
         if cur_calc.spirit_unreserved < 25.0 {
             break;
         }
-        let mut best_step: Option<(f64, CandidateBuild)> = None;
-        for &bundle in spirit_bundles {
-            let to_add: Vec<ActiveSkillInput> = bundle
+        let mut best_step = None;
+        for skill in &spirit_candidates {
+            if candidate
+                .calc_input
+                .auxiliary_skills
                 .iter()
-                .filter(|&&id| {
-                    !candidate
-                        .calc_input
-                        .auxiliary_skills
-                        .iter()
-                        .any(|s| s.skill_id == id)
-                })
-                .filter_map(|&id| eligible(id))
-                .collect();
-            if to_add.len() != bundle.len() || to_add.is_empty() {
-                continue;
-            }
-            let mut trial = candidate.clone();
-            trial.calc_input.auxiliary_skills.extend(to_add);
-            sync_earned_conditions(ir, &mut trial);
-            let calc = engine.evaluate(ir, &trial.calc_input, scratch);
-            evals += 1;
-            if calc.spirit_unreserved < 0.0 || !calc.legality.is_legal() {
-                continue;
-            }
-            let score = fast_scalar_score_from_calc(&calc, budget);
-            let accept_tie = candidate.niche.offense == OffenseAxis::Poison
-                && bundle == ["HeraldOfPlaguePlayer"]
-                && score >= best_score - 1e-6;
-            if (score > best_score || accept_tie)
-                && best_step.as_ref().is_none_or(|(bs, _)| score > *bs)
+                .any(|s| s.skill_id == skill.id)
             {
-                best_step = Some((score, trial));
+                continue;
+            }
+            let Some(input) = eligible(skill) else {
+                continue;
+            };
+            considered_aux.push(skill.id.clone());
+            let mut trial = candidate.clone();
+            trial.calc_input.auxiliary_skills.push(input);
+            sync_earned_conditions(ir, &mut trial);
+            let score = score_trial(&trial, scratch);
+            evals += 1;
+            if score > best_score {
+                best_step = Some(trial);
+                best_score = score;
             }
         }
-        let Some((score, next_cand)) = best_step else {
+        let Some(next_cand) = best_step else {
             break;
         };
         *candidate = next_cand;
-        best_score = score;
     }
 
     // Safety guard: never leave negative unreserved Spirit if gear/ascendancy changed.
@@ -3228,7 +4066,7 @@ fn optimize_auxiliary_skills(
     evals
 }
 
-fn slot_for_unique_type(item_type: &str) -> Option<ItemSlot> {
+pub(crate) fn slot_for_unique_type(item_type: &str) -> Option<ItemSlot> {
     match item_type {
         "Helmet" => Some(ItemSlot::Helmet),
         "Body Armour" => Some(ItemSlot::BodyArmour),
@@ -3238,9 +4076,10 @@ fn slot_for_unique_type(item_type: &str) -> Option<ItemSlot> {
         "Ring" => Some(ItemSlot::Ring2),
         "Belt" => Some(ItemSlot::Belt),
         "Bow" | "Crossbow" | "Staff" | "Wand" | "Sceptre" | "Spear" | "Talisman"
-        | "Quarterstaff" | "Dagger" | "Claw" | "Sword" | "Axe" | "Mace"
-        | "One Hand Mace" | "Two Hand Mace" | "Two Hand Sword" | "Two Hand Axe"
-        | "Flail" | "Warstaff" => Some(ItemSlot::Weapon1),
+        | "Quarterstaff" | "Dagger" | "Claw" | "Sword" | "Axe" | "Mace" | "One Hand Mace"
+        | "Two Hand Mace" | "Two Hand Sword" | "Two Hand Axe" | "Flail" | "Warstaff" => {
+            Some(ItemSlot::Weapon1)
+        }
         "Shield" | "Buckler" | "Focus" | "Quiver" => Some(ItemSlot::Weapon2),
         _ => None,
     }
@@ -3276,7 +4115,7 @@ fn equip_ir_unique(
     for m in mods {
         let stat_name = ir.stat_name(m.stat);
         let local = match slot {
-            ItemSlot::Weapon1 => pob_calc::weapon::is_local_weapon_stat(stat_name),
+            ItemSlot::Weapon1 => pob_calc::weapon::is_local_weapon_mod(stat_name, m),
             ItemSlot::Weapon2 => {
                 if unique.item_type.eq_ignore_ascii_case("Quiver") {
                     false
@@ -3284,10 +4123,9 @@ fn equip_ir_unique(
                     pob_calc::weapon::is_local_armour_stat(stat_name)
                 }
             }
-            ItemSlot::Helmet
-            | ItemSlot::BodyArmour
-            | ItemSlot::Gloves
-            | ItemSlot::Boots => pob_calc::weapon::is_local_armour_stat(stat_name),
+            ItemSlot::Helmet | ItemSlot::BodyArmour | ItemSlot::Gloves | ItemSlot::Boots => {
+                pob_calc::weapon::is_local_armour_stat(stat_name)
+            }
             _ => false,
         };
         if local {

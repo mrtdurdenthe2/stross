@@ -39,12 +39,25 @@ pub struct GameIr {
     pub runes: Vec<RuneIr>,
     /// Patch-volatile numeric constants extracted from PoB2 data.
     pub patch_constants: PatchConstantsIr,
+    /// Enemy ailment thresholds indexed by level minus one.
+    pub ailment_thresholds: Vec<f64>,
+    /// Verified PoB2 mod text templates (`{}` placeholders), harvested at
+    /// IR-compile time so the exporter can render any mod from the IR
+    /// generically instead of hand-coded per-stat arms.
+    pub mod_templates: Vec<ModTemplateIr>,
 }
 
 /// Patch-volatile constants that must come from the compiled IR rather than
 /// being hardcoded in the calculation or simulation crates.
 #[derive(
-    Debug, Clone, Copy, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Serialize,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+    Serialize,
     Deserialize,
 )]
 pub struct PatchConstantsIr {
@@ -74,6 +87,14 @@ pub struct PatchConstantsIr {
     pub bleed_base_dps_fraction: f64,
     /// Base bleed duration in seconds.
     pub bleed_base_duration_s: f64,
+    /// Ignite damage per second as a fraction of the base hit.
+    pub ignite_base_dps_fraction: f64,
+    /// Base ignite duration in seconds.
+    pub ignite_base_duration_s: f64,
+    /// Flammability duration in seconds.
+    pub flammability_duration_s: f64,
+    /// Flammability per unit of damage divided by enemy threshold.
+    pub ignite_chance_multiplier: f64,
     /// Weapon-swap animation time in seconds.
     pub weapon_swap_time_s: f64,
 }
@@ -94,6 +115,10 @@ impl Default for PatchConstantsIr {
             poison_base_duration_s: 2.0,
             bleed_base_dps_fraction: 0.15,
             bleed_base_duration_s: 5.0,
+            ignite_base_dps_fraction: 0.20,
+            ignite_base_duration_s: 4.0,
+            flammability_duration_s: 8.0,
+            ignite_chance_multiplier: 20.0,
             weapon_swap_time_s: 0.25,
         }
     }
@@ -114,7 +139,9 @@ impl PatchConstantsIr {
                 raw.bifurcated_crit_cap
                     .unwrap_or(defaults.bifurcated_crit_cap),
             ),
-            combo_finisher_gate: raw.combo_finisher_gate.unwrap_or(defaults.combo_finisher_gate),
+            combo_finisher_gate: raw
+                .combo_finisher_gate
+                .unwrap_or(defaults.combo_finisher_gate),
             critical_weakness_flat_crit_per_stack: sanitize_float64(
                 raw.critical_weakness_flat_crit_per_stack
                     .unwrap_or(defaults.critical_weakness_flat_crit_per_stack),
@@ -150,6 +177,22 @@ impl PatchConstantsIr {
             bleed_base_duration_s: sanitize_float64(
                 raw.bleed_base_duration_s
                     .unwrap_or(defaults.bleed_base_duration_s),
+            ),
+            ignite_base_dps_fraction: sanitize_float64(
+                raw.ignite_base_dps_fraction
+                    .unwrap_or(defaults.ignite_base_dps_fraction),
+            ),
+            ignite_base_duration_s: sanitize_float64(
+                raw.ignite_base_duration_s
+                    .unwrap_or(defaults.ignite_base_duration_s),
+            ),
+            flammability_duration_s: sanitize_float64(
+                raw.flammability_duration_s
+                    .unwrap_or(defaults.flammability_duration_s),
+            ),
+            ignite_chance_multiplier: sanitize_float64(
+                raw.ignite_chance_multiplier
+                    .unwrap_or(defaults.ignite_chance_multiplier),
             ),
             weapon_swap_time_s: sanitize_float64(
                 raw.weapon_swap_time_s
@@ -189,6 +232,14 @@ pub struct RawPatchConstants {
     pub bleed_base_dps_fraction: Option<f64>,
     /// See [`PatchConstantsIr::bleed_base_duration_s`].
     pub bleed_base_duration_s: Option<f64>,
+    /// See [`PatchConstantsIr::ignite_base_dps_fraction`].
+    pub ignite_base_dps_fraction: Option<f64>,
+    /// See [`PatchConstantsIr::ignite_base_duration_s`].
+    pub ignite_base_duration_s: Option<f64>,
+    /// See [`PatchConstantsIr::flammability_duration_s`].
+    pub flammability_duration_s: Option<f64>,
+    /// See [`PatchConstantsIr::ignite_chance_multiplier`].
+    pub ignite_chance_multiplier: Option<f64>,
     /// See [`PatchConstantsIr::weapon_swap_time_s`].
     pub weapon_swap_time_s: Option<f64>,
 }
@@ -506,6 +557,8 @@ pub struct BaseItemIr {
     pub item_type: String,
     /// Base subtype.
     pub sub_type: String,
+    /// Spawn tags used by PoB2's first-match affix rules.
+    pub spawn_tags: Vec<String>,
     /// Required level.
     pub req_level: u16,
     /// Required strength.
@@ -550,10 +603,23 @@ pub struct BaseItemIr {
     pub block_chance: f32,
     /// Base spirit.
     pub spirit: f32,
+    /// PoB2 base flask or charm properties, if applicable.
+    pub consumable: Option<ConsumableIr>,
     /// Start index in `GameIr::mods`.
     pub implicit_mod_offset: u32,
     /// Number of implicit mods in `GameIr::mods`.
     pub implicit_mod_len: u16,
+}
+
+/// Base recovery and charge economy of a flask or charm.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+pub struct ConsumableIr {
+    pub recovery: f32,
+    pub duration: f32,
+    pub charges_used: u16,
+    pub charges_max: u16,
 }
 
 /// A unique item.
@@ -584,10 +650,31 @@ pub struct AffixIr {
     pub level: u16,
     /// Weight keys.
     pub weight_keys: Vec<String>,
+    /// Ordered spawn weights, including zero-weight overrides.
+    pub spawn_weights: Vec<(String, f64)>,
+    /// Ordered weight multipliers, in percent.
+    pub spawn_multipliers: Vec<(String, f64)>,
+    /// Canonical rolled text and the number of consecutive mods per line.
+    pub canonical_lines: Vec<(String, u16)>,
     /// Start index in `GameIr::mods`.
     pub mod_offset: u32,
     /// Number of mods in `GameIr::mods`.
     pub mod_len: u16,
+}
+
+impl AffixIr {
+    /// Whether PoB2 allows this affix to spawn on the given base.
+    #[must_use]
+    pub fn can_spawn_on(&self, base: &BaseItemIr) -> bool {
+        let matching_weight = |weights: &[(String, f64)]| {
+            weights
+                .iter()
+                .find(|(key, _)| base.spawn_tags.contains(key))
+                .map(|(_, weight)| *weight)
+        };
+        matching_weight(&self.spawn_weights).unwrap_or(0.0) > 0.0
+            && matching_weight(&self.spawn_multipliers).unwrap_or(100.0) > 0.0
+    }
 }
 
 /// A rune or soul core.
@@ -605,6 +692,77 @@ pub struct RuneIr {
     pub bonded_mod_offset: u32,
     /// Number of bonded mods in `GameIr::mods`.
     pub bonded_mod_len: u16,
+}
+
+/// One value placeholder in a [`ModTemplateIr`] text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct TemplatePlaceholderIr {
+    /// Fractional digits to format the value with.
+    pub decimals: u8,
+    /// The template's wording negates its displayed magnitude, e.g. "reduced".
+    pub negate: bool,
+}
+
+impl TemplatePlaceholderIr {
+    /// A fixed-sign PoB line can represent this value without rounding it.
+    #[must_use]
+    pub fn accepts(self, value: f64) -> bool {
+        let scaled = value * 10f64.powi(i32::from(self.decimals));
+        scaled.is_finite()
+            && (scaled - scaled.round()).abs() <= 1e-3
+            && (value < 0.0) == self.negate
+    }
+}
+
+/// Signature of one mod covered by a [`ModTemplateIr`].
+#[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct TemplateModIr {
+    /// Stat id.
+    pub stat: u16,
+    /// Modifier type.
+    pub mod_type: crate::mod_types::ModType,
+    /// Required mod flags.
+    pub flags: u64,
+    /// Keyword flags.
+    pub keyword_flags: u64,
+    /// Attached tags (inline; not arena offsets).
+    pub tags: Vec<Tag>,
+}
+
+/// A verified PoB2 item-mod text template with `{}` placeholders in
+/// occurrence order. Rendering substitutes placeholder values (one per
+/// numeric mod, in order) to reproduce the exact line PoB parses back to
+/// `mods`.
+#[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct ModTemplateIr {
+    /// Canonical line text with `{}` placeholders.
+    pub text: String,
+    /// Placeholder formatting metadata, aligned with numeric mods in order.
+    pub values: Vec<TemplatePlaceholderIr>,
+    /// Mods this template renders (ordered signature, values excluded).
+    pub mods: Vec<TemplateModIr>,
+    /// Whether the source affix is a prefix (render ordering metadata).
+    pub is_prefix: bool,
+    /// PoB `statOrder` of the source affix (render ordering metadata).
+    pub sort_order: u32,
+}
+
+impl ModTemplateIr {
+    /// A pair of untagged flat modifiers with matching scope.
+    #[must_use]
+    pub fn flat_pair(&self) -> Option<(&TemplateModIr, &TemplateModIr)> {
+        let [a, b] = self.mods.as_slice() else {
+            return None;
+        };
+        (self.values.len() == 2
+            && a.mod_type == ModType::Base
+            && b.mod_type == ModType::Base
+            && a.tags.is_empty()
+            && b.tags.is_empty()
+            && a.flags == b.flags
+            && a.keyword_flags == b.keyword_flags)
+            .then_some((a, b))
+    }
 }
 
 /// Counts produced while compiling a [`RawIrDump`].
@@ -638,6 +796,8 @@ pub struct CompileStats {
     pub tag_strings: usize,
     /// Number of raw unparsed entries.
     pub unparsed: usize,
+    /// Number of verified mod text templates.
+    pub mod_templates: usize,
 }
 
 impl GameIr {
@@ -666,6 +826,8 @@ impl GameIr {
         let affixes = compile_affixes(raw, &stat_lookup, &tag_lookup, &mut mods, &mut tags);
         let runes = compile_runes(raw, &stat_lookup, &tag_lookup, &mut mods, &mut tags);
 
+        let mod_templates = compile_mod_templates(raw, &stat_lookup, &tag_lookup);
+
         let stats = CompileStats {
             classes: passive_graph.classes.len(),
             ascendancies: passive_graph
@@ -685,6 +847,7 @@ impl GameIr {
             stat_ids: stat_names.len(),
             tag_strings: tag_strings.len(),
             unparsed: raw.unparsed.len(),
+            mod_templates: mod_templates.len(),
         };
 
         let ir = Self {
@@ -700,6 +863,8 @@ impl GameIr {
             affixes,
             runes,
             patch_constants: PatchConstantsIr::from_raw(&raw.patch_constants),
+            ailment_thresholds: raw.ailment_thresholds.clone(),
+            mod_templates,
         };
         (ir, stats)
     }
@@ -847,6 +1012,83 @@ fn sanitize_float64(value: f64) -> f64 {
     if value.is_finite() { value } else { 0.0 }
 }
 
+/// Compile verified templates, deduping by (text, mod signature, placeholder
+/// metadata): affix-sourced templates win (they carry prefix/sort metadata),
+/// then the lowest statOrder.
+fn compile_mod_templates(
+    raw: &RawIrDump,
+    stat_lookup: &FxHashMap<String, u16>,
+    tag_lookup: &FxHashMap<String, u32>,
+) -> Vec<ModTemplateIr> {
+    let mut by_key: std::collections::BTreeMap<String, (bool, u32, ModTemplateIr)> =
+        std::collections::BTreeMap::new();
+    for raw_template in &raw.mod_templates {
+        if raw_template.text.is_empty() || raw_template.mods.is_empty() {
+            continue;
+        }
+        let mods: Vec<TemplateModIr> = raw_template
+            .mods
+            .iter()
+            .map(|raw_mod| TemplateModIr {
+                stat: stat_id(stat_lookup, &raw_mod.name),
+                mod_type: ModType::from_pob_str(&raw_mod.mod_type).unwrap_or_default(),
+                flags: raw_mod.flags,
+                keyword_flags: raw_mod.keyword_flags,
+                tags: raw_mod
+                    .tags
+                    .iter()
+                    .map(|raw_tag| compile_tag(raw_tag, stat_lookup, tag_lookup))
+                    .collect(),
+            })
+            .collect();
+        let values: Vec<TemplatePlaceholderIr> = raw_template
+            .values
+            .iter()
+            .map(|v| TemplatePlaceholderIr {
+                decimals: v.decimals,
+                negate: v.negate,
+            })
+            .collect();
+        let signature = mods
+            .iter()
+            .map(|m| {
+                format!(
+                    "{}|{:?}|{}|{}|{:?}",
+                    m.stat, m.mod_type, m.flags, m.keyword_flags, m.tags
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(";");
+        let value_sig = values
+            .iter()
+            .map(|v| format!("{}:{}", v.decimals, v.negate as u8))
+            .collect::<Vec<_>>()
+            .join(",");
+        let key = format!("{}|{}|{}", raw_template.text, signature, value_sig);
+        let is_affix = raw_template.source_kind == "affix";
+        let candidate = ModTemplateIr {
+            text: raw_template.text.clone(),
+            values,
+            mods,
+            is_prefix: raw_template.is_prefix,
+            sort_order: raw_template.sort_order,
+        };
+        match by_key.get(&key) {
+            Some((existing_affix, existing_order, _)) => {
+                let replace = (is_affix && !*existing_affix)
+                    || (is_affix == *existing_affix && raw_template.sort_order < *existing_order);
+                if replace {
+                    by_key.insert(key, (is_affix, raw_template.sort_order, candidate));
+                }
+            }
+            None => {
+                by_key.insert(key, (is_affix, raw_template.sort_order, candidate));
+            }
+        }
+    }
+    by_key.into_values().map(|(_, _, t)| t).collect()
+}
+
 fn compile_mods(
     raw_mods: &[RawMod],
     stat_lookup: &FxHashMap<String, u16>,
@@ -885,10 +1127,13 @@ fn compile_tag(
         "Condition" => {
             if raw_tag.var.contains(',') {
                 let mut var_ids = [u32::MAX; 8];
-                for (slot, part) in var_ids
-                    .iter_mut()
-                    .zip(raw_tag.var.split(',').map(str::trim).filter(|s| !s.is_empty()))
-                {
+                for (slot, part) in var_ids.iter_mut().zip(
+                    raw_tag
+                        .var
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                ) {
                     *slot = tag_id(tag_lookup, part);
                 }
                 Tag::ConditionAny {
@@ -906,10 +1151,13 @@ fn compile_tag(
         "ActorCondition" => {
             if raw_tag.var.contains(',') {
                 let mut var_ids = [u32::MAX; 8];
-                for (slot, part) in var_ids
-                    .iter_mut()
-                    .zip(raw_tag.var.split(',').map(str::trim).filter(|s| !s.is_empty()))
-                {
+                for (slot, part) in var_ids.iter_mut().zip(
+                    raw_tag
+                        .var
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                ) {
                     *slot = tag_id(tag_lookup, part);
                 }
                 Tag::ConditionAny {
@@ -931,10 +1179,12 @@ fn compile_tag(
         },
         "SkillTypeList" => {
             let mut skill_types = [0_u16; 4];
-            for (slot, part) in skill_types
-                .iter_mut()
-                .zip(raw_tag.var.split(',').filter_map(|s| s.trim().parse::<u16>().ok()))
-            {
+            for (slot, part) in skill_types.iter_mut().zip(
+                raw_tag
+                    .var
+                    .split(',')
+                    .filter_map(|s| s.trim().parse::<u16>().ok()),
+            ) {
                 *slot = part;
             }
             if skill_types == [0; 4] && raw_tag.skill_type > 0 {
@@ -969,10 +1219,13 @@ fn compile_tag(
         "PerStat" => {
             if raw_tag.var.contains(',') {
                 let mut stats = [0_u16; 3];
-                for (slot, part) in stats
-                    .iter_mut()
-                    .zip(raw_tag.var.split(',').map(str::trim).filter(|s| !s.is_empty()))
-                {
+                for (slot, part) in stats.iter_mut().zip(
+                    raw_tag
+                        .var
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                ) {
                     *slot = stat_id(stat_lookup, part);
                 }
                 Tag::PerStatList {
@@ -994,7 +1247,8 @@ fn compile_tag(
             let mut len = 0_u8;
             for part in raw_tag.var.split(',').take(3) {
                 if let Some((d_str, m_str)) = part.split_once(':')
-                    && let (Ok(d), Ok(m)) = (d_str.trim().parse::<f32>(), m_str.trim().parse::<f32>())
+                    && let (Ok(d), Ok(m)) =
+                        (d_str.trim().parse::<f32>(), m_str.trim().parse::<f32>())
                 {
                     let idx = usize::from(len);
                     dists[idx] = sanitize_float(d);
@@ -1033,6 +1287,7 @@ fn compile_tag(
         "WeaponSet" => Tag::WeaponSet {
             set: raw_tag.weapon_set,
         },
+        "Global" => Tag::Global,
         "GlobalEffect" => Tag::GlobalEffect {
             effect_type_id: tag_id(tag_lookup, &raw_tag.effect_type),
         },
@@ -1108,8 +1363,7 @@ fn compile_passive_graph(
             compile_mods(&raw_node.mods, stat_lookup, tag_lookup, mods, tags);
 
         for opt in &raw_node.switch_options {
-            let (opt_off, opt_len) =
-                compile_mods(&opt.mods, stat_lookup, tag_lookup, mods, tags);
+            let (opt_off, opt_len) = compile_mods(&opt.mods, stat_lookup, tag_lookup, mods, tags);
             switch_options.push(PassiveSwitchOption {
                 node_id: raw_node.id,
                 option_name: opt.name.clone(),
@@ -1135,7 +1389,11 @@ fn compile_passive_graph(
             y: sanitize_float(raw_node.y),
         });
     }
-    switch_options.sort_by(|a, b| a.node_id.cmp(&b.node_id).then_with(|| a.option_name.cmp(&b.option_name)));
+    switch_options.sort_by(|a, b| {
+        a.node_id
+            .cmp(&b.node_id)
+            .then_with(|| a.option_name.cmp(&b.option_name))
+    });
 
     let mut dense_index: Vec<(u32, u32)> = nodes
         .iter()
@@ -1198,7 +1456,9 @@ fn compile_skills(
                                 damage_multiplier: sanitize_float64(level.damage_multiplier),
                                 mana_cost: sanitize_float(level.mana_cost),
                                 spirit_cost: sanitize_float(level.spirit_cost),
-                                reservation_multiplier: sanitize_float(level.reservation_multiplier),
+                                reservation_multiplier: sanitize_float(
+                                    level.reservation_multiplier,
+                                ),
                                 crit_chance: sanitize_float(level.crit_chance),
                                 mana_multiplier: sanitize_float(level.mana_multiplier),
                                 flat_phys_min: sanitize_float(level.flat_phys_min),
@@ -1301,6 +1561,7 @@ fn compile_bases(
                 name: base.name.clone(),
                 item_type: base.item_type.clone(),
                 sub_type: base.sub_type.clone(),
+                spawn_tags: base.spawn_tags.clone(),
                 req_level: base.req_level,
                 req_str: base.req_str,
                 req_dex: base.req_dex,
@@ -1323,6 +1584,7 @@ fn compile_bases(
                 energy_shield: sanitize_float(base.energy_shield),
                 block_chance: sanitize_float(base.block_chance),
                 spirit: sanitize_float(base.spirit),
+                consumable: base.consumable,
                 implicit_mod_offset,
                 implicit_mod_len,
             }
@@ -1371,6 +1633,9 @@ fn compile_affixes(
                 group: affix.group.clone(),
                 level: affix.level,
                 weight_keys: affix.weight_keys.clone(),
+                spawn_weights: affix.spawn_weights.clone(),
+                spawn_multipliers: affix.spawn_multipliers.clone(),
+                canonical_lines: affix.canonical_lines.clone(),
                 mod_offset,
                 mod_len,
             }
@@ -1458,6 +1723,11 @@ fn visit_mods(raw: &RawIrDump, visitor: &mut impl FnMut(&RawMod)) {
             visitor(raw_mod);
         }
     }
+    for template in &raw.mod_templates {
+        for raw_mod in &template.mods {
+            visitor(raw_mod);
+        }
+    }
 }
 
 fn visit_tags(raw: &RawIrDump, visitor: &mut impl FnMut(&RawTag)) {
@@ -1490,6 +1760,11 @@ pub struct RawIrDump {
     pub runes: Vec<RawRune>,
     /// Patch-volatile constants.
     pub patch_constants: RawPatchConstants,
+    /// Enemy ailment thresholds indexed by level minus one.
+    pub ailment_thresholds: Vec<f64>,
+    /// Verified mod text templates harvested by the extractor.
+    #[serde(default)]
+    pub mod_templates: Vec<RawModTemplate>,
     /// Lines or tags the extractor could not represent.
     pub unparsed: Vec<RawUnparsed>,
 }
@@ -1717,6 +1992,8 @@ pub struct RawBase {
     pub item_type: String,
     /// Subtype.
     pub sub_type: String,
+    /// PoB2 base spawn tags.
+    pub spawn_tags: Vec<String>,
     /// Required level.
     pub req_level: u16,
     /// Required strength.
@@ -1761,6 +2038,8 @@ pub struct RawBase {
     pub block_chance: f32,
     /// Base spirit.
     pub spirit: f32,
+    /// PoB2 base flask or charm properties, if applicable.
+    pub consumable: Option<ConsumableIr>,
     /// Implicit mods.
     pub implicit_mods: Vec<RawMod>,
 }
@@ -1793,6 +2072,12 @@ pub struct RawAffix {
     pub level: u16,
     /// Weight keys.
     pub weight_keys: Vec<String>,
+    /// Ordered PoB2 spawn weights.
+    pub spawn_weights: Vec<(String, f64)>,
+    /// Ordered PoB2 spawn weight percentages.
+    pub spawn_multipliers: Vec<(String, f64)>,
+    /// Canonical rolled text and the number of consecutive mods per line.
+    pub canonical_lines: Vec<(String, u16)>,
     /// Mods.
     pub mods: Vec<RawMod>,
 }
@@ -1827,6 +2112,34 @@ pub struct RawMod {
     pub keyword_flags: u64,
     /// Tags.
     pub tags: Vec<RawTag>,
+}
+
+/// A raw verified mod text template from the extractor.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RawModTemplate {
+    /// Canonical line text with `{}` placeholders.
+    pub text: String,
+    /// Placeholder formatting metadata.
+    pub values: Vec<RawTemplatePlaceholder>,
+    /// Mods covered by the template.
+    pub mods: Vec<RawMod>,
+    /// Whether the source affix is a prefix.
+    pub is_prefix: bool,
+    /// PoB statOrder of the source affix.
+    pub sort_order: u32,
+    /// Extractor source kind (`affix`, `unique`, `rune`, ...).
+    pub source_kind: String,
+}
+
+/// Raw placeholder formatting metadata.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(default)]
+pub struct RawTemplatePlaceholder {
+    /// Fractional digits.
+    pub decimals: u8,
+    /// RED/LESS negate form.
+    pub negate: bool,
 }
 
 /// A raw tag on a modifier.
@@ -2151,7 +2464,10 @@ mod tests {
         assert_eq!(effective_gem_level_for_item_level(82), 14);
         assert_eq!(effective_gem_level_for_item_level(100), 20);
         assert_eq!(GrantedSkillSource::UncutGem.effective_level(17), 17);
-        assert_eq!(GrantedSkillSource::AscendancyGranted.effective_level(12), 12);
+        assert_eq!(
+            GrantedSkillSource::AscendancyGranted.effective_level(12),
+            12
+        );
         assert_eq!(
             GrantedSkillSource::ItemGranted { item_level: 85 }.effective_level(1),
             15

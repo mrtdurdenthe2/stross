@@ -330,6 +330,8 @@ local function encode_tag(tag, source_kind, source_id, line)
 			end
 			out.var = table.concat(pts, ",")
 		end
+	elseif tag_type == "Global" then
+		out.tag_type = "Global"
 	elseif tag_type == "GlobalEffect" then
 		out.tag_type = "GlobalEffect"
 		out.var = tag.effectName or ""
@@ -350,6 +352,15 @@ local function encode_tag(tag, source_kind, source_id, line)
 		.. ',"weapon_set":' .. jnum(out.weapon_set)
 		.. ',"actor":' .. jstr(out.actor)
 		.. ',"effect_type":' .. jstr(out.effect_type) .. "}"
+end
+
+local function gem_property_value(mod)
+	if mod.type == "LIST" and (mod.name == "GemProperty" or mod.name == "SupportedGemProperty")
+		and type(mod.value) == "table"
+		and (mod.value.key == "level" or mod.value.key == "quality")
+		and type(mod.value.value) == "number" then
+		return mod.value.value
+	end
 end
 
 local function raw_mod_value(mod)
@@ -409,7 +420,7 @@ local function encode_raw_mod(mod, source_kind, source_id, line, override, has_o
 			local mapped_name = prefix .. ((mod.value.key == "level") and "GemLevelBonus" or "GemQualityBonus")
 			local tags = {}
 			for _, tag in ipairs(mod) do
-				if type(tag) == "table" and tag.type ~= "Global" then
+				if type(tag) == "table" then
 					tags[#tags + 1] = encode_tag(tag, source_kind, source_id, line)
 				end
 			end
@@ -446,7 +457,7 @@ local function encode_raw_mod(mod, source_kind, source_id, line, override, has_o
 
 	local tags = {}
 	for _, tag in ipairs(mod) do
-		if type(tag) == "table" and tag.type ~= "Global" then
+		if type(tag) == "table" then
 			tags[#tags + 1] = encode_tag(tag, source_kind, source_id, line)
 		end
 	end
@@ -509,8 +520,260 @@ local function resolve_ranges(line)
 	return line
 end
 
-local function parse_stat_lines(lines, source_kind, source_id, allow_combine)
+
+-- ---------------------------------------------------------------------------
+-- Mod text templates: canonical PoB2 line with `{}` value placeholders,
+-- harvested from the pre-resolution raw line and verified by round-trip
+-- parsing at both range ends (render -> parseMod must reproduce the exact
+-- mods PoB's applyRange instantiation yields).
+-- ---------------------------------------------------------------------------
+
+local mod_template_entries = {}
+local mod_template_seen = {}
+
+local function decimals_of(literal)
+	local frac = tostring(literal):match("%.(%d+)")
+	return frac and #frac or 0
+end
+
+local function deep_equal(a, b)
+	if type(a) ~= type(b) then
+		return false
+	end
+	if type(a) == "number" then
+		return math.abs(a - b) < 1e-9
+	end
+	if type(a) ~= "table" then
+		return a == b
+	end
+	for k, v in pairs(a) do
+		if not deep_equal(v, b[k]) then
+			return false
+		end
+	end
+	for k in pairs(b) do
+		if a[k] == nil then
+			return false
+		end
+	end
+	return true
+end
+
+local function mod_list_equal(a_list, b_list)
+	if #a_list ~= #b_list then
+		return false
+	end
+	for i = 1, #a_list do
+		local a, b = a_list[i], b_list[i]
+		if a.name ~= b.name or (a.type or "BASE") ~= (b.type or "BASE") then
+			return false
+		end
+		if (a.flags or 0) ~= (b.flags or 0) or (a.keywordFlags or 0) ~= (b.keywordFlags or 0) then
+			return false
+		end
+		if not deep_equal(a.value, b.value) then
+			return false
+		end
+		local atags, btags = {}, {}
+		for k, v in pairs(a) do
+			if type(k) == "number" then
+				atags[#atags + 1] = v
+			end
+		end
+		for k, v in pairs(b) do
+			if type(k) == "number" then
+				btags[#btags + 1] = v
+			end
+		end
+		if #atags ~= #btags then
+			return false
+		end
+		for j = 1, #atags do
+			if not deep_equal(atags[j], btags[j]) then
+				return false
+			end
+		end
+	end
+	return true
+end
+
+local RANGE_CAPTURE_PATTERN = "%(%s*(-?%d+%.?%d*)%s*%-(%-?%d+%.?%d*)%s*%)"
+
+local function find_ranges(text)
+	local ranges = {}
+	local pos = 1
+	while pos <= #text do
+		local init, fin, lo, hi = text:find(RANGE_CAPTURE_PATTERN, pos)
+		if not init then
+			break
+		end
+		ranges[#ranges + 1] = { init = init, fin = fin, lo = lo, hi = hi }
+		pos = fin + 1
+	end
+	return ranges
+end
+
+local function find_numbers(text)
+	local nums = {}
+	local pos = 1
+	while pos <= #text do
+		local init, fin = text:find("%-?%d+%.?%d*", pos)
+		if not init then
+			break
+		end
+		local literal = text:sub(init, fin)
+		nums[#nums + 1] = { init = init, fin = fin, lo = literal, hi = literal }
+		pos = fin + 1
+	end
+	return nums
+end
+
+local function build_template_text(text, spans)
+	local parts = {}
+	local pos = 1
+	for _, span in ipairs(spans) do
+		parts[#parts + 1] = text:sub(pos, span.init - 1)
+		parts[#parts + 1] = "{}"
+		pos = span.fin + 1
+	end
+	parts[#parts + 1] = text:sub(pos)
+	return table.concat(parts)
+end
+
+local function render_template(text, values)
+	local parts = {}
+	local pos = 1
+	for i, value in ipairs(values) do
+		local init = text:find("{}", pos, true)
+		if not init then
+			return nil
+		end
+		parts[#parts + 1] = text:sub(pos, init - 1)
+		parts[#parts + 1] = tostring(value)
+		pos = init + 2
+	end
+	parts[#parts + 1] = text:sub(pos)
+	return table.concat(parts)
+end
+
+local function apply_range_at(line, t)
+	local ok, resolved = pcall(itemLib.applyRange, line, t)
+	if ok and type(resolved) == "string" and resolved ~= "" then
+		return resolved
+	end
+	return line
+end
+
+local function harvest_mod_template(raw_line_in, list, encoded_mods, source_kind, is_prefix, sort_order)
+	-- Strip PoB annotations ({variant:...}, {effect:...}, ...) from the
+	-- canonical text: they constrain rolling, not parsed mods, and the
+	-- exporter must emit plain item text. Round-trip verification below
+	-- (against the stripped line) proves parse-equivalence.
+	local raw_line = raw_line_in:gsub("%b{}", "")
+	if raw_line:find("{", 1, true) then
+		return
+	end
+	local numeric_mods = {}
+	for _, mod in ipairs(list) do
+		if (mod.type ~= "FLAG" and mod.type ~= "LIST") or gem_property_value(mod) ~= nil then
+			numeric_mods[#numeric_mods + 1] = mod
+		end
+	end
+	-- Zero-numeric lines (FLAG/LIST-only) with no digits render verbatim:
+	-- there is no per-tier value to substitute, and parse round-trip below
+	-- proves the text reproduces exactly these mods.
+	if #numeric_mods == 0 and not raw_line:find("%d") then
+		local la, ea = modLib.parseMod(raw_line)
+		if not la or ea or not mod_list_equal(la, list) then
+			return
+		end
+		local key = raw_line .. "\0" .. table.concat(encoded_mods, ";")
+		if mod_template_seen[key] then
+			return
+		end
+		mod_template_seen[key] = true
+		mod_template_entries[#mod_template_entries + 1] = {
+			text = raw_line,
+			values = {},
+			mods = encoded_mods,
+			is_prefix = is_prefix == true,
+			sort_order = sort_order or 0,
+			source_kind = source_kind,
+		}
+		return
+	end
+	local ranges = find_ranges(raw_line)
+	local placeholders, text = nil, nil
+	if #ranges > 0 and #ranges == #numeric_mods then
+		placeholders = ranges
+		text = build_template_text(raw_line, ranges)
+	elseif #ranges == 0 and #numeric_mods > 0 then
+		local nums = find_numbers(raw_line)
+		if #nums == #numeric_mods then
+			placeholders = nums
+			text = build_template_text(raw_line, nums)
+		end
+	end
+	if not placeholders then
+		return
+	end
+	local values = {}
+	for i, ph in ipairs(placeholders) do
+		local lo, hi = tonumber(ph.lo), tonumber(ph.hi)
+		if not lo or not hi or lo < 0 or hi < 0 then
+			return
+		end
+		values[i] = {
+			decimals = math.max(decimals_of(ph.lo), decimals_of(ph.hi)),
+			negate = (gem_property_value(numeric_mods[i]) or raw_mod_value(numeric_mods[i])) < 0,
+		}
+	end
+	-- Round-trip verify at both range ends against PoB's own instantiation.
+	for _, t in ipairs({ 0, 1 }) do
+		local applied = apply_range_at(raw_line, t)
+		local literals = {}
+		for i, ph in ipairs(placeholders) do
+			literals[i] = (t == 0) and ph.lo or ph.hi
+		end
+		local rendered = render_template(text, literals)
+		if not rendered then
+			return
+		end
+		local la, ea = modLib.parseMod(applied)
+		local lb, eb = modLib.parseMod(rendered)
+		if not la or not lb or ea or eb or not mod_list_equal(la, lb) then
+			return
+		end
+		local index = 0
+		for _, mod in ipairs(lb) do
+			local gem_value = gem_property_value(mod)
+			if (mod.type ~= "FLAG" and mod.type ~= "LIST") or gem_value ~= nil then
+				index = index + 1
+				local value = tonumber(literals[index])
+				if not value or math.abs((gem_value or raw_mod_value(mod)) - (values[index].negate and -value or value)) > 1e-9 then
+					return
+				end
+			end
+		end
+	end
+	local key = text .. "\0" .. table.concat(encoded_mods, ";")
+	if mod_template_seen[key] then
+		return
+	end
+	mod_template_seen[key] = true
+	mod_template_entries[#mod_template_entries + 1] = {
+		text = text,
+		values = values,
+		mods = encoded_mods,
+		is_prefix = is_prefix == true,
+		sort_order = sort_order or 0,
+		source_kind = source_kind,
+	}
+end
+
+local function parse_stat_lines(lines, source_kind, source_id, allow_combine, template_is_prefix, template_sort_order)
 	local mods = {}
+	local canonical_lines = {}
 	local i = 1
 	while i <= #lines do
 		local raw_line = lines[i]
@@ -536,8 +799,24 @@ local function parse_stat_lines(lines, source_kind, source_id, allow_combine)
 		end
 
 		if list and #list > 0 and not extra then
+			local diagnostics_before = unparsed_count
+			local encoded = {}
 			for _, mod in ipairs(list) do
-				mods[#mods + 1] = encode_raw_mod(mod, source_kind, source_id, raw_line)
+				local encoded_mod = encode_raw_mod(mod, source_kind, source_id, raw_line)
+				mods[#mods + 1] = encoded_mod
+				encoded[#encoded + 1] = encoded_mod
+			end
+			if consumed == 1 then
+				harvest_mod_template(raw_line, list, encoded, source_kind, template_is_prefix, template_sort_order)
+			end
+			if source_kind == "affix" and diagnostics_before == unparsed_count then
+				local canonical = line:gsub("%b{}", "")
+				local reparsed, remainder = modLib.parseMod(canonical)
+				if reparsed and not remainder and mod_list_equal(list, reparsed) then
+					canonical_lines[#canonical_lines + 1] = "[" .. jstr(canonical) .. "," .. jnum(#list) .. "]"
+				else
+					add_unparsed(source_kind, source_id, raw_line, "canonical_round_trip_failed")
+				end
 			end
 		elseif list and #list > 0 and extra then
 			add_unparsed(source_kind, source_id, raw_line, "partial_parse")
@@ -546,7 +825,7 @@ local function parse_stat_lines(lines, source_kind, source_id, allow_combine)
 		end
 		i = i + consumed
 	end
-	return mods
+	return mods, canonical_lines
 end
 
 local function mods_array(mods)
@@ -1331,11 +1610,26 @@ for bi, base_id in ipairs(base_ids) do
 	local req = base.req or {}
 	local weapon = base.weapon or {}
 	local armour = base.armour or {}
+	local spawn_tags = {}
+	for _, key in ipairs(sorted_map_keys(base.tags)) do
+		if base.tags[key] then
+			spawn_tags[#spawn_tags + 1] = jstr(key)
+		end
+	end
 	local implicit_mods = parse_stat_lines(split_lines(base.implicit), "base", base_id, false)
+	local consumable = base.flask or base.charm
+	local consumable_json = "null"
+	if consumable then
+		consumable_json = '{"recovery":' .. jnum(consumable.life or consumable.mana or 0)
+			.. ',"duration":' .. jnum(consumable.duration or 0)
+			.. ',"charges_used":' .. jnum(consumable.chargesUsed or 0)
+			.. ',"charges_max":' .. jnum(consumable.chargesMax or 0) .. "}"
+	end
 
 	emit('{"name":' .. jstr(base.name or "")
 		.. ',"item_type":' .. jstr(base.type or "")
 		.. ',"sub_type":' .. jstr(base.subType or "")
+		.. ',"spawn_tags":[' .. table.concat(spawn_tags, ",") .. "]"
 		.. ',"req_level":' .. jnum(req.level or 0)
 		.. ',"req_str":' .. jnum(req.str or 0)
 		.. ',"req_dex":' .. jnum(req.dex or 0)
@@ -1358,6 +1652,7 @@ for bi, base_id in ipairs(base_ids) do
 		.. ',"energy_shield":' .. jnum(armour.EnergyShield or 0)
 		.. ',"block_chance":' .. jnum(armour.BlockChance or 0)
 		.. ',"spirit":' .. jnum(base.spirit or armour.Spirit or 0)
+		.. ',"consumable":' .. consumable_json
 		.. ',"implicit_mods":' .. mods_array(implicit_mods) .. "}")
 	counts.bases = counts.bases + 1
 end
@@ -1536,10 +1831,22 @@ for _, category in ipairs(affix_categories) do
 					lines[#lines + 1] = affix[index]
 				end
 			end
-			local mods = parse_stat_lines(lines, "affix", affix_id, false)
+			local mods, canonical_lines = parse_stat_lines(lines, "affix", affix_id, false, affix.type == "Prefix", (affix.statOrder and affix.statOrder[1]) or 0)
+			if #canonical_lines ~= #lines then
+				canonical_lines = {}
+			end
 			local weight_keys = {}
+			local spawn_weights = {}
 			for i, key in ipairs(affix.weightKey or {}) do
-				weight_keys[i] = jstr(key)
+				local weight = (affix.weightVal or {})[i] or 0
+				spawn_weights[i] = "[" .. jstr(key) .. "," .. jnum(weight) .. "]"
+				if weight > 0 then
+					weight_keys[#weight_keys + 1] = jstr(key)
+				end
+			end
+			local spawn_multipliers = {}
+			for i, key in ipairs(affix.weightMultiplierKey or {}) do
+				spawn_multipliers[i] = "[" .. jstr(key) .. "," .. jnum(affix.weightMultiplierVal[i]) .. "]"
 			end
 			local affix_type = AFFIX_TYPE_MAP[affix.type] or "Other"
 
@@ -1548,6 +1855,9 @@ for _, category in ipairs(affix_categories) do
 				.. ',"group":' .. jstr(affix.group or "")
 				.. ',"level":' .. jnum(affix.level or 0)
 				.. ',"weight_keys":[' .. table.concat(weight_keys, ",") .. "]"
+				.. ',"spawn_weights":[' .. table.concat(spawn_weights, ",") .. "]"
+				.. ',"spawn_multipliers":[' .. table.concat(spawn_multipliers, ",") .. "]"
+				.. ',"canonical_lines":[' .. table.concat(canonical_lines, ",") .. "]"
 				.. ',"mods":' .. mods_array(mods) .. "}")
 			counts.affixes = counts.affixes + 1
 		end
@@ -1657,9 +1967,34 @@ local patch_constants = '{"inevitable_crit_miss_penalty":' .. jnum(0.30)
 	.. ',"poison_base_duration_s":' .. jnum(constant_or("BasePoisonDuration", 2.0))
 	.. ',"bleed_base_dps_fraction":' .. jnum(constant_or("BleedingHitDamagePercentPerMinute", 900) / 6000)
 	.. ',"bleed_base_duration_s":' .. jnum(constant_or("BaseBleedingDuration", 5.0))
+	.. ',"ignite_base_dps_fraction":' .. jnum(constant_or("IgniteHitDamagePercentPerMinute", 1200) / 6000)
+	.. ',"ignite_base_duration_s":' .. jnum(constant_or("BaseIgniteDuration", 4))
+	.. ',"flammability_duration_s":' .. jnum(constant_or("BaseFlammabilityDuration", 8))
+	.. ',"ignite_chance_multiplier":' .. jnum(constant_or("IgniteChanceMultiplier", 20))
 	.. ',"weapon_swap_time_s":' .. jnum(0.25) .. "}"
 
-emit("],\"patch_constants\":" .. patch_constants .. ",\"unparsed\":[")
+emit("],\"mod_templates\":[")
+for i, entry in ipairs(mod_template_entries) do
+	if i > 1 then
+		emit(",")
+	end
+	local value_parts = {}
+	for j, v in ipairs(entry.values) do
+		value_parts[j] = '{"decimals":' .. jnum(v.decimals) .. ',"negate":' .. tostring(v.negate) .. "}"
+	end
+	emit('{"text":' .. jstr(entry.text)
+		.. ',"values":[' .. table.concat(value_parts, ",") .. "]"
+		.. ',"mods":' .. mods_array(entry.mods)
+		.. ',"is_prefix":' .. tostring(entry.is_prefix)
+		.. ',"sort_order":' .. jnum(entry.sort_order)
+		.. ',"source_kind":' .. jstr(entry.source_kind) .. "}")
+end
+local ailment_thresholds = {}
+for i, threshold in ipairs(data.monsterAilmentThresholdTable) do
+	ailment_thresholds[i] = jnum(threshold)
+end
+emit("],\"patch_constants\":" .. patch_constants
+	.. ',"ailment_thresholds":[' .. table.concat(ailment_thresholds, ",") .. "],\"unparsed\":[")
 
 for i = 1, unparsed_count do
 	if i > 1 then

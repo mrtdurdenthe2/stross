@@ -164,7 +164,7 @@ pub struct NicheKey {
     pub defense: DefenseAxis,
 }
 
-/// A discrete jewel socket radius modifier (`Time-Lost`, `Against the Darkness`, Timeless).
+/// A discrete jewel socket radius modifier (radius-modifier jewels).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JewelRadiusMod {
     pub socket_node_id: u32,
@@ -322,6 +322,31 @@ impl Default for OptimizerConfig {
     }
 }
 
+/// Anti-pruning pool-coverage report: how much of the legal IR search space
+/// (bases, top three affix tiers, stage-legal uniques, classified auxiliary
+/// skills) actually remained reachable during the sweep. Ratios below 0.85
+/// indicate silent pool filtering and must be investigated, not shipped.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct PoolCoverageReport {
+    pub bases_legal: usize,
+    pub bases_in_pool: usize,
+    pub bases_ratio: f64,
+    pub affixes_legal: usize,
+    pub affixes_renderable: usize,
+    pub affixes_in_pool: usize,
+    pub affixes_ratio: f64,
+    pub uniques_legal: usize,
+    pub uniques_in_pool: usize,
+    pub uniques_ratio: f64,
+    pub aux_legal: usize,
+    pub aux_in_pool: usize,
+    pub aux_ratio: f64,
+    /// Fraction of legal affixes that are exporter-renderable.
+    pub affix_renderable_ratio: f64,
+    /// Per-reason drop counts (never silent).
+    pub drop_reasons: std::collections::BTreeMap<String, usize>,
+}
+
 /// Complete output emitted by `pob-opt` and `pob-cli optimize`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OptimizationResult {
@@ -332,4 +357,6 @@ pub struct OptimizationResult {
     pub map_elites: Vec<EliteCell>,
     pub synergy_pairs: Vec<SynergyPair>,
     pub progression_plan: ProgressionPlan,
+    #[serde(default)]
+    pub pool_coverage: PoolCoverageReport,
 }

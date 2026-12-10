@@ -1,9 +1,7 @@
 //! Highway attribute allocation, defensive suffix-pool tax accounting, and
 //! legal item-suffix materialization for PoE 2 gear slots.
 
-use pob_calc::{
-    CalcBuildInput, CompiledMod, EquipmentSet, ItemSlot, ModType, ParsedItem, StatId,
-};
+use pob_calc::{CalcBuildInput, CompiledMod, EquipmentSet, ItemSlot, ModType, ParsedItem, StatId};
 use pob_ir::HighwayAttributePool;
 
 use crate::types::{ProgressionStage, StageBudget, SuffixPoolTax};
@@ -135,8 +133,14 @@ pub fn compute_suffix_tax(
     let chaos_per_slot = f64::from(values.chaos_res);
     let attr_per_slot = f64::from(values.attribute);
 
-    let fire_slots = ceil_slots((budget.min_ele_res - current_fire_res).max(0.0), ele_per_slot);
-    let cold_slots = ceil_slots((budget.min_ele_res - current_cold_res).max(0.0), ele_per_slot);
+    let fire_slots = ceil_slots(
+        (budget.min_ele_res - current_fire_res).max(0.0),
+        ele_per_slot,
+    );
+    let cold_slots = ceil_slots(
+        (budget.min_ele_res - current_cold_res).max(0.0),
+        ele_per_slot,
+    );
     let light_slots = ceil_slots(
         (budget.min_ele_res - current_lightning_res).max(0.0),
         ele_per_slot,
@@ -296,10 +300,12 @@ pub fn materialize_legal_suffixes(
     let mut cursor = 0_usize;
     for compiled in suffix_mods {
         // First pass: prefer a non-unique slot with < 3 suffixes that does not already carry this stat.
-        let mut placed = try_place_in_slots(&mut input.items, &GEAR_SLOTS, compiled, &mut cursor, true);
+        let mut placed =
+            try_place_in_slots(&mut input.items, &GEAR_SLOTS, compiled, &mut cursor, true);
         // Second pass: fall back to any non-unique slot with < 3 suffixes.
         if !placed {
-            placed = try_place_in_slots(&mut input.items, &GEAR_SLOTS, compiled, &mut cursor, false);
+            placed =
+                try_place_in_slots(&mut input.items, &GEAR_SLOTS, compiled, &mut cursor, false);
         }
         if !placed {
             break;
@@ -328,10 +334,9 @@ fn try_place_in_slots(
             continue;
         }
         if avoid_duplicate_stat
-            && item
-                .global_mods
-                .iter()
-                .any(|existing| existing.stat == compiled.stat && existing.mod_type == ModType::Base)
+            && item.global_mods.iter().any(|existing| {
+                existing.stat == compiled.stat && existing.mod_type == ModType::Base
+            })
         {
             continue;
         }
@@ -500,6 +505,8 @@ mod tests {
             uniques: Vec::new(),
             affixes: Vec::new(),
             runes: Vec::new(),
+            mod_templates: vec![],
+            ailment_thresholds: vec![],
             patch_constants: Default::default(),
         }
     }
@@ -578,8 +585,16 @@ mod tests {
         );
         assert!(post.fire_res >= 75.0, "fire_res={}", post.fire_res);
         assert!(post.cold_res >= 75.0, "cold_res={}", post.cold_res);
-        assert!(post.lightning_res >= 75.0, "lightning_res={}", post.lightning_res);
-        assert!(post.chaos_res >= budget.min_chaos_res, "chaos_res={}", post.chaos_res);
+        assert!(
+            post.lightning_res >= 75.0,
+            "lightning_res={}",
+            post.lightning_res
+        );
+        assert!(
+            post.chaos_res >= budget.min_chaos_res,
+            "chaos_res={}",
+            post.chaos_res
+        );
         assert!(post.str >= 50.0);
         assert!(post.dex >= 120.0);
         assert!(post.int >= 80.0);

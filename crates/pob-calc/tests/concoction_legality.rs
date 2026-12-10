@@ -38,7 +38,10 @@ fn elemental_focus_blocks_freeze_for_shattering_concoction() {
     );
     let capability = main_skill_ailment_capability(&ir, &concoction_input(true));
     assert!(!capability.can_freeze);
-    assert!(!capability.any(), "no elemental ailment should survive Elemental Focus");
+    assert!(
+        !capability.any(),
+        "no elemental ailment should survive Elemental Focus"
+    );
 
     let unfocused = engine.evaluate(&ir, &concoction_input(false), &mut scratch);
     assert!(

@@ -11,8 +11,8 @@ use pob_calc::input::{
     SupportGemInput,
 };
 use pob_calc::weapon::{
-    ArmourBaseStats, CatalystKind, CatalystQuality, EquipmentSet, ItemSlot, ParsedItem,
-    RuneSocket, WeaponBaseStats, is_local_armour_stat, is_local_weapon_stat,
+    ArmourBaseStats, CatalystKind, CatalystQuality, EquipmentSet, ItemSlot, ParsedItem, RuneSocket,
+    WeaponBaseStats, is_local_armour_stat, is_local_weapon_mod,
 };
 use pob_calc::{CompiledMod, KeywordFlags, ModFlags, ModType};
 use pob_ir::schema::{GameIr, SkillIr};
@@ -75,13 +75,143 @@ fn leading_number(text: &str) -> Option<(f32, &str)> {
 
 /// Convert one item mod line into compiled mods, if recognised.
 fn parse_mod_line(ir: &GameIr, line: &str) -> Option<Vec<CompiledMod>> {
+    parse_hand_mod_line(ir, line).or_else(|| parse_template_line(ir, line))
+}
+
+/// Match an item line against the IR's verified PoB2 text templates and
+/// rebuild the exact compiled mods PoB2 parses from it.
+///
+/// Templates carry the full modifier signature (stat, type, flags, keyword
+/// flags, tags) but not values: captured placeholder values are assigned to
+/// the numeric mods in order. Text matched by more than one template with
+/// different signatures is rejected as ambiguous.
+fn parse_template_line(ir: &GameIr, line: &str) -> Option<Vec<CompiledMod>> {
+    let mut matched: Option<Vec<CompiledMod>> = None;
+    for template in &ir.mod_templates {
+        let Some(displayed) = match_template_text(&template.text, line) else {
+            continue;
+        };
+        if displayed.len() != template.values.len() {
+            continue;
+        }
+        let mut values = Vec::with_capacity(displayed.len());
+        let mut valid = true;
+        for (value, placeholder) in displayed.iter().zip(&template.values) {
+            let value = if placeholder.negate { -*value } else { *value };
+            if !placeholder.accepts(f64::from(value)) {
+                valid = false;
+                break;
+            }
+            values.push(value);
+        }
+        if !valid {
+            continue;
+        }
+        // Flag/list mod values are not recoverable from the template
+        // signature, and tags must resolve to the IR arena so conditional
+        // behaviour is preserved exactly.
+        let mut mods = Vec::with_capacity(template.mods.len());
+        let mut next = 0;
+        let mut buildable = true;
+        for template_mod in &template.mods {
+            if matches!(template_mod.mod_type, ModType::Flag | ModType::List) {
+                buildable = false;
+                break;
+            }
+            let (Some(&value), Some((tag_offset, tag_len))) =
+                (values.get(next), find_tags(ir, &template_mod.tags))
+            else {
+                buildable = false;
+                break;
+            };
+            next += 1;
+            mods.push(CompiledMod {
+                stat: template_mod.stat,
+                mod_type: template_mod.mod_type,
+                value,
+                flags: template_mod.flags,
+                keyword_flags: template_mod.keyword_flags,
+                tag_offset,
+                tag_len,
+            });
+        }
+        if !buildable || next != values.len() {
+            continue;
+        }
+        if let Some(previous) = &matched {
+            let same = previous.len() == mods.len()
+                && previous.iter().zip(&mods).all(|(a, b)| {
+                    a.stat == b.stat
+                        && a.mod_type == b.mod_type
+                        && a.flags == b.flags
+                        && a.keyword_flags == b.keyword_flags
+                        && a.tag_offset == b.tag_offset
+                        && a.tag_len == b.tag_len
+                });
+            if !same {
+                return None;
+            }
+        } else {
+            matched = Some(mods);
+        }
+    }
+    matched
+}
+
+/// Locate an exact tag sequence in the IR tag arena.
+fn find_tags(ir: &GameIr, tags: &[pob_calc::Tag]) -> Option<(u32, u16)> {
+    if tags.is_empty() {
+        return Some((0, 0));
+    }
+    ir.tags
+        .windows(tags.len())
+        .position(|window| window == tags)
+        .and_then(|offset| {
+            u32::try_from(offset)
+                .ok()
+                .zip(u16::try_from(tags.len()).ok())
+        })
+}
+
+/// Capture placeholder values from `line` if it matches `template` text.
+fn match_template_text(template: &str, line: &str) -> Option<Vec<f32>> {
+    let line = line.trim();
+    let mut parts = template.split("{}");
+    let first = parts.next().unwrap_or(template);
+    let mut rest = line.strip_prefix(first)?;
+    let mut values = Vec::new();
+    let mut next = parts.next();
+    if next.is_none() {
+        return (rest.is_empty()).then_some(values);
+    }
+    while let Some(part) = next {
+        next = parts.next();
+        let number = if next.is_none() {
+            let number = rest.strip_suffix(part)?;
+            rest = "";
+            number
+        } else {
+            let position = rest.find(part)?;
+            let number = &rest[..position];
+            rest = &rest[position + part.len()..];
+            number
+        };
+        values.push(number.trim().parse::<f32>().ok()?);
+    }
+    Some(values)
+}
+
+fn parse_hand_mod_line(ir: &GameIr, line: &str) -> Option<Vec<CompiledMod>> {
     let line = line.trim();
     if let Some(rest) = line.strip_prefix("Adds ") {
         let (lo, rest) = leading_number(rest)?;
         let mid = rest.strip_prefix(" to ")?;
         let (hi, rest) = leading_number(mid)?;
         let attack = rest.trim_end().ends_with("to Attacks");
-        let type_part = rest.trim().strip_suffix(" to Attacks").unwrap_or(rest.trim());
+        let type_part = rest
+            .trim()
+            .strip_suffix(" to Attacks")
+            .unwrap_or(rest.trim());
         let dmg = type_part.strip_suffix(" Damage")?;
         let (min_name, max_name) = match dmg {
             "Physical" => ("PhysicalMin", "PhysicalMax"),
@@ -137,7 +267,11 @@ fn parse_mod_line(ir: &GameIr, line: &str) -> Option<Vec<CompiledMod>> {
     if let Some(rest) = line.strip_prefix("Gain ") {
         let (v, rest) = leading_number(rest)?;
         if rest.contains("% of Damage as Extra ") {
-            let to = rest.split("as Extra ").nth(1)?.strip_suffix(" Damage")?.trim();
+            let to = rest
+                .split("as Extra ")
+                .nth(1)?
+                .strip_suffix(" Damage")?
+                .trim();
             return Some(vec![cmod(
                 ir,
                 &format!("DamageGainAs{to}"),
@@ -147,7 +281,102 @@ fn parse_mod_line(ir: &GameIr, line: &str) -> Option<Vec<CompiledMod>> {
                 0,
             )?]);
         }
+        if rest.trim() == "Life per enemy killed" {
+            return Some(vec![cmod(
+                ir,
+                "LifeOnKill",
+                ModType::Base,
+                v,
+                ModFlags::empty(),
+                0,
+            )?]);
+        }
         return None;
+    }
+    if let Some(rest) = line.strip_prefix("Minions deal ") {
+        if let Some((v, rest)) = leading_number(rest)
+            && rest.trim() == "% increased Damage"
+        {
+            return Some(vec![cmod(
+                ir,
+                "MinionDamage",
+                ModType::Inc,
+                v,
+                ModFlags::empty(),
+                0,
+            )?]);
+        }
+        return None;
+    }
+    if let Some(rest) = line.strip_prefix("Triggered Spells deal ") {
+        if let Some((v, rest)) = leading_number(rest)
+            && rest.trim() == "% increased Spell Damage"
+        {
+            // PoB tags these mods with `SkillType::Triggered` (37) and the
+            // Spell keyword so they only apply to triggered skills. Reuse an
+            // existing single-tag window from the IR arena (the arena is
+            // shared and immutable during import).
+            let mut compiled = cmod(
+                ir,
+                "Damage",
+                ModType::Inc,
+                v,
+                ModFlags::Spell,
+                KeywordFlags::Spell.bits(),
+            )?;
+            let wanted = pob_ir::Tag::SkillType {
+                skill_type: 37,
+                neg: false,
+            };
+            if let Some(offset) = ir.tags.iter().position(|tag| *tag == wanted) {
+                compiled.tag_offset = offset as u32;
+                compiled.tag_len = 1;
+            }
+            return Some(vec![compiled]);
+        }
+        return None;
+    }
+    if let Some(rest) = line.strip_prefix("Recover ") {
+        if let Some((v, rest)) = leading_number(rest)
+            && rest.trim() == "% of maximum Mana on Kill"
+        {
+            return Some(vec![cmod(
+                ir,
+                "ManaOnKill",
+                ModType::Base,
+                v,
+                ModFlags::empty(),
+                0,
+            )?]);
+        }
+        return None;
+    }
+    if let Some(rest) = line.strip_prefix("Leech ") {
+        if let Some((v, rest)) = leading_number(rest)
+            && rest.trim() == "% of Physical Attack Damage as Life"
+        {
+            return Some(vec![cmod(
+                ir,
+                "PhysicalDamageLifeLeech",
+                ModType::Base,
+                v,
+                ModFlags::Attack,
+                0,
+            )?]);
+        }
+        return None;
+    }
+    if let Some((v, rest)) = leading_number(line)
+        && rest.trim() == "% of Damage is taken from Mana before Life"
+    {
+        return Some(vec![cmod(
+            ir,
+            "DamageTakenFromManaBeforeLife",
+            ModType::Base,
+            v,
+            ModFlags::empty(),
+            0,
+        )?]);
     }
     if line.starts_with('+') && line.contains("% to ") {
         let (v, rest) = leading_number(&line[1..])?;
@@ -162,7 +391,14 @@ fn parse_mod_line(ir: &GameIr, line: &str) -> Option<Vec<CompiledMod>> {
             "Critical Damage Bonus" => "CritMultiplier",
             _ => return None,
         };
-        return Some(vec![cmod(ir, stat, ModType::Base, v, ModFlags::empty(), 0)?]);
+        return Some(vec![cmod(
+            ir,
+            stat,
+            ModType::Base,
+            v,
+            ModFlags::empty(),
+            0,
+        )?]);
     }
     if let Some(rest) = line.strip_prefix('+') {
         let (v, rest) = leading_number(rest)?;
@@ -179,9 +415,17 @@ fn parse_mod_line(ir: &GameIr, line: &str) -> Option<Vec<CompiledMod>> {
             "Evasion Rating" => "Evasion",
             "Deflection Rating" => "DeflectionRating",
             "Accuracy Rating" => "Accuracy",
+            "Stun Threshold" => "StunThreshold",
             _ => return None,
         };
-        return Some(vec![cmod(ir, stat, ModType::Base, v, ModFlags::empty(), 0)?]);
+        return Some(vec![cmod(
+            ir,
+            stat,
+            ModType::Base,
+            v,
+            ModFlags::empty(),
+            0,
+        )?]);
     }
     if let Some((v, rest)) = leading_number(line) {
         let rest = rest.trim();
@@ -207,7 +451,14 @@ fn parse_mod_line(ir: &GameIr, line: &str) -> Option<Vec<CompiledMod>> {
         }
     }
     if let Some((v, rest)) = leading_number(line) {
-        let rest = rest.trim().strip_prefix("% increased ")?;
+        let rest = rest.trim();
+        let (v, rest) = if let Some(rest) = rest.strip_prefix("% increased ") {
+            (v, rest)
+        } else if let Some(rest) = rest.strip_prefix("% reduced ") {
+            (-v, rest)
+        } else {
+            return None;
+        };
         let (stat, flags): (&str, ModFlags) = match rest {
             "maximum Life" => ("Life", ModFlags::empty()),
             "maximum Mana" => ("Mana", ModFlags::empty()),
@@ -228,7 +479,7 @@ fn parse_mod_line(ir: &GameIr, line: &str) -> Option<Vec<CompiledMod>> {
             "Critical Damage Bonus" => ("CritMultiplier", ModFlags::empty()),
             "Critical Damage Bonus for Attacks" => ("CritMultiplier", ModFlags::Attack),
             "Damage" => ("Damage", ModFlags::empty()),
-            "Spell Damage" => ("SpellDamage", ModFlags::empty()),
+            "Spell Damage" => ("Damage", ModFlags::Spell),
             "Spell Physical Damage" => ("PhysicalDamage", ModFlags::Spell),
             "Elemental Damage" => ("ElementalDamage", ModFlags::empty()),
             "Physical Damage" => ("PhysicalDamage", ModFlags::empty()),
@@ -240,12 +491,24 @@ fn parse_mod_line(ir: &GameIr, line: &str) -> Option<Vec<CompiledMod>> {
             "Mana Regeneration Rate" => ("ManaRegen", ModFlags::empty()),
             "Energy Shield Recharge Rate" => ("EnergyShieldRecharge", ModFlags::empty()),
             "Freeze Buildup" => ("FreezeBuildup", ModFlags::empty()),
-            "Rarity of Items found" => ("Rarity", ModFlags::empty()),
+            "Freeze Threshold" => ("FreezeThreshold", ModFlags::empty()),
+            "Rarity of Items found" => ("LootRarity", ModFlags::empty()),
             "Stun Threshold" => ("StunThreshold", ModFlags::empty()),
+            "Area of Effect of Curses" => ("AreaOfEffect", ModFlags::empty()),
+            "Amount Recovered" => ("FlaskRecovery", ModFlags::empty()),
+            "Charges gained" => ("FlaskChargesGained", ModFlags::empty()),
+            "Recovery rate" => ("FlaskRecoveryRate", ModFlags::empty()),
+            "Evasion Rating from Equipped Body Armour" => ("Evasion", ModFlags::empty()),
+            "Attribute Requirements" => ("GlobalAttributeRequirements", ModFlags::empty()),
             "Deflection Rating" => ("DeflectionRating", ModFlags::empty()),
             _ => return None,
         };
-        return Some(vec![cmod(ir, stat, ModType::Inc, v, flags, 0)?]);
+        let keyword = if rest.contains("of Curses") {
+            KeywordFlags::Curse.bits()
+        } else {
+            0
+        };
+        return Some(vec![cmod(ir, stat, ModType::Inc, v, flags, keyword)?]);
     }
     None
 }
@@ -267,11 +530,17 @@ struct TextItem {
 
 fn route(item: &mut ParsedItem, category: Category, mods: Vec<CompiledMod>) {
     for compiled in mods {
-        let local = match category {
-            Category::Weapon => is_local_weapon_stat(compiled.stat_id().as_str()),
-            Category::Armour | Category::OffHand => is_local_armour_stat(compiled.stat_id().as_str()),
-            Category::Jewellery => false,
-        };
+        // Spell-flagged lines are never weapon-local: cast speed, spell crit
+        // and spell damage on a weapon are global modifiers in PoB2.
+        let is_spell = compiled.flags & ModFlags::Spell.bits() != 0;
+        let local = !is_spell
+            && match category {
+                Category::Weapon => is_local_weapon_mod(compiled.stat_id().as_str(), &compiled),
+                Category::Armour | Category::OffHand => {
+                    is_local_armour_stat(compiled.stat_id().as_str())
+                }
+                Category::Jewellery => false,
+            };
         if local {
             item.local_mods.push(compiled);
         } else {
@@ -286,8 +555,17 @@ fn is_numeric_header(line: &str) -> bool {
         .is_some_and(|s| !s.trim().is_empty() && s.trim().chars().all(|c| c.is_ascii_digit()))
 }
 
-fn parse_item_text(ir: &GameIr, raw: &str, category: Category, report: &mut ImportReport) -> TextItem {
-    let lines: Vec<&str> = raw.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+fn parse_item_text(
+    ir: &GameIr,
+    raw: &str,
+    category: Category,
+    report: &mut ImportReport,
+) -> TextItem {
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
     // Header pass: rarity, name, base.
     let mut rarity = String::new();
     let mut name = String::new();
@@ -328,7 +606,8 @@ fn parse_item_text(ir: &GameIr, raw: &str, category: Category, report: &mut Impo
     let mut collected: Vec<CompiledMod> = Vec::new();
 
     for line in &lines {
-        if *line == "--------" || line.starts_with("Unique ID:") || line.starts_with("Item Level:") {
+        if *line == "--------" || line.starts_with("Unique ID:") || line.starts_with("Item Level:")
+        {
             continue;
         }
         if line.starts_with("Rarity:") || *line == name || *line == base_name {
@@ -338,7 +617,10 @@ fn parse_item_text(ir: &GameIr, raw: &str, category: Category, report: &mut Impo
             required_level = v.trim().parse().unwrap_or(0);
             continue;
         }
-        if line.starts_with("Implicits:") || line.starts_with("Sockets:") || line.starts_with("Charm Slots:") {
+        if line.starts_with("Implicits:")
+            || line.starts_with("Sockets:")
+            || line.starts_with("Charm Slots:")
+        {
             continue;
         }
         if let Some(v) = line.strip_prefix("Quality: ") {
@@ -403,13 +685,42 @@ fn parse_item_text(ir: &GameIr, raw: &str, category: Category, report: &mut Impo
             }
             continue;
         }
-        if let Some(rest) = line.strip_prefix("{enchant}Allocates ") {
+        if let Some(rest) = line
+            .strip_prefix("{enchant}Allocates ")
+            .or_else(|| line.strip_prefix("Allocates "))
+        {
             allocates.push(rest.trim().to_string());
             continue;
         }
         if line.starts_with('{') {
             if line.contains("Bonded:") {
                 bonded_any = true;
+            }
+            // Rune and soul-core effects are applied from the socketed rune
+            // names by the calculator; the `{enchant}{rune}` text lines are
+            // display duplicates and must not be counted twice.
+            if line.contains("{rune}") {
+                continue;
+            }
+            // Pure enchantment text: strip the `{...}` tag prefix and parse
+            // the remaining mod line like any other item modifier.
+            let mut rest = *line;
+            while let Some(stripped) = rest.strip_prefix('{') {
+                match stripped.find('}') {
+                    Some(end) => rest = &stripped[end + 1..],
+                    None => {
+                        rest = "";
+                        break;
+                    }
+                }
+            }
+            let rest = rest.trim();
+            if rest.is_empty() {
+                continue;
+            }
+            match parse_mod_line(ir, rest) {
+                Some(mods) => collected.extend(mods),
+                None => report.unparsed_lines.push((*line).to_string()),
             }
             continue;
         }
@@ -574,7 +885,10 @@ fn find_skill<'a>(ir: &'a GameIr, id_or_name: &str) -> Option<&'a SkillIr> {
         })
 }
 
-fn group_to_input(ir: &GameIr, group: &crate::xml_builder::SkillGroupSpec) -> Option<ActiveSkillInput> {
+fn group_to_input(
+    ir: &GameIr,
+    group: &crate::xml_builder::SkillGroupSpec,
+) -> Option<ActiveSkillInput> {
     let main_gem = group
         .gems
         .iter()
@@ -608,6 +922,13 @@ pub fn spec_to_calc_input(ir: &GameIr, spec: &BuildSpec) -> (CalcBuildInput, Imp
     let mut input = CalcBuildInput::new(spec.level, spec.class_id);
     input.ascendancy_id = spec.ascend_class_id;
 
+    // PoB lists weapon-set-exclusive nodes both in the spec's full node list
+    // and in the per-set lists. Partition them out of the shared set so they
+    // apply exactly once, only in their own weapon set.
+    let ws1_nodes: std::collections::HashSet<u32> =
+        spec.weapon_set1_nodes.iter().map(|&n| n as u32).collect();
+    let ws2_nodes: std::collections::HashSet<u32> =
+        spec.weapon_set2_nodes.iter().map(|&n| n as u32).collect();
     for &nid in &spec.passive_nodes {
         let Some(node) = ir.passive_graph.node(nid as u32) else {
             continue;
@@ -617,12 +938,36 @@ pub fn spec_to_calc_input(ir: &GameIr, spec: &BuildSpec) -> (CalcBuildInput, Imp
             PassiveNodeType::Ascendancy | PassiveNodeType::AscendancyStart
         ) {
             input.ascendancy_nodes.push(nid as u32);
-        } else {
+        } else if !ws1_nodes.contains(&(nid as u32)) && !ws2_nodes.contains(&(nid as u32)) {
             input.shared_nodes.push(nid as u32);
         }
     }
-    input.weapon_set1_nodes = spec.weapon_set1_nodes.iter().map(|&n| n as u32).collect();
-    input.weapon_set2_nodes = spec.weapon_set2_nodes.iter().map(|&n| n as u32).collect();
+    input.weapon_set1_nodes = spec
+        .weapon_set1_nodes
+        .iter()
+        .map(|&n| n as u32)
+        .filter(|nid| {
+            ir.passive_graph.node(*nid).is_some_and(|node| {
+                !matches!(
+                    node.node_type,
+                    PassiveNodeType::Ascendancy | PassiveNodeType::AscendancyStart
+                )
+            })
+        })
+        .collect();
+    input.weapon_set2_nodes = spec
+        .weapon_set2_nodes
+        .iter()
+        .map(|&n| n as u32)
+        .filter(|nid| {
+            ir.passive_graph.node(*nid).is_some_and(|node| {
+                !matches!(
+                    node.node_type,
+                    PassiveNodeType::Ascendancy | PassiveNodeType::AscendancyStart
+                )
+            })
+        })
+        .collect();
     input.active_weapon_set = if spec.use_second_weapon_set { 2 } else { 1 };
 
     let mut available: Vec<u32> = Vec::new();
@@ -683,7 +1028,8 @@ pub fn spec_to_calc_input(ir: &GameIr, spec: &BuildSpec) -> (CalcBuildInput, Imp
         }
         if slot_name.starts_with("Flask") {
             let text = parse_item_text(ir, &item_spec.raw, Category::Jewellery, &mut report);
-            let is_mana = text.name.contains("Mana Flask") || text.item.base_name.contains("Mana Flask");
+            let is_mana =
+                text.name.contains("Mana Flask") || text.item.base_name.contains("Mana Flask");
             let (max_charges, recovery) = if is_mana {
                 (80.0, 480.0)
             } else {
@@ -797,7 +1143,9 @@ pub fn spec_to_calc_input(ir: &GameIr, spec: &BuildSpec) -> (CalcBuildInput, Imp
                     input.enemy_config.enemy_distance = n as f32;
                 }
             }
-            "usePowerCharges" => input.earned_conditions.use_power_charges = cfg.boolean == Some(true),
+            "usePowerCharges" => {
+                input.earned_conditions.use_power_charges = cfg.boolean == Some(true)
+            }
             "useFrenzyCharges" => {
                 input.earned_conditions.use_frenzy_charges = cfg.boolean == Some(true);
             }

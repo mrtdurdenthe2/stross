@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use pob_calc::pipeline::CalcEngine;
 use pob_calc::ScratchEval;
+use pob_calc::pipeline::CalcEngine;
 use pob_ir::GameIr;
 use pob_oracle::{OraclePool, decode_share_code, parse_pob2_xml, spec_to_calc_input};
 use pob_sim::{EarnedSources, SimBuildProfile, SimConfig, simulate_boss};
@@ -24,11 +24,7 @@ pub struct ReferenceAuditOptions {
 
 fn rel(calc: f64, pob: f64) -> f64 {
     if pob.abs() < 1e-9 {
-        if calc.abs() < 1e-9 {
-            0.0
-        } else {
-            calc.abs()
-        }
+        if calc.abs() < 1e-9 { 0.0 } else { calc.abs() }
     } else {
         ((calc - pob) / pob).abs()
     }
@@ -64,13 +60,14 @@ pub fn run_reference_audit(options: &ReferenceAuditOptions) -> Result<Value> {
     let profile = SimBuildProfile::from_calc_output(&snapshot, &calc, earned);
     let sim = simulate_boss(&profile, &SimConfig::default());
 
-    let pool = OraclePool::new(Some(&options.pob_dir), options.workers.clamp(1, 4))
-        .with_context(|| {
+    let pool = OraclePool::new(Some(&options.pob_dir), options.workers.clamp(1, 4)).with_context(
+        || {
             format!(
                 "failed to start Headless PoB2 from {}",
                 options.pob_dir.display()
             )
-        })?;
+        },
+    )?;
     let oracle = pool
         .eval_share_code(&pob_oracle::encode_share_code(&xml)?)
         .context("Headless PoB2 evaluation failed")?;
@@ -82,7 +79,10 @@ pub fn run_reference_audit(options: &ReferenceAuditOptions) -> Result<Value> {
         ("spirit", (calc.spirit, oracle.spirit)),
         ("crit_chance", (calc.crit_chance, oracle.crit_chance)),
         ("speed", (calc.speed, oracle.speed)),
-        ("average_damage", (calc.average_damage, oracle.average_damage)),
+        (
+            "average_damage",
+            (calc.average_damage, oracle.average_damage),
+        ),
         ("total_dps", (calc.total_dps, oracle.total_dps)),
         ("combined_dps", (calc.combined_dps, oracle.combined_dps)),
     ]
@@ -152,7 +152,7 @@ pub fn run_reference_audit(options: &ReferenceAuditOptions) -> Result<Value> {
             "crit_chance": calc.crit_chance, "crit_multiplier": calc.crit_multiplier,
             "speed": calc.speed, "hit_speed": calc.hit_speed,
             "average_damage": calc.average_damage, "total_dps": calc.total_dps,
-            "combined_dps": calc.combined_dps, "full_dps": calc.full_dps,
+            "combined_dps": calc.combined_dps, "full_dps": calc.full_dps, "ignite_dps": calc.ignite_dps,
             "mana_cost": calc.mana_cost, "mana_regen": calc.mana_regen,
             "can_inflict_freeze": calc.can_inflict_freeze,
             "can_inflict_electrocute": calc.can_inflict_electrocute,
@@ -170,6 +170,8 @@ pub fn run_reference_audit(options: &ReferenceAuditOptions) -> Result<Value> {
             "min_flask_charges_observed": sim.min_flask_charges_observed,
             "flask_charges_consumed": sim.flask_charges_consumed,
             "flask_uses": sim.flask_uses,
+            "mana_remnants_collected": sim.mana_remnants_collected,
+            "ignite_damage_total": sim.ignite_damage_total,
         },
         "drift_calc_vs_pob2": drift,
         "sim_vs_calc_total_ratio": if calc.total_dps > 0.0 { sim.effective_dps / calc.total_dps } else { 0.0 },

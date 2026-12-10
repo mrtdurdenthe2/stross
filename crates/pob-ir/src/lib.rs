@@ -26,8 +26,7 @@ pub use mod_types::{
     SLOT_WEAPON_2, Tag, slot_mask_from_names,
 };
 pub use schema::{
-    GameIr, GrantedSkillSource, PatchConstantsIr, RawIrDump,
-    effective_gem_level_for_item_level,
+    GameIr, GrantedSkillSource, PatchConstantsIr, RawIrDump, effective_gem_level_for_item_level,
 };
 pub use stat_ids::StatId;
 

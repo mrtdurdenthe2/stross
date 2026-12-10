@@ -3,7 +3,9 @@
 
 use pob_calc::{CalcEngine, CalcOutput, LegalityViolation, ScratchEval};
 use pob_ir::GameIr;
-use pob_sim::{ClearProxyReport, ClearProxyScorer, SimBuildProfile, SimConfig, SimReport, simulate_boss};
+use pob_sim::{
+    ClearProxyReport, ClearProxyScorer, SimBuildProfile, SimConfig, SimReport, simulate_boss,
+};
 
 use crate::types::{CandidateBuild, EvalSummary, ProgressionStage, StageBudget};
 
@@ -78,7 +80,7 @@ fn post_floor_objective_core(
     let rec_score = 0.18 * (1.0 + recovery.min(rec_floor) / refs.recovery).ln()
         + 0.04 * (1.0 + (recovery - rec_floor).max(0.0) / refs.recovery).ln();
 
-    dps_score * survival_gate + ehp_score + hit_score + rec_score
+    2.0 * dps_score * survival_gate + ehp_score + hit_score + rec_score
 }
 
 /// Sanitize `calc.smooth_ehp` into a finite non-negative value suitable for
@@ -146,9 +148,8 @@ fn calc_feasibility_penalty(calc: &CalcOutput, budget: &StageBudget) -> f64 {
     }
 
     if calc.phys_max_hit_continuous < budget.min_phys_max_hit {
-        let ratio =
-            (budget.min_phys_max_hit - calc.phys_max_hit_continuous.max(0.0))
-                / budget.min_phys_max_hit.max(1.0);
+        let ratio = (budget.min_phys_max_hit - calc.phys_max_hit_continuous.max(0.0))
+            / budget.min_phys_max_hit.max(1.0);
         penalty += 5.0 + 12.0 * ratio;
     }
 
@@ -224,12 +225,18 @@ pub fn fast_scalar_score_from_calc(calc: &CalcOutput, budget: &StageBudget) -> f
         0.0
     };
 
-    let mut penalty = calc_feasibility_penalty(calc, budget);
+    // Search-guidance penalties are deliberately softened relative to the
+    // hard feasibility gate in `score_from_calc_and_sim`: at full strength
+    // (~40 points vs a ~2-point DPS term) SA optimises penalty cliffs —
+    // e.g. rejecting every cast-speed node for worsening mana sustain —
+    // instead of trading small shortfalls against large DPS gains. The
+    // final candidate selection still enforces every floor exactly.
+    let mut penalty = 0.08 * calc_feasibility_penalty(calc, budget);
     let sustain_s = mana_sustain_seconds(calc);
     if sustain_s < budget.min_mana_sustain_s {
         let ratio =
             (budget.min_mana_sustain_s - sustain_s.max(0.0)) / budget.min_mana_sustain_s.max(1.0);
-        penalty += 4.0 + 8.0 * ratio;
+        penalty += 0.08 * (4.0 + 8.0 * ratio);
     }
     // Flask-charge sustain (Concoctions): casts consume flask charges, so a
     // build whose charge income cannot sustain full-rate casts past the
@@ -240,7 +247,7 @@ pub fn fast_scalar_score_from_calc(calc: &CalcOutput, budget: &StageBudget) -> f
     {
         let ratio =
             (budget.min_mana_sustain_s - bank_s.max(0.0)) / budget.min_mana_sustain_s.max(1.0);
-        penalty += 5.0 + 8.0 * ratio;
+        penalty += 0.08 * (5.0 + 8.0 * ratio);
     }
 
     post_floor_objective_core(dps, smooth_ehp, min_max_hit, recovery, budget, &refs) - penalty
@@ -389,8 +396,7 @@ pub fn score_from_calc_and_sim(
             if bank_s.is_infinite() {
                 0.0
             } else {
-                ((budget.min_mana_sustain_s - bank_s.max(0.0))
-                    / budget.min_mana_sustain_s.max(1.0))
+                ((budget.min_mana_sustain_s - bank_s.max(0.0)) / budget.min_mana_sustain_s.max(1.0))
                     .clamp(0.0, 1.0)
             }
         });
@@ -400,10 +406,15 @@ pub fn score_from_calc_and_sim(
     let refs = ObjectiveRefs::for_stage(budget.stage);
     let clear_term = (1.0 + clear_score / refs.clear).ln();
 
-    let scalar_score =
-        post_floor_objective_core(effective_dps, smooth_ehp, min_max_hit, recovery, budget, &refs)
-            + 0.25 * clear_term
-            - penalty;
+    let scalar_score = post_floor_objective_core(
+        effective_dps,
+        smooth_ehp,
+        min_max_hit,
+        recovery,
+        budget,
+        &refs,
+    ) + 0.25 * clear_term
+        - penalty;
 
     let feasible = violations.is_empty();
 
@@ -612,7 +623,7 @@ mod tests {
 
         // Cooldown-capped build: 10x less DPS at 0.1 attacks/s (Hourglass-style)
         // must not outscore the fast build merely by dodging mana drain.
-        let mut slow = fast.clone();
+        let mut slow = fast;
         slow.combined_dps = 4_000.0;
         slow.speed = 0.1;
         let slow_score = fast_scalar_score_from_calc(&slow, &budget);
@@ -649,7 +660,7 @@ mod tests {
 
         // Fast score mirrors the gate: the 80-charge bank at 2.5 casts/s x 5
         // charges sustains only ~6.5s at 0.15/s income, far under the 30s floor.
-        let mut invested = calc.clone();
+        let mut invested = calc;
         let starved_fast = fast_scalar_score_from_calc(&calc, &budget);
         invested.flask_charges_per_s = 12.5; // fully sustained income
         let invested_fast = fast_scalar_score_from_calc(&invested, &budget);
@@ -710,6 +721,8 @@ mod tests {
             uniques: Vec::new(),
             affixes: Vec::new(),
             runes: Vec::new(),
+            mod_templates: vec![],
+            ailment_thresholds: vec![],
             patch_constants: Default::default(),
         };
 
@@ -846,9 +859,12 @@ mod tests {
         let high_dps_calc = base_calc(200_000.0, 32_000.0, 7_000.0, 16_000.0);
 
         let clear = base_clear(140.0);
-        let tank_eval = score_from_calc_and_sim(&tank_calc, &base_sim(30_000.0, false), &clear, &budget);
-        let dps_eval = score_from_calc_and_sim(&dps_calc, &base_sim(120_000.0, false), &clear, &budget);
-        let high_dps_eval = score_from_calc_and_sim(&high_dps_calc, &base_sim(200_000.0, false), &clear, &budget);
+        let tank_eval =
+            score_from_calc_and_sim(&tank_calc, &base_sim(30_000.0, false), &clear, &budget);
+        let dps_eval =
+            score_from_calc_and_sim(&dps_calc, &base_sim(120_000.0, false), &clear, &budget);
+        let high_dps_eval =
+            score_from_calc_and_sim(&high_dps_calc, &base_sim(200_000.0, false), &clear, &budget);
 
         assert!(tank_eval.feasible && dps_eval.feasible && high_dps_eval.feasible);
         assert!(

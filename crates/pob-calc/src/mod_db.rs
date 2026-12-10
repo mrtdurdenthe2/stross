@@ -627,7 +627,11 @@ pub fn tag_string_id(ir: &GameIr, name: &str) -> Option<u32> {
         .ok()
         .or_else(|| {
             (ir.tag_strings.len() <= 16)
-                .then(|| ir.tag_strings.iter().position(|candidate| candidate == name))
+                .then(|| {
+                    ir.tag_strings
+                        .iter()
+                        .position(|candidate| candidate == name)
+                })
                 .flatten()
         })?;
     u32::try_from(id).ok()
@@ -681,7 +685,11 @@ impl ConditionTable {
             .ok()
             .or_else(|| {
                 (ir.tag_strings.len() <= 16)
-                    .then(|| ir.tag_strings.iter().position(|candidate| candidate == name))
+                    .then(|| {
+                        ir.tag_strings
+                            .iter()
+                            .position(|candidate| candidate == name)
+                    })
                     .flatten()
             });
         let Some(id) = id else {
@@ -704,6 +712,10 @@ impl ConditionTable {
 #[derive(Debug, Clone)]
 pub struct MultiplierTable {
     values: Vec<f64>,
+    /// Sparse stat overrides used by `StatThreshold` tags for stats that are
+    /// computed outside the dense modifier arrays (e.g. the main skill's
+    /// `ManaCost`, which PoB exposes through `cfg.skillStats`).
+    stat_overrides: Vec<(u16, f64)>,
 }
 
 impl MultiplierTable {
@@ -712,6 +724,7 @@ impl MultiplierTable {
     pub fn new(len: usize) -> Self {
         Self {
             values: vec![0.0; len],
+            stat_overrides: Vec::new(),
         }
     }
 
@@ -720,6 +733,7 @@ impl MultiplierTable {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             values: Vec::with_capacity(capacity),
+            stat_overrides: Vec::new(),
         }
     }
 
@@ -745,10 +759,31 @@ impl MultiplierTable {
         }
     }
 
+    /// Record a stat value for `StatThreshold` tags that cannot read it from
+    /// the dense arrays (mirrors PoB's `cfg.skillStats` fallback).
+    pub fn set_stat(&mut self, stat: u16, value: f64) {
+        if let Some(entry) = self.stat_overrides.iter_mut().find(|(s, _)| *s == stat) {
+            entry.1 = value;
+        } else {
+            self.stat_overrides.push((stat, value));
+        }
+    }
+
+    /// Read a stat override, if one was recorded.
+    #[inline]
+    #[must_use]
+    pub fn stat(&self, stat: u16) -> Option<f64> {
+        self.stat_overrides
+            .iter()
+            .find(|(s, _)| *s == stat)
+            .map(|(_, v)| *v)
+    }
+
     /// Copy from another table (reuses pre-allocated capacity).
     pub fn copy_from(&mut self, other: &Self) {
         self.values.resize(other.values.len(), 0.0);
         self.values.copy_from_slice(&other.values);
+        self.stat_overrides.clone_from(&other.stat_overrides);
     }
 }
 
@@ -930,7 +965,9 @@ impl DynamicMod {
                     threshold,
                     upper,
                 } => {
-                    let total = arrays.total_index(stat as usize);
+                    let total = multipliers
+                        .stat(stat)
+                        .unwrap_or_else(|| arrays.total_index(stat as usize));
                     if (!upper && total < threshold) || (upper && total > threshold) {
                         return None;
                     }
@@ -1145,11 +1182,7 @@ impl<'a> ModApplier<'a> {
                     if eff == 0 || slot_defence_mask(compiled.stat_id()) == 0 {
                         return ModDisposition::Skip;
                     }
-                    slot_mask = if slot_mask == 0 {
-                        eff
-                    } else {
-                        slot_mask & eff
-                    };
+                    slot_mask = if slot_mask == 0 { eff } else { slot_mask & eff };
                     if slot_mask == 0 {
                         return ModDisposition::Skip;
                     }
@@ -1262,6 +1295,7 @@ impl<'a> ModApplier<'a> {
                         return ModDisposition::Skip;
                     }
                 }
+                Tag::Global => {}
                 Tag::GlobalEffect { effect_type_id } => {
                     if !self.global_effect_ids.contains(&effect_type_id) {
                         return ModDisposition::Skip;
@@ -1708,7 +1742,8 @@ impl ScratchEval {
             self.snapshot_id = snapshot.id;
             let needed = snapshot.dynamic.len() + 64;
             if self.dynamic_trace.capacity() < needed {
-                self.dynamic_trace.reserve(needed - self.dynamic_trace.len());
+                self.dynamic_trace
+                    .reserve(needed - self.dynamic_trace.len());
             }
             if self.dynamic_values.capacity() < needed {
                 self.dynamic_values
@@ -1782,7 +1817,8 @@ impl ScratchEval {
         for idx in (0..self.dynamic_trace.len()).rev() {
             let (index, mod_type, value, ailment_mask) = self.dynamic_trace[idx];
             if ailment_mask != 0 {
-                self.arrays.remove_ailment_mag(mod_type, value, ailment_mask);
+                self.arrays
+                    .remove_ailment_mag(mod_type, value, ailment_mask);
                 self.ailment_dirty = true;
             } else {
                 self.arrays.remove_index(index as usize, mod_type, value);
@@ -1816,7 +1852,8 @@ impl ScratchEval {
     /// Remove an ailment-specific magnitude modifier and mark ailment arrays dirty.
     #[inline]
     pub fn remove_ailment_mag(&mut self, mod_type: ModType, value: f64, ailment_mask: u8) {
-        self.arrays.remove_ailment_mag(mod_type, value, ailment_mask);
+        self.arrays
+            .remove_ailment_mag(mod_type, value, ailment_mask);
         self.ailment_dirty = true;
     }
 

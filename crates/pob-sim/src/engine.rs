@@ -130,6 +130,8 @@ pub struct BossSimulator {
     pending_hits: Vec<PendingHit>,
     poison: PoisonTracker,
     active_bleed: Option<BleedInstance>,
+    ignite_until_s: f64,
+    remnant_ready_at_s: f64,
     impale_stacks: Vec<ImpaleStack>,
     mana: f64,
     min_mana: f64,
@@ -205,6 +207,8 @@ impl BossSimulator {
             pending_hits: Vec::new(),
             poison: PoisonTracker::new(max_poison_stacks),
             active_bleed: None,
+            ignite_until_s: 0.0,
+            remnant_ready_at_s: 0.0,
             impale_stacks: Vec::new(),
             mana,
             min_mana: mana,
@@ -275,7 +279,9 @@ impl BossSimulator {
 
         // Mana regeneration, flask charge recovery, and meta energy continue during downtime.
         let regen = self.profile.mana_regen_per_s.max(0.0) * dt_s;
-        self.mana = (self.mana + regen).min(self.profile.max_mana.max(0.0));
+        if self.mana < self.profile.max_mana {
+            self.mana = (self.mana + regen).min(self.profile.max_mana);
+        }
         self.min_mana = self.min_mana.min(self.mana);
         if self.profile.mana_flask_max_charges > 0.0 && self.profile.flask_charges_per_s > 0.0 {
             self.flask_charges = (self.flask_charges
@@ -286,11 +292,13 @@ impl BossSimulator {
             self.meta_energy += self.profile.meta_energy_per_s.max(0.0) * dt_s;
         }
 
-        // Existing DoTs (Poison and Bleed) tick through downtime.
+        // Existing ailments tick through downtime.
         let poison_tick = self.poison.tick(now_s, dt_s);
         self.add_poison_damage(poison_tick);
         let bleed_tick = self.tick_bleed(now_s, dt_s);
         self.add_bleed_damage(bleed_tick);
+        self.report.ignite_damage_total +=
+            self.profile.ignite.active_dps * (self.ignite_until_s - now_s).clamp(0.0, dt_s);
 
         self.process_pending_hits(now_s, is_downtime);
 
@@ -303,7 +311,10 @@ impl BossSimulator {
         let stacks = self.poison.active_stacks(now_s) as f64;
         self.poison_stack_samples += stacks;
         self.poison_stack_sample_count = self.poison_stack_sample_count.saturating_add(1);
-        self.report.peak_poison_dps = self.report.peak_poison_dps.max(self.poison.active_dps(now_s));
+        self.report.peak_poison_dps = self
+            .report
+            .peak_poison_dps
+            .max(self.poison.active_dps(now_s));
         self.report.min_mana_observed = self.min_mana;
     }
 
@@ -378,8 +389,8 @@ impl BossSimulator {
             && self.profile.charm_mana_recovery > 0.0
             && now_s + TIME_EPS >= self.charm_ready_at_s
         {
-            self.mana = (self.mana + self.profile.charm_mana_recovery)
-                .min(self.profile.max_mana.max(0.0));
+            self.mana =
+                (self.mana + self.profile.charm_mana_recovery).min(self.profile.max_mana.max(0.0));
             self.charm_ready_at_s = now_s + self.profile.charm_cooldown_s.max(0.05);
             self.report.charm_procs = self.report.charm_procs.saturating_add(1);
             if self.mana + TIME_EPS >= cost {
@@ -392,8 +403,8 @@ impl BossSimulator {
             && self.flask_charges + TIME_EPS >= charges_needed
         {
             self.flask_charges = (self.flask_charges - charges_needed).max(0.0);
-            self.mana = (self.mana + self.profile.mana_flask_recovery)
-                .min(self.profile.max_mana.max(0.0));
+            self.mana =
+                (self.mana + self.profile.mana_flask_recovery).min(self.profile.max_mana.max(0.0));
             self.report.flask_uses = self.report.flask_uses.saturating_add(1);
         }
         self.mana + TIME_EPS >= cost
@@ -441,15 +452,14 @@ impl BossSimulator {
             && self.profile.earned_sources.has_engulf_in_darkness
         {
             let armed = self.overlay.armed_null_traps();
-            let target = if self.config.strict_single_hit
-                || self.config.shadow_overlay.strict_single_hit
-            {
-                1
-            } else if self.skills[0].spec.is_trap {
-                self.config.shadow_overlay.max_null_traps.clamp(1, 3) as u32
-            } else {
-                1
-            };
+            let target =
+                if self.config.strict_single_hit || self.config.shadow_overlay.strict_single_hit {
+                    1
+                } else if self.skills[0].spec.is_trap {
+                    self.config.shadow_overlay.max_null_traps.clamp(1, 3) as u32
+                } else {
+                    1
+                };
             if armed >= target {
                 return true;
             }
@@ -512,9 +522,7 @@ impl BossSimulator {
             return false;
         }
 
-        if self.skills[index]
-            .consumes
-            .contains(&CombatResource::Combo)
+        if self.skills[index].consumes.contains(&CombatResource::Combo)
             && self.combo_count < COMBO_FINISHER_THRESHOLD
         {
             return false;
@@ -561,10 +569,7 @@ impl BossSimulator {
         self.report.casts_completed = self.report.casts_completed.saturating_add(1);
         self.skills[index].oom_hold = false;
 
-        if self.skills[index]
-            .consumes
-            .contains(&CombatResource::Combo)
-        {
+        if self.skills[index].consumes.contains(&CombatResource::Combo) {
             self.combo_count = self.combo_count.saturating_sub(COMBO_FINISHER_THRESHOLD);
             self.report.combo_finisher_triggers =
                 self.report.combo_finisher_triggers.saturating_add(1);
@@ -676,8 +681,7 @@ impl BossSimulator {
         let mark_active = now_s < self.mark_active_until_s;
         // Only Assassin's Mark grants player crit bonuses; Sniper's Mark instead
         // makes the enemy take extra critical damage (already in PoB-calced hits).
-        let assassin_mark_active =
-            mark_active && self.profile.earned_sources.has_assassins_mark;
+        let assassin_mark_active = mark_active && self.profile.earned_sources.has_assassins_mark;
         let despair_active = now_s < self.despair_active_until_s;
         let mark_crit_chance = if assassin_mark_active {
             ASSASSINS_MARK_CRIT_CHANCE_BONUS
@@ -711,13 +715,31 @@ impl BossSimulator {
             && (self.config.bifurcated_crit || self.profile.earned_sources.has_garukhans_resolve);
         let inevitable = !spec.crit_chance_is_final && self.config.inevitable_crit;
         let pre_roll_crit = (base_crit_chance + effects.bonus_crit_chance).clamp(0.0, 1.0);
-        let crit_chance =
-            (effective_crit_chance(pre_roll_crit, inevitable, bifurcated) + cw_crit_bonus)
-                .clamp(0.0, 1.0);
+        let crit_chance = (effective_crit_chance(pre_roll_crit, inevitable, bifurcated)
+            + cw_crit_bonus)
+            .clamp(0.0, 1.0);
         // Analytical expected crit: no single-rollout coin flip, so slow skills
         // cannot be farmed by lucky seeds.
         let expected_crit_mult = 1.0 + crit_chance * (crit_multiplier - 1.0);
         self.expected_crits += crit_chance;
+
+        // The target must already be afflicted before the hit can produce a remnant.
+        if let Some(remnants) = self.profile.mana_remnants
+            && now_s >= self.remnant_ready_at_s
+            && (now_s < self.ignite_until_s || now_s < self.shock_until_s)
+            && self.next_unit() < crit_chance
+        {
+            self.mana = (self.mana + remnants.mana).min(self.profile.max_mana * 2.0);
+            self.remnant_ready_at_s = now_s + remnants.cooldown_s;
+            self.report.mana_remnants_collected += 1;
+        }
+        if spec.is_main_skill
+            && self.profile.ignite.chance > 0.0
+            && self.next_unit() < self.profile.ignite.chance
+        {
+            self.ignite_until_s = now_s + self.profile.ignite.duration_s;
+            self.mark_debuff("Ignite");
+        }
 
         let shock_multiplier = if now_s < self.shock_until_s {
             1.0 + self.profile.earned_sources.shock_magnitude.max(0.0) / 100.0
@@ -739,9 +761,8 @@ impl BossSimulator {
         // Physical pre-mitigation hit feeds Bleed/Impale storage only; hit damage
         // itself uses PoB-calced post-mitigation values when present so the
         // simulator never re-mitigates against its own divergent boss numbers.
-        let phys_pre_aim = spec.pre_mitigation_phys_hit.max(0.0)
-            * overlay_multiplier
-            * blocked_multiplier;
+        let phys_pre_aim =
+            spec.pre_mitigation_phys_hit.max(0.0) * overlay_multiplier * blocked_multiplier;
         let (phys_pre, mut hit_damage) = if spec.post_mitigation_hit_damage > 0.0 {
             let mitigated = spec.post_mitigation_hit_damage.max(0.0)
                 * overlay_multiplier
@@ -750,12 +771,10 @@ impl BossSimulator {
             (phys_pre_aim, mitigated)
         } else if pre_total > 0.0 {
             let phys = phys_pre_aim;
-            let chaos = spec.pre_mitigation_chaos_hit.max(0.0)
-                * overlay_multiplier
-                * blocked_multiplier;
-            let ele = spec.pre_mitigation_ele_hit.max(0.0)
-                * overlay_multiplier
-                * blocked_multiplier;
+            let chaos =
+                spec.pre_mitigation_chaos_hit.max(0.0) * overlay_multiplier * blocked_multiplier;
+            let ele =
+                spec.pre_mitigation_ele_hit.max(0.0) * overlay_multiplier * blocked_multiplier;
             let phys_mit = if now_s < self.armour_broken_until_s {
                 0.0
             } else {
@@ -847,8 +866,11 @@ impl BossSimulator {
         if self.profile.earned_sources.immobilise_buildup_per_hit > 0.0
             && self.config.shadow_overlay.immobilise_enabled
         {
-            self.immobilise_buildup +=
-                self.profile.earned_sources.immobilise_buildup_per_hit.max(0.0);
+            self.immobilise_buildup += self
+                .profile
+                .earned_sources
+                .immobilise_buildup_per_hit
+                .max(0.0);
             let threshold = self.config.boss_immobilise_threshold.max(1.0)
                 * self.config.boss_immobilise_consumption_mult.max(1.0);
             if self.immobilise_buildup + TIME_EPS >= threshold {
@@ -870,17 +892,14 @@ impl BossSimulator {
                     self.report.overlay_bonus_damage_total += explosion;
                     self.report.total_damage += explosion;
                 }
-                self.report.immobilise_triggers =
-                    self.report.immobilise_triggers.saturating_add(1);
+                self.report.immobilise_triggers = self.report.immobilise_triggers.saturating_add(1);
                 self.mark_debuff("Immobilise");
             }
         }
 
         // Poison uses PoE 2's 20%/s of the pre-mitigation physical+chaos hit,
         // multiplied by the crit multiplier when the triggering hit crit.
-        if spec.poison_chance > 0.0
-            && self.next_unit() < spec.poison_chance.clamp(0.0, 1.0)
-        {
+        if spec.poison_chance > 0.0 && self.next_unit() < spec.poison_chance.clamp(0.0, 1.0) {
             let crit_factor = expected_crit_mult;
             let chaos_multiplier = self.chaos_taken_multiplier(now_s, despair_active);
             let poison_source = spec.poison_source_hit() * overlay_multiplier;
@@ -1004,8 +1023,9 @@ impl BossSimulator {
     }
 
     fn critical_weakness_stacks(&mut self, now_s: f64) -> u32 {
-        self.crit_weakness_applications
-            .retain(|(applied, count)| now_s - applied < CRITICAL_WEAKNESS_DURATION_S && *count > 0);
+        self.crit_weakness_applications.retain(|(applied, count)| {
+            now_s - applied < CRITICAL_WEAKNESS_DURATION_S && *count > 0
+        });
         let raw: u32 = self
             .crit_weakness_applications
             .iter()
@@ -1090,6 +1110,7 @@ impl BossSimulator {
             * f64::from(self.effective_overlap(spec))
             * crit_multiplier
             * spec.attacks_per_second.max(0.0)
+            + self.profile.ignite.sheet_dps
     }
 
     fn add_poison_damage(&mut self, damage: f64) {
@@ -1114,6 +1135,7 @@ impl BossSimulator {
         self.report.total_damage = self.report.hit_damage_total
             + self.report.poison_damage_total
             + self.report.bleed_damage_total
+            + self.report.ignite_damage_total
             + self.report.impale_damage_total
             + self.report.overlay_bonus_damage_total;
         self.report.effective_dps = self.report.total_damage / divisor;
@@ -1183,6 +1205,22 @@ pub fn simulate_build(profile: &SimBuildProfile) -> SimReport {
     simulate_boss(profile, &SimConfig::default())
 }
 
+/// Recover the calc `DPS` multiplier (e.g. Unleash seals) from the output
+/// identity `total_dps = average_damage x hit_speed x dps_multiplier` so the
+/// simulator's sheet DPS matches the calculator's total.
+fn dps_multiplier_from_output(output: &CalcOutput) -> f64 {
+    let hit_speed = if output.hit_speed > 0.0 {
+        output.hit_speed
+    } else {
+        output.speed
+    };
+    if output.average_damage > 0.0 && hit_speed > 0.0 && output.total_dps > 0.0 {
+        (output.total_dps / (output.average_damage * hit_speed)).clamp(0.0, 16.0)
+    } else {
+        1.0
+    }
+}
+
 /// Convert a `pob-calc` output and build input into a [`SimBuildProfile`].
 #[must_use]
 pub fn profile_from_calc_output(
@@ -1200,24 +1238,25 @@ pub fn profile_from_calc_output(
     let is_concoction = lower.contains("concoction");
     let is_trap = !is_concoction && lower.contains("trap");
     let is_engulf_trigger = lower.contains("engulf");
-    let is_melee =
-        !is_trap && !is_concoction && !lower.contains("bow") && !lower.contains("spell");
+    let is_melee = !is_trap && !is_concoction && !lower.contains("bow") && !lower.contains("spell");
 
     let hit_chance = (output.hit_chance / 100.0).clamp(0.0, 1.0);
     let crit_chance = (output.crit_chance / 100.0).clamp(0.0, 1.0);
     let crit_multiplier = output.crit_multiplier.max(1.0);
     let expected_crit = 1.0 + crit_chance * (crit_multiplier - 1.0);
+    let dps_multiplier = dps_multiplier_from_output(output);
     let post_mit_non_crit = if hit_chance > 0.0 && expected_crit > 0.0 {
         (output.average_damage / (hit_chance * expected_crit)).max(0.0)
     } else {
         output.average_damage.max(0.0)
-    };
+    } * dps_multiplier;
 
-    let pre_mitigation_phys_hit = output.phys_non_crit_hit.max(0.0);
+    let pre_mitigation_phys_hit = output.phys_non_crit_hit.max(0.0) * dps_multiplier;
     let pre_mitigation_chaos_hit =
-        (output.poison_source_non_crit_hit - output.phys_non_crit_hit).max(0.0);
+        ((output.poison_source_non_crit_hit - output.phys_non_crit_hit).max(0.0)) * dps_multiplier;
     let pre_mitigation_ele_hit =
-        (output.pre_mitigation_non_crit_hit - output.poison_source_non_crit_hit).max(0.0);
+        ((output.pre_mitigation_non_crit_hit - output.poison_source_non_crit_hit).max(0.0))
+            * dps_multiplier;
 
     let poison_chance = if output.poison_chance > 0.0 {
         (output.poison_chance / 100.0).clamp(0.0, 1.0)
@@ -1307,6 +1346,7 @@ pub fn profile_from_calc_output(
         auxiliary_skills: Vec::new(),
         max_mana: output.mana.max(0.0),
         mana_regen_per_s: output.mana_regen.max(0.0),
+        ignite: output.ignite,
         movement_speed_inc: 0.0,
         aoe_radius_mult: 1.0,
         chains_or_pierces: 0,
@@ -1347,17 +1387,20 @@ impl SimBuildProfile {
         let crit_chance = (output.crit_chance / 100.0).clamp(0.0, 1.0);
         let crit_multiplier = output.crit_multiplier.max(1.0);
         let expected_crit = 1.0 + crit_chance * (crit_multiplier - 1.0);
-        let post_mit_non_crit = if hit_chance > 0.0 && expected_crit > 0.0 {
+        let dps_multiplier = dps_multiplier_from_output(output);
+        let post_mit_non_crit = (if hit_chance > 0.0 && expected_crit > 0.0 {
             (output.average_damage / (hit_chance * expected_crit)).max(0.0)
         } else {
             output.average_damage.max(0.0)
-        };
+        }) * dps_multiplier;
 
-        let pre_mitigation_phys_hit = output.phys_non_crit_hit.max(0.0);
+        let pre_mitigation_phys_hit = output.phys_non_crit_hit.max(0.0) * dps_multiplier;
         let pre_mitigation_chaos_hit =
-            (output.poison_source_non_crit_hit - output.phys_non_crit_hit).max(0.0);
+            ((output.poison_source_non_crit_hit - output.phys_non_crit_hit).max(0.0))
+                * dps_multiplier;
         let pre_mitigation_ele_hit =
-            (output.pre_mitigation_non_crit_hit - output.poison_source_non_crit_hit).max(0.0);
+            ((output.pre_mitigation_non_crit_hit - output.poison_source_non_crit_hit).max(0.0))
+                * dps_multiplier;
 
         let poison_chance = if output.poison_chance > 0.0 {
             (output.poison_chance / 100.0).clamp(0.0, 1.0)
@@ -1398,17 +1441,13 @@ impl SimBuildProfile {
             is_melee: snapshot.skill.is_melee,
             is_trap,
             is_ambush_capable: snapshot.skill.is_melee,
-            is_engulf_trigger: snapshot
-                .skill
-                .name
-                .to_ascii_lowercase()
-                .contains("engulf"),
+            is_engulf_trigger: snapshot.skill.name.to_ascii_lowercase().contains("engulf"),
             attacks_per_second: if output.hit_speed > 0.0 {
-            output.hit_speed
-        } else {
-            output.speed
-        }
-        .max(0.0),
+                output.hit_speed
+            } else {
+                output.speed
+            }
+            .max(0.0),
             mana_cost: output.mana_cost.max(0.0),
             flask_charge_cost: output.flask_charge_cost_per_cast.max(0.0),
             cooldown_s: 0.0,
@@ -1445,6 +1484,8 @@ impl SimBuildProfile {
             auxiliary_skills: Vec::new(),
             max_mana: output.mana.max(0.0),
             mana_regen_per_s: output.mana_regen.max(0.0),
+            ignite: output.ignite,
+            mana_remnants: snapshot.mana_remnants,
             movement_speed_inc: 0.0,
             aoe_radius_mult: 1.0,
             chains_or_pierces: 0,
@@ -1481,9 +1522,7 @@ fn skill_tags(snapshot: &CalcSnapshot) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ASSASSINS_MARK_CRIT_MULT_BONUS, BossSimulator, effective_crit_chance, simulate,
-    };
+    use super::{ASSASSINS_MARK_CRIT_MULT_BONUS, BossSimulator, effective_crit_chance, simulate};
     use crate::types::{
         CombatResource, DowntimeWindow, EarnedSources, SimBuildProfile, SimConfig, SkillActionSpec,
     };
@@ -1606,7 +1645,12 @@ mod tests {
         };
         let with = simulate(&config(), &profile(main, earned));
 
-        assert!(!without.active_debuffs_used.iter().any(|name| name == "Shock"));
+        assert!(
+            !without
+                .active_debuffs_used
+                .iter()
+                .any(|name| name == "Shock")
+        );
         assert!(with.active_debuffs_used.iter().any(|name| name == "Shock"));
         assert!(with.total_damage > without.total_damage);
     }
@@ -1619,7 +1663,12 @@ mod tests {
         main.poison_duration_s = 5.0;
 
         let without = simulate(&config(), &profile(main.clone(), EarnedSources::default()));
-        assert!(!without.active_debuffs_used.iter().any(|name| name == "Withered"));
+        assert!(
+            !without
+                .active_debuffs_used
+                .iter()
+                .any(|name| name == "Withered")
+        );
 
         let earned = EarnedSources {
             wither_stacks_per_hit: 1,
@@ -1627,7 +1676,11 @@ mod tests {
             ..EarnedSources::default()
         };
         let with = simulate(&config(), &profile(main, earned));
-        assert!(with.active_debuffs_used.iter().any(|name| name == "Withered"));
+        assert!(
+            with.active_debuffs_used
+                .iter()
+                .any(|name| name == "Withered")
+        );
         assert!(with.poison_damage_total > without.poison_damage_total);
     }
 
@@ -1888,15 +1941,13 @@ mod tests {
         for base in [0.0, 0.2, 0.4, 0.5, 0.75, 1.0] {
             assert!((effective_crit_chance(base, false, false) - base).abs() < 1e-12);
             assert!(
-                (effective_crit_chance(base, true, false)
-                    - pob_calc::inevitable_crit_chance(base))
-                .abs()
+                (effective_crit_chance(base, true, false) - pob_calc::inevitable_crit_chance(base))
+                    .abs()
                     < 1e-12
             );
             assert!(
-                (effective_crit_chance(base, false, true)
-                    - pob_calc::bifurcated_crit_chance(base))
-                .abs()
+                (effective_crit_chance(base, false, true) - pob_calc::bifurcated_crit_chance(base))
+                    .abs()
                     < 1e-12
             );
             assert!(

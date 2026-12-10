@@ -292,26 +292,17 @@ pub fn infer_resources(
         ),
         (&["impale", "impaling"], CombatResource::Impale),
         (&["mark", "sniper's", "sniper"], CombatResource::Mark),
-        (
-            &["corpse", "unearth", "desecrate"],
-            CombatResource::Corpse,
-        ),
+        (&["corpse", "unearth", "desecrate"], CombatResource::Corpse),
         (
             &["freeze", "freezing", "frozen", "hypothermia"],
             CombatResource::Freeze,
         ),
-        (
-            &["electrocute", "electrify"],
-            CombatResource::Electrocute,
-        ),
+        (&["electrocute", "electrify"], CombatResource::Electrocute),
         (
             &["power charge", "powercharge", "assassin's mark"],
             CombatResource::PowerCharge,
         ),
-        (
-            &["frenzy", "blood rage"],
-            CombatResource::FrenzyCharge,
-        ),
+        (&["frenzy", "blood rage"], CombatResource::FrenzyCharge),
         (
             &["endurance", "warcry", "rallying cry"],
             CombatResource::EnduranceCharge,
@@ -354,10 +345,7 @@ pub fn infer_resources(
             &["discharge", "spend endurance charge"],
             CombatResource::EnduranceCharge,
         ),
-        (
-            &["assassinate", "cull the marked"],
-            CombatResource::Mark,
-        ),
+        (&["assassinate", "cull the marked"], CombatResource::Mark),
         (
             &["heavy strike", "crushing blow"],
             CombatResource::Immobilise,

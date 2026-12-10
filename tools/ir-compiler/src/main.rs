@@ -41,6 +41,10 @@ struct Cli {
     /// Explicit path to extract_ir.lua.
     #[arg(long)]
     lua_script: Option<PathBuf>,
+
+    /// Fail if a spawnable rare affix lacks complete canonical text.
+    #[arg(long)]
+    strict_affixes: bool,
 }
 
 fn main() -> Result<()> {
@@ -54,6 +58,7 @@ fn main() -> Result<()> {
         skip_lua: cli.skip_lua,
         luajit: cli.luajit,
         lua_script: cli.lua_script,
+        strict_affixes: cli.strict_affixes,
     };
     let report = run(&options)?;
     report.print();

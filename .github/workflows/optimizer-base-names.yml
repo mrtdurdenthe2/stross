@@ -1,0 +1,23 @@
+name: Optimizer base names
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check-base-names:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: PathOfBuildingCommunity/PathOfBuilding-PoE2
+          ref: 0ed218c5477844352ee8b1465ae895a64245a6e1
+          path: vendor/PathOfBuilding-PoE2
+      - run: sudo apt-get update && sudo apt-get install -y luajit
+      - run: cargo run --locked -p ir-compiler -j 6
+      - run: cargo test --locked -p pob-opt --test hardcode_scan -j 6

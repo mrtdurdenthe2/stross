@@ -262,19 +262,39 @@ fn compare_pareto_desc(a: &EvaluatedCandidate, b: &EvaluatedCandidate) -> Orderi
 #[must_use]
 pub fn shadow_niche_grid(ir: &GameIr) -> Vec<NicheKey> {
     let skill_specs: &[(&[&str], OffenseAxis)] = &[
-        (&["TempestFlurryPlayer", "Tempest Flurry"], OffenseAxis::HitCrit),
-        (&["WhirlingSlashPlayer", "Whirling Slash"], OffenseAxis::HitCrit),
-        (&["LightningArrowPlayer", "Lightning Arrow"], OffenseAxis::HitCrit),
-        (&["SnipePlayer", "FallingThunderPlayer", "IceStrikePlayer"], OffenseAxis::HitCrit),
+        (
+            &["TempestFlurryPlayer", "Tempest Flurry"],
+            OffenseAxis::HitCrit,
+        ),
+        (
+            &["WhirlingSlashPlayer", "Whirling Slash"],
+            OffenseAxis::HitCrit,
+        ),
+        (
+            &["LightningArrowPlayer", "Lightning Arrow"],
+            OffenseAxis::HitCrit,
+        ),
+        (
+            &["SnipePlayer", "FallingThunderPlayer", "IceStrikePlayer"],
+            OffenseAxis::HitCrit,
+        ),
         // Concoctions are thrown projectiles (Attack/Projectile), not traps:
         // they fight at 4.5m and must not collect melee/trap ramp bonuses.
         (&["ShatteringConcoctionPlayer"], OffenseAxis::HitCrit),
         (
-            &["PoisonBurstArrowPlayer", "PoisonburstArrowPlayer", "GasArrowPlayer"],
+            &[
+                "PoisonBurstArrowPlayer",
+                "PoisonburstArrowPlayer",
+                "GasArrowPlayer",
+            ],
             OffenseAxis::Poison,
         ),
         (
-            &["ToxicGrowthPlayer", "IceStrikePlayer", "TempestFlurryPlayer"],
+            &[
+                "ToxicGrowthPlayer",
+                "IceStrikePlayer",
+                "TempestFlurryPlayer",
+            ],
             OffenseAxis::Trap,
         ),
     ];
@@ -285,9 +305,7 @@ pub fn shadow_niche_grid(ir: &GameIr) -> Vec<NicheKey> {
             ir.skills
                 .iter()
                 .find(|s| {
-                    !s.is_support
-                        && !s.id.starts_with("MPW")
-                        && (s.id == *name || s.name == *name)
+                    !s.is_support && !s.id.starts_with("MPW") && (s.id == *name || s.name == *name)
                 })
                 .map(|s| s.id.clone())
         }) && !resolved_skills
@@ -318,7 +336,11 @@ pub fn shadow_niche_grid(ir: &GameIr) -> Vec<NicheKey> {
             shadow_classes.push((class.class_id, 0, class.name.as_str()));
         } else {
             for asc in class.ascendancies.iter().take(2) {
-                shadow_classes.push((class.class_id, u32::from(asc.ascend_id), class.name.as_str()));
+                shadow_classes.push((
+                    class.class_id,
+                    u32::from(asc.ascend_id),
+                    class.name.as_str(),
+                ));
             }
         }
     }

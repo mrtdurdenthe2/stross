@@ -533,7 +533,8 @@ pub fn parse_pob2_xml(xml: &str) -> Result<BuildSpec> {
                         attr_u32(&element, b"itemId"),
                         attr_value(&element, b"nodeId").and_then(|v| v.parse::<u64>().ok()),
                     ) {
-                        spec.jewel_sockets.push(JewelSocketSpec { item_id, node_id });
+                        spec.jewel_sockets
+                            .push(JewelSocketSpec { item_id, node_id });
                     }
                 }
                 b"AttributeOverride" => {

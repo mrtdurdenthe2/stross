@@ -3921,7 +3921,8 @@ pub enum StatId {
     ActiveSkillGroundEffectAreaOfEffectFinalPerSecond = 1142,
     ActiveSkillGroundEffectAreaOfEffectFinalPerSecondMax = 1143,
     ActiveSkillHeavyStunDecayAfterActionDelayMs = 1144,
-    ActiveSkillHitDamageFreezeMultiplierPermyriadFinalPer1OfTargetAilmentThresholdBeingDealtByIgnitePerSecond = 1145,
+    ActiveSkillHitDamageFreezeMultiplierPermyriadFinalPer1OfTargetAilmentThresholdBeingDealtByIgnitePerSecond =
+        1145,
     ActiveSkillHundredTimesGeneratesGloryPerIgnite = 1146,
     ActiveSkillHundredTimesGeneratesGloryPerShock = 1147,
     ActiveSkillIgniteProliferationRadius = 1148,
@@ -4898,7 +4899,8 @@ pub enum StatId {
     SkillAdditionalProjectilesPerSealBroken = 2119,
     SkillAllowBaseUseTimeWhenUsingAnimLength = 2120,
     SkillAnimationDurationMultiplierOverride = 2121,
-    SkillBaseGhostDanceGrantsEvasionAsEsRegenerationPerMinuteIfHaveLostGhostDanceShroudRecently = 2122,
+    SkillBaseGhostDanceGrantsEvasionAsEsRegenerationPerMinuteIfHaveLostGhostDanceShroudRecently =
+        2122,
     SkillBaseOilMovementSpeedFinalToApply = 2123,
     SkillCanAddMultipleChargesPerAction = 2124,
     SkillCanBeQueuedOnCooldown = 2125,
@@ -4941,7 +4943,8 @@ pub enum StatId {
     SkillGrantXPowerChargesAgainstNormalAndMagicMonsters = 2162,
     SkillGrantXPowerChargesAgainstRareMonsters = 2163,
     SkillGrantXPowerChargesAgainstUniqueMonsters = 2164,
-    SkillGrantsChanceToSummonAzmerianSwarmOnHittingUniqueOrRareEnemyAffectedByElementalAilment = 2165,
+    SkillGrantsChanceToSummonAzmerianSwarmOnHittingUniqueOrRareEnemyAffectedByElementalAilment =
+        2165,
     SkillGrantsChanceToSummonAzmerianSwarmOnKillAffectedByElementalAilment = 2166,
     SkillGrantsSpawnHarbingerOfMadnessOrbOnMeleeKillOncePerTimerMs = 2167,
     SkillGrenadeDetonateOnlyAtEndOfDuration = 2168,
@@ -5477,9 +5480,7 @@ impl<S: rkyv::rancor::Fallible + ?Sized> rkyv::Serialize<S> for StatId {
     }
 }
 
-impl<D: rkyv::rancor::Fallible + ?Sized> rkyv::Deserialize<StatId, D>
-    for ArchivedStatId
-{
+impl<D: rkyv::rancor::Fallible + ?Sized> rkyv::Deserialize<StatId, D> for ArchivedStatId {
     fn deserialize(&self, _: &mut D) -> Result<StatId, D::Error> {
         Ok(StatId::from_u16(self.to_native()))
     }
@@ -8233,8 +8234,7 @@ mod tests {
 
     #[test]
     fn archived_stat_ids_round_trip() {
-        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&StatId::Life)
-            .expect("archive stat id");
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&StatId::Life).expect("archive stat id");
         let archived = rkyv::access::<super::ArchivedStatId, rkyv::rancor::Error>(&bytes)
             .expect("access stat id");
         assert_eq!(archived.to_native(), StatId::Life.as_u16());

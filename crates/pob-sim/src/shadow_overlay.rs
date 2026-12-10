@@ -10,9 +10,7 @@
 //! Every subsystem is independently toggleable so the overlay can be disabled
 //! feature-by-feature as upstream PoB2 merges the mechanics.
 
-use crate::types::{
-    EarnedSources, ShadowActionContext, ShadowActionEffects, ShadowOverlayConfig,
-};
+use crate::types::{EarnedSources, ShadowActionContext, ShadowActionEffects, ShadowOverlayConfig};
 
 /// Passive Dark Fortune regeneration, in Darkness stacks per second.
 pub const DARK_FORTUNE_REGEN_PER_S: f64 = 3.0;
@@ -83,9 +81,7 @@ impl ShadowOverlay {
         config.eclipse_cooldown_s = config.eclipse_cooldown_s.max(0.0);
         config.null_trap_arm_time_s = config.null_trap_arm_time_s.max(0.0);
 
-        let stealth_active = config.enabled
-            && config.stealth_enabled
-            && earned.produces_stealth;
+        let stealth_active = config.enabled && config.stealth_enabled && earned.produces_stealth;
 
         Self {
             config,
@@ -151,9 +147,7 @@ impl ShadowOverlay {
 
         // --- Passive Dark Fortune regeneration ---------------------------
         if self.config.darkness_enabled && self.earned.has_dark_fortune {
-            let gain = DARK_FORTUNE_REGEN_PER_S
-                * dt
-                * self.config.darkness_uptime_scale;
+            let gain = DARK_FORTUNE_REGEN_PER_S * dt * self.config.darkness_uptime_scale;
             self.darkness = (self.darkness + gain).min(self.config.max_darkness);
         }
     }
@@ -200,8 +194,7 @@ impl ShadowOverlay {
                 && self.earned.produces_shades
                 && (self.shades.len() as u32) < self.config.max_shades
             {
-                self.shades
-                    .push(ctx.time_s + self.config.shade_duration_s);
+                self.shades.push(ctx.time_s + self.config.shade_duration_s);
             }
 
             // Melee Shades mimic the strike at 50% less damage, scaled by the
@@ -264,8 +257,7 @@ impl ShadowOverlay {
                     break;
                 };
                 let trap = self.traps.remove(index);
-                detonation +=
-                    trap.damage * (1.0 + TRAP_ESCALATION_STEP * detonated as f64);
+                detonation += trap.damage * (1.0 + TRAP_ESCALATION_STEP * detonated as f64);
                 detonated += 1;
             }
             fx.trap_detonation_damage += detonation;
@@ -274,9 +266,7 @@ impl ShadowOverlay {
             if self.config.darkness_enabled && self.earned.has_impale_on_engulf {
                 let gain = ENGULF_DARKNESS_GAIN * self.config.darkness_uptime_scale;
                 self.darkness = (self.darkness + gain).min(self.config.max_darkness);
-                fx.bonus_impales = fx
-                    .bonus_impales
-                    .saturating_add(detonated.max(1) as u32);
+                fx.bonus_impales = fx.bonus_impales.saturating_add(detonated.max(1) as u32);
             }
         }
 
@@ -449,8 +439,7 @@ mod tests {
 
     #[test]
     fn master_toggle_off_is_neutral() {
-        let mut overlay =
-            ShadowOverlay::new(ShadowOverlayConfig::default(), all_earned());
+        let mut overlay = ShadowOverlay::new(ShadowOverlayConfig::default(), all_earned());
         overlay.tick(100.0, 100.0, false);
         assert_eq!(overlay.darkness(), 0.0);
         assert_eq!(overlay.active_shades(), 0);
@@ -529,8 +518,7 @@ mod tests {
 
     #[test]
     fn empty_earned_sources_grants_nothing() {
-        let mut overlay =
-            ShadowOverlay::new(full_config(), EarnedSources::default());
+        let mut overlay = ShadowOverlay::new(full_config(), EarnedSources::default());
         overlay.tick(60.0, 60.0, false);
         assert_eq!(overlay.darkness(), 0.0);
         assert_eq!(overlay.active_shades(), 0);

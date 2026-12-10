@@ -231,11 +231,7 @@ fn support_compatible_with_niche(
     main_skill: Option<&SkillIr>,
     niche: &NicheKey,
 ) -> bool {
-    let tags_lower: Vec<String> = skill
-        .tags
-        .iter()
-        .map(|t| t.to_ascii_lowercase())
-        .collect();
+    let tags_lower: Vec<String> = skill.tags.iter().map(|t| t.to_ascii_lowercase()).collect();
     let has_tag = |needle: &str| tags_lower.iter().any(|t| t.contains(needle));
 
     // Reject dedicated minion/totem/warcry supports unless the main skill shares that tag.
@@ -293,7 +289,8 @@ fn support_compatible_with_niche(
 }
 
 fn score_support(ir: &GameIr, skill: &SkillIr, niche: &NicheKey) -> f64 {
-    let mut mod_score = score_support_mods(ir, slice_mods(ir, skill.mod_offset, skill.mod_len), niche);
+    let mut mod_score =
+        score_support_mods(ir, slice_mods(ir, skill.mod_offset, skill.mod_len), niche);
     if let Some(stat_set) = skill.stat_sets.first() {
         mod_score += score_support_mods(
             ir,
@@ -301,7 +298,8 @@ fn score_support(ir: &GameIr, skill: &SkillIr, niche: &NicheKey) -> f64 {
             niche,
         );
         if let Some(level) = stat_set.levels.last() {
-            mod_score += score_support_mods(ir, slice_mods(ir, level.mod_offset, level.mod_len), niche);
+            mod_score +=
+                score_support_mods(ir, slice_mods(ir, level.mod_offset, level.mod_len), niche);
         }
     }
 
@@ -433,6 +431,11 @@ fn score_support_mods(ir: &GameIr, mods: &[CompiledMod], niche: &NicheKey) -> f6
         let weight = stat_relevance_weight(stat_id, &stat_lower, niche);
 
         if compiled.mod_type == ModType::Flag {
+            if stat_id == StatId::DamageSeal {
+                // Seal damage is synthesized by the calculator from its timing,
+                // so there is no ordinary MORE damage mod to rank here.
+                total += 80.0;
+            }
             if stat_lower.contains("fork")
                 || stat_lower.contains("chain")
                 || stat_lower.contains("split")
@@ -446,6 +449,14 @@ fn score_support_mods(ir: &GameIr, mods: &[CompiledMod], niche: &NicheKey) -> f6
         }
 
         let val = f64::from(compiled.value);
+        if matches!(stat_id, StatId::Cost | StatId::ManaCost) && val < 0.0 {
+            total += -val;
+            continue;
+        }
+        if matches!(stat_id, StatId::CostEfficiency | StatId::ManaCostEfficiency) && val > 0.0 {
+            total += val * 0.5;
+            continue;
+        }
         if val > 0.0 {
             if weight <= 0.0 {
                 continue;
@@ -515,6 +526,46 @@ struct AffixEntry {
 
 type AffixGroupMap<'a> = FxHashMap<(&'a str, &'a str, String), Vec<AffixEntry>>;
 
+/// The three highest-level stage-legal tiers in each affix family. First-match
+/// spawn restrictions are part of the family so slot-specific tiers remain.
+pub(crate) fn stage_affix_tiers(ir: &GameIr, max_ilvl: u32) -> FxHashSet<usize> {
+    type Family<'a> = (&'a str, &'a str, Vec<(&'a str, bool)>, Vec<(&'a str, bool)>);
+    let mut groups: FxHashMap<Family<'_>, Vec<usize>> = FxHashMap::default();
+    let mut tiers = FxHashSet::default();
+    for (index, affix) in ir.affixes.iter().enumerate() {
+        if u32::from(affix.level) > max_ilvl
+            || !matches!(affix.affix_type.as_str(), "Prefix" | "Suffix")
+            || affix.spawn_weights.is_empty()
+        {
+            continue;
+        }
+        if affix.group.is_empty() {
+            tiers.insert(index);
+            continue;
+        }
+        fn weight_pattern(weights: &[(String, f64)]) -> Vec<(&str, bool)> {
+            weights
+                .iter()
+                .map(|(key, weight)| (key.as_str(), *weight > 0.0))
+                .collect()
+        }
+        groups
+            .entry((
+                affix.affix_type.as_str(),
+                affix.group.as_str(),
+                weight_pattern(&affix.spawn_weights),
+                weight_pattern(&affix.spawn_multipliers),
+            ))
+            .or_default()
+            .push(index);
+    }
+    for group in groups.values_mut() {
+        group.sort_unstable_by_key(|&index| (std::cmp::Reverse(ir.affixes[index].level), index));
+        tiers.extend(group.iter().take(3).copied());
+    }
+    tiers
+}
+
 fn affix_signature(ir: &GameIr, affix: &AffixIr) -> Option<(AffixSignature, Vec<f32>)> {
     let mods = slice_mods(ir, affix.mod_offset, affix.mod_len);
     if mods.is_empty() {
@@ -540,11 +591,21 @@ fn affix_signature(ir: &GameIr, affix: &AffixIr) -> Option<(AffixSignature, Vec<
     Some((AffixSignature { mods: sig_mods }, values))
 }
 
-pub(crate) fn prune_affixes(ir: &GameIr, niche: &NicheKey, budget: &StageBudget) -> (Vec<usize>, usize) {
+pub(crate) fn prune_affixes(
+    ir: &GameIr,
+    niche: &NicheKey,
+    budget: &StageBudget,
+) -> (Vec<usize>, usize) {
     let mut eligible: Vec<usize> = Vec::new();
     let mut grouped: AffixGroupMap<'_> = FxHashMap::default();
     let mut ungrouped: Vec<usize> = Vec::new();
-
+    let top_tiers = stage_affix_tiers(ir, budget.max_affix_ilvl);
+    // Anti-pruning: relevance is archetype-generic at this layer, so a
+    // zero score here must not silently discard a renderable affix family
+    // (it may be build-defining for a concrete skill). Zero-score but
+    // renderable affixes are admitted to the pool; the slot scorer (which
+    // knows the concrete skill/slot) decides reachability, and dominance
+    // pruning still collapses tiers within a group.
     for (idx, affix) in ir.affixes.iter().enumerate() {
         if u32::from(affix.level) > budget.max_affix_ilvl {
             continue;
@@ -553,7 +614,9 @@ pub(crate) fn prune_affixes(ir: &GameIr, niche: &NicheKey, budget: &StageBudget)
         if has_fatal_downside(ir, mods, niche) {
             continue;
         }
-        if score_affix_relevance(ir, mods, niche) <= 0.0 {
+        if score_affix_relevance(ir, mods, niche) <= 0.0
+            && !crate::affix_pool::affix_renderable(ir, idx)
+        {
             continue;
         }
 
@@ -604,7 +667,7 @@ pub(crate) fn prune_affixes(ir: &GameIr, niche: &NicheKey, budget: &StageBudget)
                 let level_b = ir.affixes[entry_b.idx].level;
                 any_gt || (level_b, entry_b.idx) < (level_a, entry_a.idx)
             });
-            if !dominated {
+            if !dominated || top_tiers.contains(&entry_a.idx) {
                 eligible.push(entry_a.idx);
             }
         }
@@ -700,9 +763,7 @@ pub(crate) fn has_fatal_downside(ir: &GameIr, mods: &[CompiledMod], niche: &Nich
             _ => {}
         }
         match niche.defense {
-            DefenseAxis::Ci | DefenseAxis::EvasionEs
-                if stat_id == StatId::CannotHaveES =>
-            {
+            DefenseAxis::Ci | DefenseAxis::EvasionEs if stat_id == StatId::CannotHaveES => {
                 return true;
             }
             DefenseAxis::LifeEvasion | DefenseAxis::EvasionEs
@@ -721,6 +782,19 @@ fn score_mod_slice(ir: &GameIr, mods: &[CompiledMod], niche: &NicheKey) -> f64 {
     for compiled in mods {
         let stat_name = ir.stat_name(compiled.stat);
         let stat_lower = stat_name.to_ascii_lowercase();
+        if let Some(family) = ["minion", "totem"]
+            .into_iter()
+            .find(|family| stat_lower.starts_with(family))
+            && !ir.skills.iter().any(|skill| {
+                skill.id == niche.main_skill
+                    && skill
+                        .tags
+                        .iter()
+                        .any(|tag| tag.eq_ignore_ascii_case(family))
+            })
+        {
+            continue;
+        }
         let magnitude = if compiled.mod_type == ModType::Flag {
             1.0
         } else {
@@ -730,7 +804,19 @@ fn score_mod_slice(ir: &GameIr, mods: &[CompiledMod], niche: &NicheKey) -> f64 {
             continue;
         }
 
-        let weight = stat_relevance_weight(compiled.stat_id(), &stat_lower, niche);
+        let mut weight = stat_relevance_weight(compiled.stat_id(), &stat_lower, niche);
+        if matches!(
+            compiled.stat_id(),
+            StatId::SpellDamage | StatId::ManaCostEfficiency
+        ) && ir.skills.iter().any(|skill| {
+            skill.id == niche.main_skill
+                && skill
+                    .tags
+                    .iter()
+                    .any(|tag| tag.eq_ignore_ascii_case("spell"))
+        }) {
+            weight += 3.0;
+        }
         if weight > 0.0 {
             let scaled = match compiled.mod_type {
                 ModType::More => (magnitude / 10.0).max(1.0) * 2.5,
@@ -748,20 +834,24 @@ fn score_mod_slice(ir: &GameIr, mods: &[CompiledMod], niche: &NicheKey) -> f64 {
 
 pub(crate) fn stat_relevance_weight(stat_id: StatId, stat_lower: &str, niche: &NicheKey) -> f64 {
     let mut weight = 0.0_f64;
+    // Gem-level bonuses scale the main skill multiplicatively for every
+    // archetype; without weight here they score 0 and are pruned entirely.
+    if stat_id == StatId::GemLevelBonus {
+        weight += 4.0;
+    }
     // Flask-consuming skills (Concoctions) must invest in flask-charge
     // generation to stay legal under the flask-sustain feasibility gate.
     if niche.main_skill.contains("Concoction") && stat_lower.contains("flaskcharge") {
         weight += 2.5;
     }
     let is_gain_as = is_damage_gain_as_stat(stat_lower);
-    let is_offensive_damage = (stat_lower == "damage"
-        || stat_lower.ends_with("damage")
-        || is_gain_as)
-        && !stat_lower.contains("minion")
-        && !stat_lower.contains("totem")
-        && !stat_lower.contains("taken")
-        && !stat_lower.contains("thorns")
-        && !stat_lower.contains("reflect");
+    let is_offensive_damage =
+        (stat_lower == "damage" || stat_lower.ends_with("damage") || is_gain_as)
+            && !stat_lower.contains("minion")
+            && !stat_lower.contains("totem")
+            && !stat_lower.contains("taken")
+            && !stat_lower.contains("thorns")
+            && !stat_lower.contains("reflect");
 
     match niche.offense {
         OffenseAxis::HitCrit => {
@@ -786,6 +876,18 @@ pub(crate) fn stat_relevance_weight(stat_id: StatId, stat_lower: &str, niche: &N
                 || stat_lower.contains("chain")
                 || stat_lower.contains("split")
                 || stat_lower.contains("double")
+                // Build-defining families for swept archetypes outside the
+                // HitCrit flavour text (minion/totem/curse/brand skills are
+                // swept under HitCrit niches): without weight here these
+                // affixes score 0 for every niche and are pruned entirely.
+                // Slot scoring penalises tag mismatches for concrete skills.
+                || stat_lower.contains("minion")
+                || stat_lower.contains("totem")
+                || stat_lower.contains("curse")
+                || stat_lower.contains("brand")
+                || stat_lower.contains("duration")
+                || stat_lower.contains("projectile")
+                || stat_lower.contains("area")
             {
                 weight += 2.5;
             }
@@ -844,7 +946,9 @@ pub(crate) fn stat_relevance_weight(stat_id: StatId, stat_lower: &str, niche: &N
             }
         }
         DefenseAxis::LifeEvasion => {
-            if (stat_lower.contains("life") && !stat_lower.contains("minion") && !stat_lower.contains("totem"))
+            if (stat_lower.contains("life")
+                && !stat_lower.contains("minion")
+                && !stat_lower.contains("totem"))
                 || stat_lower.contains("evasion")
                 || stat_lower.contains("deflect")
                 || stat_lower.contains("resist")
@@ -883,6 +987,15 @@ pub(crate) fn stat_relevance_weight(stat_id: StatId, stat_lower: &str, niche: &N
         weight += 0.8;
     }
 
+    // Universal utility families (avoidance, stun, flask investment) that
+    // every archetype can use; zero weight here prunes them for all niches.
+    if stat_lower.contains("avoid")
+        || stat_lower.contains("stunthreshold")
+        || stat_lower.contains("flask")
+    {
+        weight += 1.0;
+    }
+
     weight
 }
 
@@ -893,8 +1006,12 @@ fn score_keywords(text: &str, niche: &NicheKey) -> f64 {
             "phys", "crit", "attack", "dagger", "claw", "bow", "spear", "accuracy", "speed",
             "impale",
         ],
-        OffenseAxis::Poison => &["chaos", "poison", "ailment", "dot", "phys", "crit", "wither"],
-        OffenseAxis::Trap => &["trap", "area", "phys", "chaos", "crit", "cooldown", "detonat"],
+        OffenseAxis::Poison => &[
+            "chaos", "poison", "ailment", "dot", "phys", "crit", "wither",
+        ],
+        OffenseAxis::Trap => &[
+            "trap", "area", "phys", "chaos", "crit", "cooldown", "detonat",
+        ],
     };
     for term in offense_terms {
         if text.contains(term) {
@@ -905,7 +1022,12 @@ fn score_keywords(text: &str, niche: &NicheKey) -> f64 {
     let defense_terms: &[&str] = match niche.defense {
         DefenseAxis::EvasionEs => &["evasion", "energy shield", "deflect", "resist", "attribute"],
         DefenseAxis::LifeEvasion => &["life", "evasion", "deflect", "resist"],
-        DefenseAxis::Ci => &["energy shield", "intelligence", "chaos inoculation", "resist"],
+        DefenseAxis::Ci => &[
+            "energy shield",
+            "intelligence",
+            "chaos inoculation",
+            "resist",
+        ],
     };
     for term in defense_terms {
         if text.contains(term) {
@@ -1165,6 +1287,9 @@ mod tests {
                 group: "FireResistance".to_string(),
                 level: 75,
                 weight_keys: Vec::new(),
+                spawn_weights: Vec::new(),
+                spawn_multipliers: Vec::new(),
+                canonical_lines: Vec::new(),
                 mod_offset: a_t1_off,
                 mod_len: a_t1_len,
             },
@@ -1174,6 +1299,9 @@ mod tests {
                 group: "FireResistance".to_string(),
                 level: 40,
                 weight_keys: Vec::new(),
+                spawn_weights: Vec::new(),
+                spawn_multipliers: Vec::new(),
+                canonical_lines: Vec::new(),
                 mod_offset: a_t2_off,
                 mod_len: a_t2_len,
             },
@@ -1183,6 +1311,9 @@ mod tests {
                 group: "FireResistance".to_string(),
                 level: 85,
                 weight_keys: Vec::new(),
+                spawn_weights: Vec::new(),
+                spawn_multipliers: Vec::new(),
+                canonical_lines: Vec::new(),
                 mod_offset: a_high_off,
                 mod_len: a_high_len,
             },
@@ -1192,6 +1323,9 @@ mod tests {
                 group: "MinionLife".to_string(),
                 level: 20,
                 weight_keys: Vec::new(),
+                spawn_weights: Vec::new(),
+                spawn_multipliers: Vec::new(),
+                canonical_lines: Vec::new(),
                 mod_offset: a_minion_off,
                 mod_len: a_minion_len,
             },
@@ -1241,6 +1375,8 @@ mod tests {
             uniques,
             affixes,
             runes: Vec::new(),
+            mod_templates: vec![],
+            ailment_thresholds: vec![],
             patch_constants: Default::default(),
         }
     }
@@ -1270,7 +1406,11 @@ mod tests {
         assert!(pruned.stripped_nodes >= 2);
 
         // Minion Damage support stripped; CritDmg and Lineage Brutality kept in Mid.
-        assert!(pruned.candidate_supports.contains(&"SupportCritDmg".to_string()));
+        assert!(
+            pruned
+                .candidate_supports
+                .contains(&"SupportCritDmg".to_string())
+        );
         assert!(
             pruned
                 .candidate_supports
@@ -1319,7 +1459,8 @@ mod tests {
     }
 
     #[test]
-    fn support_ranking_prefers_unconditional_more_and_infusions_over_downside_or_conditional_supports() {
+    fn support_ranking_prefers_unconditional_more_and_infusions_over_downside_or_conditional_supports()
+     {
         let mut ir = test_ir();
         ir.stat_names = pob_ir::stat_ids::STAT_NAMES
             .iter()
@@ -1327,7 +1468,13 @@ mod tests {
             .collect();
         ir.tag_strings = vec!["FullLife".to_string()];
 
-        let push_mod = |mods: &mut Vec<CompiledMod>, stat: StatId, mod_type: ModType, value: f32, tag_offset: u32, tag_len: u16| -> (u32, u16) {
+        let push_mod = |mods: &mut Vec<CompiledMod>,
+                        stat: StatId,
+                        mod_type: ModType,
+                        value: f32,
+                        tag_offset: u32,
+                        tag_len: u16|
+         -> (u32, u16) {
             let off = mods.len() as u32;
             mods.push(CompiledMod {
                 stat: stat.as_u16(),
@@ -1381,13 +1528,34 @@ mod tests {
         });
 
         // Elemental Armament III: +30% More ElementalDamage
-        let (ele_arm_off, ele_arm_len) = push_mod(&mut mods, StatId::ElementalDamage, ModType::More, 30.0, 0, 0);
+        let (ele_arm_off, ele_arm_len) = push_mod(
+            &mut mods,
+            StatId::ElementalDamage,
+            ModType::More,
+            30.0,
+            0,
+            0,
+        );
 
         // Heft: +30% More MaxPhysicalDamage
-        let (heft_off, heft_len) = push_mod(&mut mods, StatId::MaxPhysicalDamage, ModType::More, 30.0, 0, 0);
+        let (heft_off, heft_len) = push_mod(
+            &mut mods,
+            StatId::MaxPhysicalDamage,
+            ModType::More,
+            30.0,
+            0,
+            0,
+        );
 
         // Ambush: +100% More CritChance vs FullLife
-        let (ambush_off, ambush_len) = push_mod(&mut mods, StatId::CritChance, ModType::More, 100.0, full_life_tag_off, 1);
+        let (ambush_off, ambush_len) = push_mod(
+            &mut mods,
+            StatId::CritChance,
+            ModType::More,
+            100.0,
+            full_life_tag_off,
+            1,
+        );
 
         // Rapid Attacks III: +35% Inc AttackSpeed, -50% More Damage
         let rapid3_off = mods.len() as u32;
@@ -1459,12 +1627,43 @@ mod tests {
             ..Default::default()
         };
 
-        ir.skills.push(mk_sup("SupportColdInfusion", "Cold Attunement", cold_gain_off, 3, "ColdAttunement"));
-        ir.skills.push(mk_sup("SupportElementalArmament", "Elemental Armament III", ele_arm_off, ele_arm_len, "ElementalArmament"));
-        ir.skills.push(mk_sup("SupportHeft", "Heft", heft_off, heft_len, "Heft"));
-        ir.skills.push(mk_sup("SupportAmbush", "Ambush", ambush_off, ambush_len, "Ambush"));
-        ir.skills.push(mk_sup("SupportRapidAttacks3", "Rapid Attacks III", rapid3_off, 2, "RapidAttacks"));
-        ir.skills.push(mk_sup("SupportHitAndRun", "Hit and Run", hitrun_off, 2, "HitAndRun"));
+        ir.skills.push(mk_sup(
+            "SupportColdInfusion",
+            "Cold Attunement",
+            cold_gain_off,
+            3,
+            "ColdAttunement",
+        ));
+        ir.skills.push(mk_sup(
+            "SupportElementalArmament",
+            "Elemental Armament III",
+            ele_arm_off,
+            ele_arm_len,
+            "ElementalArmament",
+        ));
+        ir.skills
+            .push(mk_sup("SupportHeft", "Heft", heft_off, heft_len, "Heft"));
+        ir.skills.push(mk_sup(
+            "SupportAmbush",
+            "Ambush",
+            ambush_off,
+            ambush_len,
+            "Ambush",
+        ));
+        ir.skills.push(mk_sup(
+            "SupportRapidAttacks3",
+            "Rapid Attacks III",
+            rapid3_off,
+            2,
+            "RapidAttacks",
+        ));
+        ir.skills.push(mk_sup(
+            "SupportHitAndRun",
+            "Hit and Run",
+            hitrun_off,
+            2,
+            "HitAndRun",
+        ));
 
         let niche = NicheKey {
             main_skill: "IceStrikePlayer".to_string(),

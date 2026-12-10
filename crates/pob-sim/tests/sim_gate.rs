@@ -341,10 +341,16 @@ fn gate3_inevitable_and_bifurcated_crit_closed_form_and_in_sim() {
         seed: 1337,
         ..SimConfig::default()
     };
-    let plain_rep = simulate(&cfg_plain, &base_profile(main.clone(), EarnedSources::default()));
+    let plain_rep = simulate(
+        &cfg_plain,
+        &base_profile(main.clone(), EarnedSources::default()),
+    );
 
     cfg_plain.inevitable_crit = true;
-    let inev_rep = simulate(&cfg_plain, &base_profile(main.clone(), EarnedSources::default()));
+    let inev_rep = simulate(
+        &cfg_plain,
+        &base_profile(main.clone(), EarnedSources::default()),
+    );
 
     // Garukhan's Resolve activates Bifurcated crit via EarnedSources as well.
     let garukhan_earned = EarnedSources {
@@ -652,6 +658,8 @@ fn gate3_from_calc_output_bridge_runs_simulation() {
         enemy_conditions: ConditionTable::new(0),
         ctx: EvalContext::default(),
         enemy: EnemyConfig::default(),
+        enemy_ailment_threshold: f64::INFINITY,
+        mana_remnants: None,
         weapons: [
             WeaponSetResolution::default(),
             WeaponSetResolution::default(),
@@ -827,7 +835,10 @@ fn gate3_flask_charge_cost_gates_concoction_casts() {
     starved.mana_flask_recovery = 0.0;
     starved.flask_charges_per_s = 1.0;
     let starved_rep = simulate_boss(&starved, &SimConfig::default());
-    assert!(starved_rep.flask_starved_casts > 0, "pool must starve casts");
+    assert!(
+        starved_rep.flask_starved_casts > 0,
+        "pool must starve casts"
+    );
     assert!(
         starved_rep.casts_completed < 15,
         "expected flask-gated casts, got {}",

@@ -409,10 +409,15 @@ impl CalcBuildInput {
     #[must_use]
     pub fn nodes_for_set(&self, set: u8) -> Vec<u32> {
         let mut nodes = self.shared_nodes.clone();
-        if set == 2 {
-            nodes.extend_from_slice(&self.weapon_set2_nodes);
+        let set_nodes = if set == 2 {
+            &self.weapon_set2_nodes
         } else {
-            nodes.extend_from_slice(&self.weapon_set1_nodes);
+            &self.weapon_set1_nodes
+        };
+        for &node_id in set_nodes {
+            if !nodes.contains(&node_id) {
+                nodes.push(node_id);
+            }
         }
         for &node_id in &self.ascendancy_nodes {
             if !nodes.contains(&node_id) {

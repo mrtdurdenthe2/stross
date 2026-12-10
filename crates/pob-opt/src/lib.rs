@@ -29,8 +29,8 @@ pub use prune::{PrunedSearchSpace, prune_search_space};
 pub use solver::{optimize_shadow_builds, respec_count, support_overlap};
 pub use suffix_pool::{compute_suffix_tax, materialize_legal_suffixes, solve_highway_attributes};
 pub use synergy::{
-    EarnedSynergyPatch, SynergyPiece, SynergyPieceKind, apply_synergy_piece,
-    atomic_pair_mutation, collect_shadow_synergy_pieces, screen_synergy_pairs,
+    EarnedSynergyPatch, SynergyPiece, SynergyPieceKind, apply_synergy_piece, atomic_pair_mutation,
+    collect_shadow_synergy_pieces, screen_synergy_pairs,
 };
 pub use types::{
     CandidateBuild, DefenseAxis, EliteCell, EvalSummary, EvaluatedCandidate, JewelRadiusMod,

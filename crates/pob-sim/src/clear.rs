@@ -43,7 +43,9 @@ pub fn score_clear(
     // chains/pierces add extra pack targets.
     let area = aoe_radius_mult.max(0.05).sqrt().clamp(0.35, 4.0);
     let chain_factor = 1.0 + 0.18 * f64::from(chains_or_pierces);
-    let overlap_factor = (f64::from(main.overlap_count.max(1))).sqrt().clamp(1.0, 3.0);
+    let overlap_factor = (f64::from(main.overlap_count.max(1)))
+        .sqrt()
+        .clamp(1.0, 3.0);
     let coverage_factor = (area * chain_factor * overlap_factor).clamp(0.2, 12.0);
 
     // Traps, mines and slams pay their arming/wind-up cost on every pack.

@@ -215,7 +215,7 @@ fn critical_strike_and_speed_match_offence_formulas() {
 }
 
 #[test]
-fn poison_bleed_and_impale_use_pob_base_percentages() {
+fn poison_and_bleed_use_pob_base_percentages_and_legacy_impale_is_disabled() {
     let ir = ir();
     let input = reference_input(&ir);
     let engine = CalcEngine::new();
@@ -223,7 +223,7 @@ fn poison_bleed_and_impale_use_pob_base_percentages() {
 
     assert!(output.poison_dps > 0.0);
     assert!(output.bleed_dps > 0.0);
-    assert!(output.impale_dps > 0.0);
+    assert_eq!(output.impale_dps, 0.0);
     // Poison is 20%/s and bleed is 15%/s before mitigation. Both scale from
     // the physical (and chaos for poison) part of the hit.
     assert!(output.poison_dps < output.total_dps * 2.0);

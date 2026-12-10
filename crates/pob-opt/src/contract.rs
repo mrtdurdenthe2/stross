@@ -104,7 +104,7 @@ impl ContractedTree {
             })
             .unwrap_or_default();
 
-        // Spatial jewel radius re-weighting (Time-Lost, Against the Darkness, Timeless).
+        // Spatial jewel radius re-weighting (radius-modifier jewels).
         let mut small_bonus_pct: FxHashMap<u32, f64> = FxHashMap::default();
         let mut notable_bonus_pct: FxHashMap<u32, f64> = FxHashMap::default();
         let mut socket_bonus: FxHashMap<u32, f64> = FxHashMap::default();
@@ -1186,6 +1186,8 @@ mod tests {
             uniques: Vec::new(),
             affixes: Vec::new(),
             runes: Vec::new(),
+            mod_templates: vec![],
+            ailment_thresholds: vec![],
             patch_constants: Default::default(),
         }
     }
@@ -1237,7 +1239,7 @@ mod tests {
         let jewel = JewelRadiusMod {
             socket_node_id: 5,
             radius: 5.0,
-            label: "Time-Lost Diamond".to_string(),
+            label: "Test Jewel".to_string(),
             small_node_bonus_pct: 50.0,
             notable_bonus_pct: 120.0,
         };
@@ -1446,6 +1448,8 @@ mod tests {
             uniques: Vec::new(),
             affixes: Vec::new(),
             runes: Vec::new(),
+            mod_templates: vec![],
+            ailment_thresholds: vec![],
             patch_constants: Default::default(),
         };
 
@@ -1638,6 +1642,8 @@ mod tests {
             uniques: Vec::new(),
             affixes: Vec::new(),
             runes: Vec::new(),
+            mod_templates: vec![],
+            ailment_thresholds: vec![],
             patch_constants: Default::default(),
         };
         let niche = NicheKey {

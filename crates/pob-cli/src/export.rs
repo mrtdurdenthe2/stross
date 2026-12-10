@@ -5,7 +5,7 @@
 //! weapon/armour/jewellery bases, and legal affixes verbatim (`<= 3P / <= 3S`,
 //! zero unearned config buffs) for `< 0.01%` relative drift against live Headless PoB2.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use pob_calc::input::{ActiveSkillInput, CalcBuildInput, QuestRewards, SupportGemInput};
@@ -16,7 +16,7 @@ use pob_calc::weapon::{
 };
 use pob_calc::{CompiledMod, KeywordFlags, ModFlags, ModType, StatId, Tag};
 use pob_ir::graph::{HighwayAttributePool, PassiveNodeType};
-use pob_ir::schema::{BaseItemIr, GameIr, SkillIr};
+use pob_ir::schema::{BaseItemIr, GameIr, ModTemplateIr, SkillIr};
 use pob_opt::{CandidateBuild, ProgressionStage};
 use pob_oracle::{
     BuildSpec, ConfigInput, ItemSpec, SkillGemSpec, SkillGroupSpec, encode_share_code,
@@ -404,7 +404,14 @@ pub fn export_candidate_to_pob(
             .map(|idx| idx + 1)
             .unwrap_or(0);
         skill_groups.push(build_skill_group_spec(
-            ir, aux_ir, &aux_id, aux_lvl, aux_qual, aux_skill_part, &aux_sups, false,
+            ir,
+            aux_ir,
+            &aux_id,
+            aux_lvl,
+            aux_qual,
+            aux_skill_part,
+            &aux_sups,
+            false,
         ));
     }
 
@@ -463,11 +470,8 @@ pub fn export_candidate_to_pob(
             let next_jewel_id = first_jewel_id + u32::try_from(offset).unwrap_or(u32::MAX);
             let mut tmp = ParsedItem::new(&jewel.base_name);
             tmp.global_mods = jewel.mods.clone();
-            let lines = enforce_affix_limits(translate_item_mods(
-                ir,
-                Some(&tmp),
-                ItemCategory::Jewellery,
-            ));
+            let lines =
+                enforce_affix_limits(translate_item_mods(ir, Some(&tmp), ItemCategory::Jewellery));
             let mod_texts: Vec<String> = lines.iter().map(|l| l.text.clone()).collect();
             let raw = format_item_text(
                 &jewel.name,
@@ -496,32 +500,35 @@ pub fn export_candidate_to_pob(
     // evaluated (previously dropped from both the XML and the paired input).
     {
         let mut next_id = spec.items.iter().map(|i| i.id).max().unwrap_or(0) + 1;
-        for (idx, flask) in candidate
-            .calc_input
-            .flasks
-            .iter()
-            .filter(|f| f.active)
-            .enumerate()
-        {
+        for flask in candidate.calc_input.flasks.iter().filter(|f| f.active) {
             let mut tmp = ParsedItem::new(&flask.name);
             tmp.global_mods = flask.mods.clone();
-            let lines = enforce_affix_limits(translate_item_mods(
-                ir,
-                Some(&tmp),
-                ItemCategory::Jewellery,
-            ));
+            let lines =
+                enforce_affix_limits(translate_item_mods(ir, Some(&tmp), ItemCategory::Jewellery));
             let mut mod_texts: Vec<String> = lines.iter().map(|l| l.text.clone()).collect();
             if flask.charges_per_s > 0.0 {
-                mod_texts.push(format!(
-                    "Gains {} Charges per Second",
-                    flask.charges_per_s
-                ));
+                mod_texts.push(format!("Gains {} Charges per Second", flask.charges_per_s));
             }
-            let raw = format_item_text(&flask.name, &flask.name, level, "", 20, &[], &[], &mod_texts);
+            let raw = format_item_text(
+                &flask.name,
+                &flask.name,
+                level,
+                "Quality: 20\n",
+                0,
+                &[],
+                &[],
+                &mod_texts,
+            );
+            // PoB2 only equips a life flask in Flask 1 and a mana flask in
+            // Flask 2; any other pairing is silently dropped on load.
+            let slot = match flask.kind {
+                pob_calc::input::FlaskKind::Life => 1,
+                pob_calc::input::FlaskKind::Mana => 2,
+            };
             spec.items.push(ItemSpec {
                 id: next_id,
                 raw,
-                slot: Some(format!("Flask {}", idx + 1)),
+                slot: Some(format!("Flask {slot}")),
             });
             next_id += 1;
         }
@@ -534,13 +541,19 @@ pub fn export_candidate_to_pob(
         {
             let mut tmp = ParsedItem::new(&charm.name);
             tmp.global_mods = charm.mods.clone();
-            let lines = enforce_affix_limits(translate_item_mods(
-                ir,
-                Some(&tmp),
-                ItemCategory::Jewellery,
-            ));
+            let lines =
+                enforce_affix_limits(translate_item_mods(ir, Some(&tmp), ItemCategory::Jewellery));
             let mod_texts: Vec<String> = lines.iter().map(|l| l.text.clone()).collect();
-            let raw = format_item_text(&charm.name, &charm.name, level, "", 20, &[], &[], &mod_texts);
+            let raw = format_item_text(
+                &charm.name,
+                &charm.name,
+                level,
+                "Quality: 20\n",
+                0,
+                &[],
+                &[],
+                &mod_texts,
+            );
             spec.items.push(ItemSpec {
                 id: next_id,
                 raw,
@@ -735,10 +748,7 @@ pub(crate) fn detect_earned_producers(ir: &GameIr, spec: &BuildSpec) -> EarnedPr
                 let mut ranges: Vec<(u32, u16)> = vec![(s.mod_offset, s.mod_len)];
                 for ss in &s.stat_sets {
                     ranges.push((ss.mod_offset, ss.mod_len));
-                    if let Some(level) = ss
-                        .levels
-                        .iter()
-                        .find(|l| u32::from(l.level) == gem.level)
+                    if let Some(level) = ss.levels.iter().find(|l| u32::from(l.level) == gem.level)
                     {
                         ranges.push((level.mod_offset, level.mod_len));
                         if level.flat_cold_max > 0.0 {
@@ -794,11 +804,7 @@ pub(crate) fn detect_earned_producers(ir: &GameIr, spec: &BuildSpec) -> EarnedPr
                     | "SupportFrenziedRipostePlayer"
             ) || matches!(
                 resolved_name,
-                "Sniper's Mark"
-                    | "Cull the Weak"
-                    | "Disengage"
-                    | "Mist Raven"
-                    | "Frenzied Riposte"
+                "Sniper's Mark" | "Cull the Weak" | "Disengage" | "Mist Raven" | "Frenzied Riposte"
             );
             if is_frenzy_producer {
                 raw_frenzy = true;
@@ -1113,6 +1119,7 @@ fn export_and_legalize_equipment(
     let mut next_id = 1_u32;
 
     let orig = &candidate.calc_input.items;
+    let lines_for = |slot, category| translate_candidate_item_mods(ir, candidate, slot, category);
 
     // Main weapon
     if weapon_kind != "None" {
@@ -1123,6 +1130,7 @@ fn export_and_legalize_equipment(
             level,
             next_id,
             "Weapon 1",
+            lines_for(ItemSlot::Weapon1, ItemCategory::Weapon),
         );
         specs.push(w1_spec);
         parsed.weapon1 = Some(w1_parsed);
@@ -1134,12 +1142,7 @@ fn export_and_legalize_equipment(
         .weapon2
         .as_ref()
         .map(|w| w.item_type.as_str())
-        .filter(|s| !s.is_empty())
-        .or(match weapon_kind {
-            "Bow" => Some("Quiver"),
-            "Quarterstaff" | "Staff" | "None" => None,
-            _ => Some("Shield"),
-        });
+        .filter(|s| !s.is_empty());
     if let Some(off_type) = offhand_type {
         let (off_spec, off_parsed) = export_nonweapon_slot(
             ir,
@@ -1148,7 +1151,7 @@ fn export_and_legalize_equipment(
             level,
             next_id,
             "Weapon 2",
-            ItemCategory::OffHand,
+            lines_for(ItemSlot::Weapon2, offhand_category(off_type)),
         );
         specs.push(off_spec);
         parsed.weapon2 = Some(off_parsed);
@@ -1164,6 +1167,14 @@ fn export_and_legalize_equipment(
             level,
             next_id,
             "Weapon 1 Swap",
+            lines_for(
+                if orig.weapon1_swap.is_some() {
+                    ItemSlot::Weapon1Swap
+                } else {
+                    ItemSlot::Weapon1
+                },
+                ItemCategory::Weapon,
+            ),
         );
         specs.push(ws1_spec);
         parsed.weapon1_swap = Some(ws1_parsed);
@@ -1177,7 +1188,14 @@ fn export_and_legalize_equipment(
                 level,
                 next_id,
                 "Weapon 2 Swap",
-                ItemCategory::OffHand,
+                lines_for(
+                    if orig.weapon2_swap.is_some() {
+                        ItemSlot::Weapon2Swap
+                    } else {
+                        ItemSlot::Weapon2
+                    },
+                    offhand_category(off_type),
+                ),
             );
             specs.push(ws2_spec);
             parsed.weapon2_swap = Some(ws2_parsed);
@@ -1229,7 +1247,7 @@ fn export_and_legalize_equipment(
         } else {
             Vec::new()
         };
-        let lines = enforce_affix_limits(translate_item_mods(ir, orig.get(slot_enum), category));
+        let lines = enforce_affix_limits(lines_for(slot_enum, category));
         staged.push(StagedSlot {
             slot_enum,
             slot_name,
@@ -1409,13 +1427,13 @@ fn export_weapon_slot(
     level: u32,
     id: u32,
     slot_name: &str,
+    mut lines: Vec<ExportModLine>,
 ) -> (ItemSpec, ParsedItem) {
     let base = pick_matching_base(ir, orig, weapon_kind, level, true);
     let quality = orig.map_or(0, |i| u32::from(i.quality.min(20)));
     let runes = resolve_runes(ir, orig, base, ItemCategory::Weapon);
     let sockets = runes.len();
 
-    let mut lines = translate_item_mods(ir, orig, ItemCategory::Weapon);
     if orig.is_none() && !lines.iter().any(|l| l.is_prefix) {
         lines.push(ExportModLine {
             text: "Adds 15 to 30 Physical Damage".to_string(),
@@ -1455,6 +1473,14 @@ fn export_weapon_slot(
     )
 }
 
+fn offhand_category(item_type: &str) -> ItemCategory {
+    if item_type.eq_ignore_ascii_case("Quiver") {
+        ItemCategory::Jewellery
+    } else {
+        ItemCategory::OffHand
+    }
+}
+
 fn export_nonweapon_slot(
     ir: &GameIr,
     orig: Option<&ParsedItem>,
@@ -1462,14 +1488,10 @@ fn export_nonweapon_slot(
     level: u32,
     id: u32,
     slot_name: &str,
-    orig_category: ItemCategory,
+    lines: Vec<ExportModLine>,
 ) -> (ItemSpec, ParsedItem) {
     let base = pick_matching_base(ir, orig, base_type, level, false);
-    let category = if base.item_type.eq_ignore_ascii_case("Quiver") {
-        ItemCategory::Jewellery
-    } else {
-        orig_category
-    };
+    let category = offhand_category(&base.item_type);
     let quality = if matches!(category, ItemCategory::Armour | ItemCategory::OffHand) {
         orig.map_or(0, |i| u32::from(i.quality.min(20)))
     } else {
@@ -1482,7 +1504,6 @@ fn export_nonweapon_slot(
     };
     let sockets = runes.len();
 
-    let lines = translate_item_mods(ir, orig, category);
     let bounded = enforce_affix_limits(lines);
     assemble_item(
         ir,
@@ -1615,6 +1636,171 @@ fn resolve_runes<'a>(
     out
 }
 
+/// Signature key for one mod (stat/type/flags/keywords/tags) used to look up
+/// IR-verified text templates.
+fn template_mod_key(
+    stat: StatId,
+    mod_type: ModType,
+    flags: u64,
+    keyword_flags: u64,
+    tags: &[Tag],
+) -> String {
+    format!(
+        "{}|{:?}|{}|{}|{:?}",
+        stat.as_u16(),
+        mod_type,
+        flags,
+        keyword_flags,
+        tags
+    )
+}
+
+struct TemplateIndexes<'a> {
+    singles: HashMap<String, &'a ModTemplateIr>,
+    pairs: HashMap<(u16, u16, u64, u64), &'a ModTemplateIr>,
+}
+
+type MergedMod = (
+    StatId,
+    ModType,
+    f32,
+    ModFlags,
+    u64,
+    f32,
+    String,
+    CompiledMod,
+);
+
+fn build_template_indexes(ir: &GameIr) -> TemplateIndexes<'_> {
+    let mut singles: HashMap<String, &ModTemplateIr> = HashMap::new();
+    let mut pairs: HashMap<(u16, u16, u64, u64), &ModTemplateIr> = HashMap::new();
+    for template in &ir.mod_templates {
+        if template.mods.len() == 1 && template.mods[0].mod_type != ModType::List {
+            let m = &template.mods[0];
+            let key = template_mod_key(
+                StatId::from_u16(m.stat),
+                m.mod_type,
+                m.flags,
+                m.keyword_flags,
+                &m.tags,
+            );
+            singles.entry(key).or_insert(template);
+        } else if let Some((a, b)) = template.flat_pair() {
+            pairs
+                .entry((a.stat, b.stat, a.flags, a.keyword_flags))
+                .or_insert(template);
+        }
+    }
+    TemplateIndexes { singles, pairs }
+}
+
+fn template_priority(template: &ModTemplateIr) -> u8 {
+    if template.sort_order == 0 {
+        16
+    } else {
+        u8::try_from(template.sort_order.min(250)).unwrap_or(250)
+    }
+}
+
+fn format_template_value(value: f64, decimals: u8) -> String {
+    let formatted = format!("{value:.prec$}", prec = decimals as usize);
+    if decimals == 0 {
+        formatted
+    } else {
+        formatted
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    }
+}
+
+/// Render a verified template with concrete values, or `None` when a value
+/// is not representable at the template's precision or sign. A template
+/// such as "{}% reduced ..." already contains the wording that negates
+/// the displayed number when PoB parses it.
+fn render_mod_template(template: &ModTemplateIr, values: &[f64]) -> Option<String> {
+    let placeholders = template.text.matches("{}").count();
+    if template.values.is_empty() {
+        return (placeholders == 0).then(|| template.text.clone());
+    }
+    if placeholders != values.len() || template.values.len() != values.len() {
+        return None;
+    }
+    for (value, meta) in values.iter().zip(&template.values) {
+        if !meta.accepts(*value) {
+            return None;
+        }
+    }
+    let mut out = String::with_capacity(template.text.len() + 16);
+    let mut rest = template.text.as_str();
+    for (value, meta) in values.iter().zip(&template.values) {
+        let idx = rest.find("{}")?;
+        out.push_str(&rest[..idx]);
+        out.push_str(&format_template_value(value.abs(), meta.decimals));
+        rest = &rest[idx + 2..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+fn translate_candidate_item_mods(
+    ir: &GameIr,
+    candidate: &CandidateBuild,
+    slot: ItemSlot,
+    category: ItemCategory,
+) -> Vec<ExportModLine> {
+    let Some(mut item) = candidate.calc_input.items.get(slot).cloned() else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    if !item.is_unique {
+        for pick in candidate
+            .affix_picks
+            .iter()
+            .filter(|pick| pick.slot == slot)
+        {
+            let affix = &ir.affixes[pick.affix_index];
+            if affix.canonical_lines.is_empty() {
+                continue;
+            }
+            let start = affix.mod_offset as usize;
+            let mods = &ir.mods[start..start + usize::from(affix.mod_len)];
+            // A later gear trial can replace this slot. Only consume an affix
+            // if every member of its original modifier group is still present.
+            let mut local = item.local_mods.clone();
+            let mut global = item.global_mods.clone();
+            if !mods.iter().all(|modifier| {
+                if let Some(index) = local.iter().position(|m| m == modifier) {
+                    local.remove(index);
+                    true
+                } else if let Some(index) = global.iter().position(|m| m == modifier) {
+                    global.remove(index);
+                    true
+                } else {
+                    false
+                }
+            }) {
+                continue;
+            }
+            item.local_mods = local;
+            item.global_mods = global;
+            let mut offset = 0;
+            for (text, count) in &affix.canonical_lines {
+                let end = offset + usize::from(*count);
+                lines.push(ExportModLine {
+                    text: text.clone(),
+                    is_prefix: affix.affix_type == "Prefix",
+                    priority: 16,
+                    mods: mods[offset..end].to_vec(),
+                });
+                offset = end;
+            }
+        }
+    }
+    lines.extend(translate_item_mods(ir, Some(&item), category));
+    lines
+}
+
 fn translate_item_mods(
     ir: &GameIr,
     orig: Option<&ParsedItem>,
@@ -1624,6 +1810,7 @@ fn translate_item_mods(
         return Vec::new();
     };
     let mut lines = Vec::new();
+    let templates = build_template_indexes(ir);
 
     // Merge flat min/max pairs across local_mods and global_mods (preserving attack/global keyword scope).
     let all_mods: Vec<CompiledMod> = item
@@ -1665,7 +1852,60 @@ fn translate_item_mods(
                 .sum();
             let lo = min_val.round();
             let hi = max_val.round();
-            if lo >= 1.0 && hi >= lo {
+            let pair_template =
+                templates
+                    .pairs
+                    .get(&(min_stat.as_u16(), max_stat.as_u16(), 0, kw_flags));
+            let mut rendered_pair = false;
+            if let Some(template) = pair_template
+                && lo >= 1.0
+                && hi >= lo
+                && let Some(text) =
+                    render_mod_template(template, &[f64::from(min_val), f64::from(max_val)])
+            {
+                let mut min_mod = simple_compiled(
+                    min_stat,
+                    ModType::Base,
+                    min_val,
+                    ModFlags::empty(),
+                    kw_flags,
+                );
+                let mut max_mod = simple_compiled(
+                    max_stat,
+                    ModType::Base,
+                    max_val,
+                    ModFlags::empty(),
+                    kw_flags,
+                );
+                if let Some(orig) = all_mods.iter().find(|m| {
+                    m.stat_id() == min_stat
+                        && m.mod_type == ModType::Base
+                        && m.tag_len == 0
+                        && m.flags == 0
+                        && m.keyword_flags == kw_flags
+                }) {
+                    min_mod = *orig;
+                    min_mod.value = min_val;
+                }
+                if let Some(orig) = all_mods.iter().find(|m| {
+                    m.stat_id() == max_stat
+                        && m.mod_type == ModType::Base
+                        && m.tag_len == 0
+                        && m.flags == 0
+                        && m.keyword_flags == kw_flags
+                }) {
+                    max_mod = *orig;
+                    max_mod.value = max_val;
+                }
+                lines.push(ExportModLine {
+                    text,
+                    is_prefix: template.is_prefix,
+                    priority: template_priority(template),
+                    mods: vec![min_mod, max_mod],
+                });
+                rendered_pair = true;
+            }
+            if lo >= 1.0 && hi >= lo && !rendered_pair {
                 let text = if kw_flags == KeywordFlags::Attack.bits() {
                     format!("Adds {lo:.0} to {hi:.0} {dmg_label} Damage to Attacks")
                 } else {
@@ -1707,25 +1947,45 @@ fn translate_item_mods(
             gem_level_groups.push((gem_tags, m, val));
         }
     }
-    for (gem_tags, mut template, val) in gem_level_groups {
+    for (gem_tags, mut template_mod, val) in gem_level_groups {
         let v = val.round();
-        if let Some(text) = gem_level_bonus_line(&gem_tags, v) {
-            template.value = v;
+        let template_key = template_mod_key(
+            StatId::GemLevelBonus,
+            ModType::Base,
+            template_mod.flags,
+            template_mod.keyword_flags,
+            template_mod.tags(&ir.tags),
+        );
+        let mut rendered = false;
+        if let Some(mod_template) = templates.singles.get(&template_key)
+            && let Some(text) = render_mod_template(mod_template, &[f64::from(val)])
+        {
+            template_mod.value = val;
+            lines.push(ExportModLine {
+                text,
+                is_prefix: mod_template.is_prefix,
+                priority: template_priority(mod_template),
+                mods: vec![template_mod],
+            });
+            rendered = true;
+        }
+        if !rendered && let Some(text) = gem_level_bonus_line(&gem_tags, v) {
+            template_mod.value = v;
             lines.push(ExportModLine {
                 text,
                 is_prefix: false,
                 priority: 25,
-                mods: vec![template],
+                mods: vec![template_mod],
             });
         }
     }
 
-    // Group remaining untagged single-stat mods (coalescing identical `(stat, mod_type, keyword_flags)`).
-    let mut merged: Vec<(StatId, ModType, f32, ModFlags, u64)> = Vec::new();
+    // Group remaining single-stat mods, coalescing identical
+    // `(stat, mod_type, flags, keyword_flags, tags)`. Entries carry both the
+    // legacy rounded value and the raw summed value so IR-verified templates
+    // can render exact values when representable.
+    let mut merged: Vec<MergedMod> = Vec::new();
     for m in all_mods {
-        if m.tag_len != 0 {
-            continue;
-        }
         let stat = m.stat_id();
         if stat == StatId::GemLevelBonus
             || matches!(
@@ -1747,31 +2007,40 @@ fn translate_item_mods(
         let preserve_decimal = category == ItemCategory::Weapon
             && stat == StatId::CritChance
             && m.mod_type == ModType::Base;
-        let val = if m.mod_type == ModType::Flag {
+        let rounded = if m.mod_type == ModType::Flag {
             if m.value == 0.0 { 0.0 } else { 1.0 }
         } else if preserve_decimal {
             (m.value * 100.0).round() / 100.0
         } else {
             m.value.round()
         };
-        if val <= 0.0 {
+        let raw_val = if m.mod_type == ModType::Flag {
+            if m.value == 0.0 { 0.0 } else { 1.0 }
+        } else {
+            m.value
+        };
+        if rounded <= 0.0 && raw_val >= 0.0 {
             continue;
         }
-        if let Some(existing) = merged
-            .iter_mut()
-            .find(|(s, t, _, _, kw)| *s == stat && *t == m.mod_type && *kw == m.keyword_flags)
-        {
+        let flags = ModFlags::from_bits_truncate(m.flags);
+        let tagsig = format!("{:?}", m.tags(&ir.tags));
+        if let Some(existing) = merged.iter_mut().find(|(s, t, _, f, kw, _, ts, _)| {
+            *s == stat && *t == m.mod_type && *f == flags && *kw == m.keyword_flags && *ts == tagsig
+        }) {
             if m.mod_type != ModType::Flag {
-                existing.2 += val;
+                existing.2 += rounded;
+                existing.5 += raw_val;
             }
-            existing.3 |= ModFlags::from_bits_truncate(m.flags);
         } else {
             merged.push((
                 stat,
                 m.mod_type,
-                val,
-                ModFlags::from_bits_truncate(m.flags),
+                rounded,
+                flags,
                 m.keyword_flags,
+                raw_val,
+                tagsig,
+                m,
             ));
         }
     }
@@ -1781,7 +2050,39 @@ fn translate_item_mods(
         coalesce_hybrid_armour_inc(&mut merged);
     }
 
-    for (stat, mod_type, val, flags, keyword_flags) in merged {
+    for (stat, mod_type, val, flags, keyword_flags, raw_sum, tagsig, first) in merged {
+        let template_key = template_mod_key(
+            stat,
+            mod_type,
+            flags.bits(),
+            keyword_flags,
+            first.tags(&ir.tags),
+        );
+        if let Some(mod_template) = templates.singles.get(&template_key) {
+            let values: Vec<f64> = if mod_template.values.is_empty() {
+                Vec::new()
+            } else {
+                vec![f64::from(raw_sum)]
+            };
+            if let Some(text) = render_mod_template(mod_template, &values) {
+                let mut paired = first;
+                paired.value = raw_sum;
+                lines.push(ExportModLine {
+                    text,
+                    is_prefix: mod_template.is_prefix,
+                    priority: template_priority(mod_template),
+                    mods: vec![paired],
+                });
+                continue;
+            }
+        }
+        // Legacy path cannot represent tagged mods (it would drop tags).
+        if tagsig != "[]" {
+            continue;
+        }
+        if val <= 0.0 {
+            continue;
+        }
         if let Some(line) = single_mod_to_line(stat, mod_type, val, flags, keyword_flags, category)
         {
             lines.push(line);
@@ -1839,7 +2140,7 @@ fn gem_level_bonus_line(sorted_tags: &[String], v: f32) -> Option<String> {
     Some(text)
 }
 
-fn coalesce_hybrid_armour_inc(merged: &mut Vec<(StatId, ModType, f32, ModFlags, u64)>) {
+fn coalesce_hybrid_armour_inc(merged: &mut Vec<MergedMod>) {
     for (a, b, hybrid) in [
         (
             StatId::Evasion,
@@ -1853,12 +2154,12 @@ fn coalesce_hybrid_armour_inc(merged: &mut Vec<(StatId, ModType, f32, ModFlags, 
             StatId::ArmourAndEnergyShield,
         ),
     ] {
-        let idx_a = merged
-            .iter()
-            .position(|(s, t, _, f, kw)| *s == a && *t == ModType::Inc && f.is_empty() && *kw == 0);
-        let idx_b = merged
-            .iter()
-            .position(|(s, t, _, f, kw)| *s == b && *t == ModType::Inc && f.is_empty() && *kw == 0);
+        let idx_a = merged.iter().position(|(s, t, _, f, kw, _, ts, _)| {
+            *s == a && *t == ModType::Inc && f.is_empty() && *kw == 0 && ts == "[]"
+        });
+        let idx_b = merged.iter().position(|(s, t, _, f, kw, _, ts, _)| {
+            *s == b && *t == ModType::Inc && f.is_empty() && *kw == 0 && ts == "[]"
+        });
         if let (Some(ia), Some(ib)) = (idx_a, idx_b)
             && (merged[ia].2 - merged[ib].2).abs() < 1e-3
         {
@@ -1866,7 +2167,19 @@ fn coalesce_hybrid_armour_inc(merged: &mut Vec<(StatId, ModType, f32, ModFlags, 
             let (hi, lo) = if ia > ib { (ia, ib) } else { (ib, ia) };
             merged.remove(hi);
             merged.remove(lo);
-            merged.insert(lo, (hybrid, ModType::Inc, val, ModFlags::empty(), 0));
+            merged.insert(
+                lo,
+                (
+                    hybrid,
+                    ModType::Inc,
+                    val,
+                    ModFlags::empty(),
+                    0,
+                    val,
+                    "[]".to_string(),
+                    simple_compiled(hybrid, ModType::Inc, val, ModFlags::empty(), 0),
+                ),
+            );
             return;
         }
     }
@@ -1925,6 +2238,37 @@ fn single_mod_to_line(
     let v = val.round();
     if v < 1.0 {
         return None;
+    }
+
+    if stat == StatId::Damage && mod_type == ModType::Inc {
+        if flags == ModFlags::Spell && keyword_flags == 0 {
+            return Some(ExportModLine {
+                text: format!("{v:.0}% increased Spell Damage"),
+                is_prefix: true,
+                priority: 16,
+                mods: vec![simple_compiled(
+                    StatId::Damage,
+                    ModType::Inc,
+                    v,
+                    ModFlags::Spell,
+                    0,
+                )],
+            });
+        }
+        if flags == ModFlags::Attack && keyword_flags == 0 {
+            return Some(ExportModLine {
+                text: format!("{v:.0}% increased Attack Damage"),
+                is_prefix: true,
+                priority: 16,
+                mods: vec![simple_compiled(
+                    StatId::Damage,
+                    ModType::Inc,
+                    v,
+                    ModFlags::Attack,
+                    0,
+                )],
+            });
+        }
     }
 
     if stat == StatId::Damage && mod_type == ModType::Inc && flags.is_empty() {
@@ -2210,12 +2554,22 @@ fn single_mod_to_line(
                 ModFlags::Attack,
             ))
         }
-        (StatId::SpellDamage, ModType::Inc) if flags.is_empty() => Some(line(
-            format!("{v:.0}% increased Spell Damage"),
-            true,
-            16,
-            ModFlags::empty(),
-        )),
+        (StatId::SpellDamage, ModType::Inc) if flags.is_empty() => {
+            // PoB parses "% increased Spell Damage" as Damage/INC with the
+            // Spell flag; the paired mod must match that exactly.
+            Some(ExportModLine {
+                text: format!("{v:.0}% increased Spell Damage"),
+                is_prefix: true,
+                priority: 16,
+                mods: vec![simple_compiled(
+                    StatId::Damage,
+                    ModType::Inc,
+                    v,
+                    ModFlags::Spell,
+                    0,
+                )],
+            })
+        }
         (StatId::ElementalDamage, ModType::Inc) if flags.is_empty() => Some(line(
             format!("{v:.0}% increased Elemental Damage"),
             true,
@@ -2587,7 +2941,7 @@ fn add_parsed_mods(parsed: &mut ParsedItem, mods: &[CompiledMod], category: Item
     for &compiled in mods {
         let stat = compiled.stat_id();
         let local = match category {
-            ItemCategory::Weapon => pob_calc::weapon::is_local_weapon_stat(stat.as_str()),
+            ItemCategory::Weapon => pob_calc::weapon::is_local_weapon_mod(stat.as_str(), &compiled),
             ItemCategory::Armour | ItemCategory::OffHand => {
                 pob_calc::weapon::is_local_armour_stat(stat.as_str())
             }

@@ -5,7 +5,9 @@ use pob_ir::{CompiledMod, GameIr, ModFlags, ModType};
 use crate::mod_db::lua_round;
 
 /// Item slots tracked by the calculator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
 pub enum ItemSlot {
     /// Main hand weapon.
     #[default]
@@ -143,7 +145,6 @@ impl CatalystKind {
                 stat_name.contains("Armour")
                     || stat_name.contains("Evasion")
                     || stat_name.contains("EnergyShield")
-                    || stat_name.contains("Ward")
                     || stat_name.contains("Defence")
             }
             Self::Physical => stat_name.contains("Physical"),
@@ -691,6 +692,20 @@ pub fn is_local_weapon_stat(name: &str) -> bool {
         || name.ends_with("Max")
 }
 
+/// PoB's local item lookup requires exact flags and unconditional modifiers.
+#[must_use]
+pub fn is_local_weapon_mod(name: &str, compiled: &CompiledMod) -> bool {
+    let flags = if name == "Speed" {
+        ModFlags::Attack.bits()
+    } else {
+        0
+    };
+    is_local_weapon_stat(name)
+        && compiled.flags == flags
+        && compiled.keyword_flags == 0
+        && compiled.tag_len == 0
+}
+
 /// Whether a stat name is resolved locally by an armour piece.
 #[must_use]
 pub fn is_local_armour_stat(name: &str) -> bool {
@@ -821,8 +836,7 @@ fn collect_rune_mods<'a>(ir: &'a GameIr, item: &'a ParsedItem, out: &mut Vec<(Co
     let is_local_for = |compiled: &CompiledMod| {
         let name = stat_name(ir, compiled);
         if is_weapon {
-            is_local_weapon_stat(name)
-                && !(name == "Speed" && compiled.flags & ModFlags::Attack.bits() == 0)
+            is_local_weapon_mod(name, compiled)
         } else if is_armour {
             is_local_armour_stat(name)
         } else {
@@ -923,13 +937,13 @@ pub fn resolve_weapon(ir: &GameIr, item: Option<&ParsedItem>, _off_hand: bool) -
         .collect();
     for compiled in &item.desecrated_mods {
         let scaled = scale_explicit_mod(ir, item, *compiled);
-        if is_local_weapon_stat(stat_name(ir, &scaled)) {
+        if is_local_weapon_mod(stat_name(ir, &scaled), &scaled) {
             local_mods.push(scaled);
         }
     }
     if item.provenance.corrupted {
         for compiled in &item.corrupted_implicits {
-            if is_local_weapon_stat(stat_name(ir, compiled)) {
+            if is_local_weapon_mod(stat_name(ir, compiled), compiled) {
                 local_mods.push(*compiled);
             }
         }
@@ -938,7 +952,7 @@ pub fn resolve_weapon(ir: &GameIr, item: Option<&ParsedItem>, _off_hand: bool) -
         && let Some(base) = base
     {
         for compiled in mods_in(ir, base.implicit_mod_offset, base.implicit_mod_len) {
-            if is_local_weapon_stat(stat_name(ir, compiled)) {
+            if is_local_weapon_mod(stat_name(ir, compiled), compiled) {
                 local_mods.push(*compiled);
             }
         }
@@ -965,13 +979,13 @@ pub fn resolve_weapon(ir: &GameIr, item: Option<&ParsedItem>, _off_hand: bool) -
     }
     for compiled in &item.desecrated_mods {
         let scaled = scale_explicit_mod(ir, item, *compiled);
-        if !is_local_weapon_stat(stat_name(ir, &scaled)) {
+        if !is_local_weapon_mod(stat_name(ir, &scaled), &scaled) {
             add_if_weapon_accuracy(&scaled);
         }
     }
     if item.provenance.corrupted {
         for compiled in &item.corrupted_implicits {
-            if !is_local_weapon_stat(stat_name(ir, compiled)) {
+            if !is_local_weapon_mod(stat_name(ir, compiled), compiled) {
                 add_if_weapon_accuracy(compiled);
             }
         }
@@ -980,7 +994,7 @@ pub fn resolve_weapon(ir: &GameIr, item: Option<&ParsedItem>, _off_hand: bool) -
         && let Some(base) = base
     {
         for compiled in mods_in(ir, base.implicit_mod_offset, base.implicit_mod_len) {
-            if !is_local_weapon_stat(stat_name(ir, compiled)) {
+            if !is_local_weapon_mod(stat_name(ir, compiled), compiled) {
                 add_if_weapon_accuracy(compiled);
             }
         }
@@ -1037,12 +1051,10 @@ pub fn resolve_weapon(ir: &GameIr, item: Option<&ParsedItem>, _off_hand: bool) -
 
         match damage_type {
             DamageType::Physical => {
-                stat_min = round_f64(
-                    stat_min * (1.0 + phys_inc / 100.0) * (1.0 + quality_scalar / 100.0),
-                );
-                stat_max = round_f64(
-                    stat_max * (1.0 + phys_inc / 100.0) * (1.0 + quality_scalar / 100.0),
-                );
+                stat_min =
+                    round_f64(stat_min * (1.0 + phys_inc / 100.0) * (1.0 + quality_scalar / 100.0));
+                stat_max =
+                    round_f64(stat_max * (1.0 + phys_inc / 100.0) * (1.0 + quality_scalar / 100.0));
             }
             DamageType::Chaos => {}
             _ => {
@@ -1106,10 +1118,7 @@ pub fn resolve_weapon(ir: &GameIr, item: Option<&ParsedItem>, _off_hand: bool) -
     );
     let attack_speed_inc = local_sum(ir, &local_mods, "Speed", ModType::Inc, ModFlags::Attack)
         + (quality / 8.0).floor() * alt_speed;
-    let aps = round_dec_f64(
-        base_weapon.aps * (1.0 + attack_speed_inc / 100.0),
-        2,
-    );
+    let aps = round_dec_f64(base_weapon.aps * (1.0 + attack_speed_inc / 100.0), 2);
 
     let range = f64::from(base_weapon.range)
         + local_sum(
@@ -1254,13 +1263,13 @@ pub fn resolve_armour(ir: &GameIr, item: Option<&ParsedItem>) -> GearDefences {
     }
     for compiled in &item.desecrated_mods {
         let scaled = scale_explicit_mod(ir, item, *compiled);
-        if !is_local_weapon_stat(stat_name(ir, &scaled)) {
+        if !is_local_weapon_mod(stat_name(ir, &scaled), &scaled) {
             add_if_weapon_accuracy(&scaled);
         }
     }
     if item.provenance.corrupted {
         for compiled in &item.corrupted_implicits {
-            if !is_local_weapon_stat(stat_name(ir, compiled)) {
+            if !is_local_weapon_mod(stat_name(ir, compiled), compiled) {
                 add_if_weapon_accuracy(compiled);
             }
         }
@@ -1269,7 +1278,7 @@ pub fn resolve_armour(ir: &GameIr, item: Option<&ParsedItem>) -> GearDefences {
         && let Some(base) = base
     {
         for compiled in mods_in(ir, base.implicit_mod_offset, base.implicit_mod_len) {
-            if !is_local_weapon_stat(stat_name(ir, compiled)) {
+            if !is_local_weapon_mod(stat_name(ir, compiled), compiled) {
                 add_if_weapon_accuracy(compiled);
             }
         }
@@ -1291,8 +1300,8 @@ pub fn resolve_armour(ir: &GameIr, item: Option<&ParsedItem>) -> GearDefences {
     ) > 0.0;
     let quality_scalar = if alt_quality { 0.0 } else { quality };
 
-    let armour_base =
-        f64::from(base_armour.armour) + local_sum(ir, &local_mods, "Armour", ModType::Base, ModFlags::empty());
+    let armour_base = f64::from(base_armour.armour)
+        + local_sum(ir, &local_mods, "Armour", ModType::Base, ModFlags::empty());
     let armour_evasion_base = local_sum(
         ir,
         &local_mods,
@@ -1324,8 +1333,8 @@ pub fn resolve_armour(ir: &GameIr, item: Option<&ParsedItem>) -> GearDefences {
         ModType::Base,
         ModFlags::empty(),
     );
-    let ward_base =
-        f64::from(base_armour.ward) + local_sum(ir, &local_mods, "Ward", ModType::Base, ModFlags::empty());
+    let ward_base = f64::from(base_armour.ward)
+        + local_sum(ir, &local_mods, "Ward", ModType::Base, ModFlags::empty());
 
     let armour_inc = local_sum(ir, &local_mods, "Armour", ModType::Inc, ModFlags::empty());
     let armour_evasion_inc = local_sum(
@@ -1522,7 +1531,7 @@ pub fn resolve_equipment_for_set(
         for compiled in &item.desecrated_mods {
             let scaled = scale_explicit_mod(ir, item, *compiled);
             let name = stat_name(ir, &scaled);
-            let local = (local_weapon && is_local_weapon_stat(name))
+            let local = (local_weapon && is_local_weapon_mod(name, &scaled))
                 || (local_armour && is_local_armour_stat(name));
             if !local && !skip_off_hand_local(&scaled) {
                 global_mods.push(scaled);
@@ -1533,7 +1542,7 @@ pub fn resolve_equipment_for_set(
         if item.provenance.corrupted {
             for compiled in &item.corrupted_implicits {
                 let name = stat_name(ir, compiled);
-                let local = (local_weapon && is_local_weapon_stat(name))
+                let local = (local_weapon && is_local_weapon_mod(name, compiled))
                     || (local_armour && is_local_armour_stat(name));
                 if !local && !skip_off_hand_local(compiled) {
                     global_mods.push(*compiled);
@@ -1550,7 +1559,7 @@ pub fn resolve_equipment_for_set(
         {
             for compiled in mods_in(ir, base.implicit_mod_offset, base.implicit_mod_len) {
                 let name = stat_name(ir, compiled);
-                let local = (local_weapon && is_local_weapon_stat(name))
+                let local = (local_weapon && is_local_weapon_mod(name, compiled))
                     || (local_armour && is_local_armour_stat(name));
                 if !local && !skip_off_hand_local(compiled) {
                     global_mods.push(*compiled);
@@ -1558,8 +1567,10 @@ pub fn resolve_equipment_for_set(
             }
         }
 
-        // Unique mods.
+        // Callers that materialize a unique's modifiers already routed them above.
         if item.is_unique
+            && item.local_mods.is_empty()
+            && item.global_mods.is_empty()
             && let Some(unique) = find_unique(ir, &item.unique_name)
         {
             for compiled in mods_in(ir, unique.mod_offset, unique.mod_len) {

@@ -197,11 +197,11 @@ fn gate5_export_pob_cli_produces_valid_share_code() {
 
 #[test]
 fn gate5_combat_frenzy_not_exported_with_elemental_focus() {
-    use pob_calc::input::{ActiveSkillInput, CalcBuildInput, SupportGemInput};
     use pob_calc::HighwayAttributePool;
+    use pob_calc::input::{ActiveSkillInput, CalcBuildInput, SupportGemInput};
     use pob_cli::export::export_candidate_to_pob;
-    use pob_ir::loader::deserialize_ir;
     use pob_ir::DisconnectedAllocations;
+    use pob_ir::loader::deserialize_ir;
     use pob_opt::types::{
         CandidateBuild, DefenseAxis, NicheKey, OffenseAxis, ProgressionStage, SuffixPoolTax,
     };

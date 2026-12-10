@@ -2,6 +2,7 @@
 //! Producer -> Consumer cadence analysis, Waystone clear proxy, and
 //! the modular Day-0 1.0.0 Shadow mechanics overlay.
 
+use pob_calc::pipeline::{IgniteApplication, ManaRemnants};
 use serde::{Deserialize, Serialize};
 
 /// Combat resources produced and consumed across a skill rotation.
@@ -268,6 +269,12 @@ pub struct SimBuildProfile {
     pub auxiliary_skills: Vec<SkillActionSpec>,
     pub max_mana: f64,
     pub mana_regen_per_s: f64,
+    /// Ignite inflicted by the main skill.
+    #[serde(default)]
+    pub ignite: IgniteApplication,
+    /// Recovery earned by critically hitting a target with an elemental ailment.
+    #[serde(default)]
+    pub mana_remnants: Option<ManaRemnants>,
     pub movement_speed_inc: f64,
     pub aoe_radius_mult: f64,
     pub chains_or_pierces: u32,
@@ -296,6 +303,8 @@ impl Default for SimBuildProfile {
             auxiliary_skills: Vec::new(),
             max_mana: 400.0,
             mana_regen_per_s: 30.0,
+            ignite: IgniteApplication::default(),
+            mana_remnants: None,
             movement_speed_inc: 25.0,
             aoe_radius_mult: 1.0,
             chains_or_pierces: 0,
@@ -426,6 +435,10 @@ pub struct SimReport {
     pub hit_damage_total: f64,
     pub poison_damage_total: f64,
     pub bleed_damage_total: f64,
+    #[serde(default)]
+    pub ignite_damage_total: f64,
+    #[serde(default)]
+    pub mana_remnants_collected: u32,
     pub impale_damage_total: f64,
     pub overlay_bonus_damage_total: f64,
     pub casts_attempted: u32,

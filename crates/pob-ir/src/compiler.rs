@@ -35,6 +35,8 @@ pub struct CompileOptions {
     pub luajit: String,
     /// Explicit path to `extract_ir.lua`.
     pub lua_script: Option<PathBuf>,
+    /// Reject any spawnable rare affix without complete canonical text.
+    pub strict_affixes: bool,
 }
 
 impl Default for CompileOptions {
@@ -48,6 +50,7 @@ impl Default for CompileOptions {
             skip_lua: false,
             luajit: String::from("luajit"),
             lua_script: None,
+            strict_affixes: false,
         }
     }
 }
@@ -128,11 +131,6 @@ pub fn run(options: &CompileOptions) -> Result<CompileReport> {
         .with_context(|| format!("could not parse raw IR {}", raw_path.display()))?;
     let (ir, stats) = GameIr::compile_with_stats(&raw);
 
-    let stat_ids_source = render_stat_ids(&ir.stat_names)?;
-    write_file(&options.out_stat_ids, stat_ids_source.as_bytes())?;
-    save_ir(&ir, &options.out_ir)
-        .with_context(|| format!("could not write IR {}", options.out_ir.display()))?;
-
     let report = UnparsedReport {
         pob_version: &ir.pob_version,
         summary: stats,
@@ -141,6 +139,31 @@ pub fn run(options: &CompileOptions) -> Result<CompileReport> {
     let report_json =
         serde_json::to_vec_pretty(&report).context("could not serialize unparsed report")?;
     write_file(&options.out_unparsed, &report_json)?;
+
+    if options.strict_affixes {
+        let missing: Vec<_> = ir
+            .affixes
+            .iter()
+            .filter(|affix| {
+                matches!(affix.affix_type.as_str(), "Prefix" | "Suffix")
+                    && affix.canonical_lines.is_empty()
+                    && ir.bases.iter().any(|base| affix.can_spawn_on(base))
+            })
+            .collect();
+        if let Some(first) = missing.first() {
+            bail!(
+                "{} spawnable rare affixes lack complete canonical text (first: {}); see {}",
+                missing.len(),
+                first.id,
+                options.out_unparsed.display()
+            );
+        }
+    }
+
+    let stat_ids_source = render_stat_ids(&ir.stat_names)?;
+    write_file(&options.out_stat_ids, stat_ids_source.as_bytes())?;
+    save_ir(&ir, &options.out_ir)
+        .with_context(|| format!("could not write IR {}", options.out_ir.display()))?;
 
     let compile_ms = elapsed_ms(compile_started);
     let total_ms = elapsed_ms(total_started);

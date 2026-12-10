@@ -298,6 +298,8 @@ pub enum Tag {
         /// Interned original tag type name.
         kind_id: u32,
     },
+    /// Explicitly global item modifier; never folded into the item's base stats.
+    Global,
 }
 
 #[cfg(test)]

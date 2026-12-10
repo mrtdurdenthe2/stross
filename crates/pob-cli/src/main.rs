@@ -329,8 +329,9 @@ fn optimize_filtered(
         {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, &rendered)
-            .with_context(|| format!("failed to write optimization output to {}", path.display()))?;
+        std::fs::write(path, &rendered).with_context(|| {
+            format!("failed to write optimization output to {}", path.display())
+        })?;
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
@@ -623,8 +624,7 @@ fn export_pob(
             .feasible
             .cmp(&a.eval.feasible)
             .then_with(|| {
-                b.eval
-                    .pareto_objectives[0]
+                b.eval.pareto_objectives[0]
                     .partial_cmp(&a.eval.pareto_objectives[0])
                     .unwrap_or(std::cmp::Ordering::Equal)
             })

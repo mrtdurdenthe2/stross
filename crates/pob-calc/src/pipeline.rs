@@ -259,6 +259,10 @@ pub struct CalcSnapshot {
     pub ctx: EvalContext,
     /// Enemy configuration.
     pub enemy: EnemyConfig,
+    /// Base ailment threshold for the configured enemy level.
+    pub enemy_ailment_threshold: f64,
+    /// Mana remnant pickup from an enabled auxiliary skill.
+    pub mana_remnants: Option<ManaRemnants>,
     /// Weapon sets.
     pub weapons: [WeaponSetResolution; 2],
     /// Gear defences.
@@ -307,6 +311,22 @@ pub struct CalcSnapshot {
     pub multiplier_stat_links: Vec<(u16, u32)>,
     /// Violations that do not depend on the final stats.
     pub static_legality: LegalityReport,
+}
+
+/// Mana pickup and cooldown of a remnant producer that requires an afflicted target.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ManaRemnants {
+    pub mana: f64,
+    pub cooldown_s: f64,
+}
+
+/// Ignite application parameters for simulation.
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+pub struct IgniteApplication {
+    pub chance: f64,
+    pub duration_s: f64,
+    pub active_dps: f64,
+    pub sheet_dps: f64,
 }
 
 /// Final calculator output.
@@ -407,6 +427,9 @@ pub struct CalcOutput {
     pub impale_dps: f64,
     /// Ignite DPS (not yet modelled).
     pub ignite_dps: f64,
+    /// Chance, duration, and damage of an ignite on the configured enemy.
+    #[serde(default)]
+    pub ignite: IgniteApplication,
     /// Pre-mitigation average hit damage at the current critical weighting.
     ///
     /// This is the value temporal simulators need to re-roll critical strikes
@@ -572,10 +595,8 @@ impl CalcEngine {
                 .flat_map(|s| s.tags.iter().map(|t| t.to_ascii_lowercase()))
                 .collect();
             let has_support_tag = |name: &str| support_tags.iter().any(|t| t == name);
-            let is_totem = skill_meta
-                .keyword_flags
-                .contains(KeywordFlags::Totem)
-                || has_support_tag("totem");
+            let is_totem =
+                skill_meta.keyword_flags.contains(KeywordFlags::Totem) || has_support_tag("totem");
             let is_trap = skill_meta.is_trap || has_support_tag("trap");
             let is_mine = skill_meta.is_mine || has_support_tag("mine");
             let set_cond = |conditions: &mut ConditionTable, name: &str| {
@@ -639,6 +660,21 @@ impl CalcEngine {
                 conditions.set_name(ir, "Condition:FullLife", true);
             }
         }
+        // PoB2 CalcPerform marks every equipped, enabled flask as in use while
+        // it processes flask effects, which drives `during any Flask Effect`
+        // modifiers (and the per-kind conditions).
+        for flask in input.flasks.iter().filter(|flask| flask.active) {
+            for name in [
+                "UsingFlask",
+                match flask.kind {
+                    FlaskKind::Life => "UsingLifeFlask",
+                    FlaskKind::Mana => "UsingManaFlask",
+                },
+            ] {
+                conditions.set_name(ir, name, true);
+                conditions.set_name(ir, &format!("Condition:{name}"), true);
+            }
+        }
         for condition in &input.earned_conditions.conditions {
             conditions.set_name(ir, condition, true);
             if let Some(stripped) = condition.strip_prefix("Condition:") {
@@ -671,6 +707,11 @@ impl CalcEngine {
         );
         if let Some(stacks) = input.earned_conditions.wind_dancer_stacks {
             multipliers.set_name(ir, "WindDancerStacks", f64::from(stacks));
+        }
+        // `cfg.skillStats` fallback used by `StatThreshold` tags (e.g. Mana
+        // Tempest's Empowered gate checks `ManaCost >= 1`).
+        if skill_meta.mana_cost > 0.0 {
+            multipliers.set_stat(StatId::ManaCost as u16, skill_meta.mana_cost);
         }
 
         let mut db = ModDb::new();
@@ -829,7 +870,7 @@ impl CalcEngine {
                 db.arrays.raw_more(stat) / parent
             }
         });
-        let (auxiliary_spirit_reserved, enemy_debuffs) = add_auxiliary_skills(
+        let (auxiliary_spirit_reserved, enemy_debuffs, mana_remnants) = add_auxiliary_skills(
             ir,
             &db_before_skills,
             &mut db,
@@ -859,6 +900,100 @@ impl CalcEngine {
             mult_ids,
             &multiplier_stat_links,
         );
+
+        // PoB defaults multistage skills to one stage in calc mode
+        // (`CalcActiveSkill.lua`: `skillStageCountCalcs or skillStageCount or 1`,
+        // clamped by `Multiplier:<Name>MaxStages`). The `<Name>Stage`
+        // multiplier is config/runtime state rather than an IR stat, so set
+        // the synced multiplier directly when a present skill reports
+        // max stages but no stage count was configured. The stage variable
+        // name is derived from the actual `MaxStages` stat name (case in
+        // skill display names does not match the stat spelling).
+        for skill_input in std::iter::once(&input.main_skill).chain(&input.auxiliary_skills) {
+            let Some(skill_ir) = find_skill(ir, &skill_input.skill_id) else {
+                continue;
+            };
+            let compact: String = skill_ir
+                .name
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            let Some((max_stat_name, stage_var)) =
+                pob_ir::stat_ids::STAT_NAMES.iter().find_map(|name| {
+                    let rest = name.strip_prefix("Multiplier:")?;
+                    let stem = rest.strip_suffix("MaxStages")?;
+                    stem.eq_ignore_ascii_case(&compact)
+                        .then(|| (*name, format!("{stem}Stage")))
+                })
+            else {
+                continue;
+            };
+            let Some(max_stat) = StatId::from_name(max_stat_name) else {
+                continue;
+            };
+            if db.arrays.base(max_stat) <= 0.0 {
+                continue;
+            }
+            if let Some(var_id) = tag_string_id(ir, &stage_var)
+                && multipliers.get(var_id) == 0.0
+            {
+                multipliers.set(var_id, 1.0);
+            }
+        }
+
+        apply_arcane_surge_buff(ir, &mut db, ctx, &mut conditions);
+
+        // Mirror `CalcOffence.lua`'s seal handling: a DamageSeal support
+        // (Unleash) synthesizes a `DPS` MORE modifier from seal timing —
+        // full-seal value when waiting for max seals, otherwise scaled by
+        // the ratio of seal gain rate to (cast speed x 1.1).
+        if db.arrays.flag(StatId::DamageSeal) {
+            let seal_max = db.arrays.base(StatId::SealCount);
+            let no_repeat =
+                tag_string_id(ir, "NoRepeatBonuses").is_some_and(|id| conditions.get(id));
+            if seal_max > 0.0 && !no_repeat && skill.cast_time > 0.0 {
+                let use_max =
+                    tag_string_id(ir, "UseMaxUnleash").is_some_and(|id| conditions.get(id));
+                let penalty_mod = (1.0 + db.arrays.inc(StatId::SealRepeatPenalty) / 100.0)
+                    * combined_more(&db.arrays, &[StatId::SealRepeatPenalty]);
+                let dps_more_value = if use_max {
+                    seal_max * penalty_mod * 100.0
+                } else {
+                    let freq_mod = (1.0 + db.arrays.inc(StatId::SealGainFrequency) / 100.0)
+                        * combined_more(&db.arrays, &[StatId::SealGainFrequency]);
+                    let seal_cooldown = skill.cast_time * db.arrays.base(StatId::SealGainFrequency)
+                        / freq_mod
+                        / 100.0;
+                    let speed_mod = (1.0 + db.arrays.inc(StatId::Speed) / 100.0)
+                        * combined_more(&db.arrays, &[StatId::Speed]);
+                    let total_cast_speed = (1.0 / skill.cast_time) * speed_mod;
+                    if seal_cooldown > 0.0 && total_cast_speed > 0.0 {
+                        lua_round_dec(
+                            1.0 / seal_cooldown / (total_cast_speed * 1.1) * penalty_mod * 100.0,
+                            2,
+                        )
+                    } else {
+                        0.0
+                    }
+                };
+                if dps_more_value != 0.0 {
+                    db.add_mod(
+                        ir,
+                        CompiledMod {
+                            stat: StatId::DPS.as_u16(),
+                            mod_type: ModType::More,
+                            value: dps_more_value as f32,
+                            flags: 0,
+                            keyword_flags: 0,
+                            tag_offset: 0,
+                            tag_len: 0,
+                        },
+                        ctx,
+                        &mut conditions,
+                    );
+                }
+            }
+        }
 
         let mut crit_conditions = conditions.clone();
         crit_conditions.set_name(ir, "CriticalStrike", true);
@@ -916,8 +1051,29 @@ impl CalcEngine {
             .map(|flask| flask.charges_per_s.max(0.0))
             .sum();
 
-        let conversion = build_conversion(ir, &db.arrays);
-        let gain = build_gain(ir, &db.arrays);
+        // Conversion/gain tables are built from dense base sums, but
+        // threshold/multiplier-gated gain mods (e.g. Mana Tempest's Empowered
+        // `DamageGainAsLightning`) live in the dynamic buffer and only
+        // resolve against the synced multipliers. Fold their evaluated bases
+        // in so the snapshot tables match PoB's `skillModList` sums.
+        let mut gain_arrays = db.arrays.clone();
+        for dynamic_mod in &db.dynamic {
+            if dynamic_mod.mod_type != ModType::Base {
+                continue;
+            }
+            let stat = StatId::from_u16(dynamic_mod.stat);
+            let name = stat.as_str();
+            if !(name.contains("GainAs") || name.contains("ConvertTo") || name.contains("DamageAs"))
+            {
+                continue;
+            }
+            if let Some(value) = dynamic_mod.evaluate(&db.arrays, &multipliers) {
+                gain_arrays.add_base(stat, value);
+            }
+        }
+
+        let conversion = build_conversion(ir, &gain_arrays);
+        let gain = build_gain(ir, &gain_arrays);
         let mut resolved_skill = skill;
         resolved_skill.conversion = conversion;
         resolved_skill.gain = gain;
@@ -980,12 +1136,7 @@ impl CalcEngine {
         }
         // Level requirement applies to the socketed gem level, not the
         // gear/tree-boosted effective level.
-        validate_skills(
-            level,
-            skill_meta.req_level,
-            &supports,
-            &mut static_legality,
-        );
+        validate_skills(level, skill_meta.req_level, &supports, &mut static_legality);
 
         CalcSnapshot {
             dense: DenseSnapshot {
@@ -999,6 +1150,13 @@ impl CalcEngine {
             enemy_conditions,
             ctx,
             enemy: input.enemy_config,
+            mana_remnants,
+            enemy_ailment_threshold: ir
+                .ailment_thresholds
+                .get(input.enemy_config.enemy_level.saturating_sub(1) as usize)
+                .or_else(|| ir.ailment_thresholds.last())
+                .copied()
+                .unwrap_or(f64::INFINITY),
             weapons: weapon_sets,
             gear: equipment.defences,
             skill: resolved_skill,
@@ -1856,6 +2014,17 @@ fn apply_scaled_enemy_curse_mod(
             debuffs.res_delta[DamageType::Lightning.index()] += val;
         }
         (StatId::IgnoreArmour, ModType::Base) => debuffs.ignore_armour += val,
+        // Exposure mods carry the magnitude as a positive base value; in PoB
+        // they subtract from the corresponding enemy resistance.
+        (StatId::FireExposure, ModType::Base) => {
+            debuffs.res_delta[DamageType::Fire.index()] -= val;
+        }
+        (StatId::ColdExposure, ModType::Base) => {
+            debuffs.res_delta[DamageType::Cold.index()] -= val;
+        }
+        (StatId::LightningExposure, ModType::Base) => {
+            debuffs.res_delta[DamageType::Lightning.index()] -= val;
+        }
         (StatId::SelfCritMultiplier, ModType::Base) => debuffs.self_crit_mult_base += val,
         (StatId::SelfCritMultiplier, ModType::Inc) => debuffs.self_crit_mult_inc += val,
         (StatId::DamageTaken, ModType::Inc) => {
@@ -1923,11 +2092,12 @@ fn add_auxiliary_skills(
     main_ctx: EvalContext,
     conditions: &mut ConditionTable,
     enemy_conditions: &ConditionTable,
-) -> (f64, EnemyDebuffs) {
+) -> (f64, EnemyDebuffs, Option<ManaRemnants>) {
     let mut total_spirit_reserved = 0.0_f64;
     let mut debuffs = EnemyDebuffs::default();
+    let mut mana_remnants: Option<ManaRemnants> = None;
     if input.auxiliary_skills.is_empty() {
-        return (total_spirit_reserved, debuffs);
+        return (total_spirit_reserved, debuffs, mana_remnants);
     }
 
     let buff_id = tag_string_id(ir, "Buff").unwrap_or(u32::MAX);
@@ -2164,14 +2334,28 @@ fn add_auxiliary_skills(
             }
         }
 
+        let cooldown_ms = aux_db
+            .arrays
+            .base(StatId::ManaRemnantsSpawnRemnantOnCritVsElementalAilmentEnemyEveryXMs);
+        if cooldown_ms > 0.0 {
+            let remnant_effect = (1.0 + aux_db.arrays.inc(StatId::RemnantEffect) / 100.0)
+                * combined_more(&aux_db.arrays, &[StatId::RemnantEffect]);
+            let mana = (aux_db.arrays.base(StatId::ManaGainPerRemnant) * remnant_effect).floor();
+            if mana > 0.0 && mana_remnants.is_none_or(|current| mana > current.mana) {
+                mana_remnants = Some(ManaRemnants {
+                    mana,
+                    cooldown_s: cooldown_ms / 1000.0,
+                });
+            }
+        }
+
         let is_aura = aux_ctx.skill_types.contains(SKILL_TYPE_AURA);
         let is_mark = aux_ctx.skill_types.contains(SKILL_TYPE_MARK);
         let has_player_buff = global_mods_buffer
             .iter()
             .any(|&(_, eid)| eid == buff_id || eid == aura_id);
-        let has_curse = global_mods_buffer
-            .iter()
-            .any(|&(_, eid)| eid == curse_id || eid == debuff_id);
+        let has_curse_effect = global_mods_buffer.iter().any(|&(_, eid)| eid == curse_id);
+        let has_debuff_effect = global_mods_buffer.iter().any(|&(_, eid)| eid == debuff_id);
 
         if has_player_buff {
             let short_name = skill.name.replace(' ', "");
@@ -2212,7 +2396,9 @@ fn add_auxiliary_skills(
             (1.0 + inc / 100.0) * more
         };
 
-        let curse_allowed = if has_curse {
+        // Curses and marks are limit-bound; exposure-style debuffs are not
+        // curses in PoB and must not consume the curse slot.
+        let curse_effect_allowed = if has_curse_effect {
             if is_mark {
                 if marks_applied < mark_limit {
                     marks_applied += 1;
@@ -2229,19 +2415,40 @@ fn add_auxiliary_skills(
         } else {
             false
         };
+        let curse_allowed = curse_effect_allowed || has_debuff_effect;
 
         let curse_scale = if curse_allowed {
             let mut inc = aux_db.arrays.inc(StatId::CurseEffect);
             if is_aura {
                 inc += aux_db.arrays.inc(StatId::AuraEffect);
             }
-            let mut more = lua_round_dec(aux_db.arrays.raw_more(StatId::CurseEffect), 2);
+            // PoB also folds the generic `Magnitude` modifier into curse
+            // scaling (`CalcPerform.lua`: `More(CurseEffect) * mod(Magnitude)`).
+            let magnitude_mod = (1.0 + aux_db.arrays.inc(StatId::Magnitude) / 100.0)
+                * lua_round_dec(aux_db.arrays.raw_more(StatId::Magnitude), 2);
+            let mut more =
+                lua_round_dec(aux_db.arrays.raw_more(StatId::CurseEffect), 2) * magnitude_mod;
             if !is_mark && input.enemy_config.enemy_is_unique {
                 more *= 0.5;
             }
             (1.0 + inc / 100.0) * more
         } else {
             0.0
+        };
+
+        // Debuffs (exposure, etc.) scale by DebuffEffect x Magnitude in PoB,
+        // with no curse limit and no unique-enemy curse halving.
+        let debuff_scale = {
+            let mod_of = |name: &str| -> f64 {
+                StatId::from_name(name).map_or(1.0, |stat| {
+                    (1.0 + aux_db.arrays.inc(stat) / 100.0)
+                        * lua_round_dec(aux_db.arrays.raw_more(stat), 2)
+                })
+            };
+            let compact_name: String = skill.name.chars().filter(|c| !c.is_whitespace()).collect();
+            mod_of("DebuffEffect")
+                * mod_of("Magnitude")
+                * mod_of(&format!("{compact_name}Magnitude"))
         };
 
         let player_ids = [buff_id, aura_id, u32::MAX, u32::MAX];
@@ -2259,19 +2466,120 @@ fn add_auxiliary_skills(
                     Some(enemy_conditions),
                     player_ids,
                 );
-            } else if (effect_id == curse_id || effect_id == debuff_id) && curse_allowed {
+            } else if (effect_id == curse_id && curse_effect_allowed)
+                || (effect_id == debuff_id && has_debuff_effect)
+            {
                 let applier = ModApplier::new(main_ctx, conditions)
                     .with_enemy_conditions(enemy_conditions)
                     .with_global_effect_ids([curse_id, debuff_id, u32::MAX, u32::MAX]);
                 if let ModDisposition::Apply(m) = applier.classify(ir, compiled) {
-                    let scaled_val = scale_buff_value(f64::from(m.value), curse_scale, true);
+                    let scale = if effect_id == debuff_id {
+                        debuff_scale
+                    } else {
+                        curse_scale
+                    };
+                    let scaled_val = scale_buff_value(f64::from(m.value), scale, true);
                     apply_scaled_enemy_curse_mod(&mut debuffs, m.stat_id(), m.mod_type, scaled_val);
                 }
             }
         }
     }
 
-    (total_spirit_reserved, debuffs)
+    (total_spirit_reserved, debuffs, mana_remnants)
+}
+
+/// Mirror `CalcDefence.lua`'s Arcane Surge handling: when the character has
+/// Arcane Surge (tree/item flag or an earned condition), PoB synthesizes the
+/// buff itself — cast speed, regeneration and optional spell damage MORE —
+/// scaled by Arcane Surge effect.
+fn apply_arcane_surge_buff(
+    ir: &GameIr,
+    db: &mut ModDb,
+    ctx: EvalContext,
+    conditions: &mut ConditionTable,
+) {
+    let has_arcane_surge = db.arrays.flag(StatId::ConditionArcaneSurge)
+        || [
+            "ArcaneSurge",
+            "Condition:ArcaneSurge",
+            "AffectedByArcaneSurge",
+        ]
+        .iter()
+        .any(|name| tag_string_id(ir, name).is_some_and(|id| conditions.get(id)));
+    if !has_arcane_surge {
+        return;
+    }
+    conditions.set_name(ir, "AffectedByArcaneSurge", true);
+    let effect = 1.0
+        + (db.arrays.inc(StatId::ArcaneSurgeEffect) + db.arrays.inc(StatId::BuffEffectOnSelf))
+            / 100.0;
+    let max_or = |arrays: &ModDbArrays, name: &str, default: f64| -> f64 {
+        StatId::from_name(name)
+            .and_then(|s| arrays.max(s))
+            .unwrap_or(default)
+    };
+    let regen_more = max_or(&db.arrays, "ArcaneSurgeManaRegen", 20.0) * effect;
+    let cast_speed_inc = max_or(&db.arrays, "ArcaneSurgeCastSpeed", 15.0) * effect;
+    let surge_damage = max_or(&db.arrays, "ArcaneSurgeDamage", 0.0) * effect;
+    let life_regen_variant = db.arrays.flag(StatId::ArcaneSurgeLifeRegen);
+    let add = |db: &mut ModDb,
+               conditions: &mut ConditionTable,
+               stat: StatId,
+               mod_type: ModType,
+               value: f64,
+               flags: ModFlags| {
+        db.add_mod(
+            ir,
+            CompiledMod {
+                stat: stat.as_u16(),
+                mod_type,
+                value: value as f32,
+                flags: flags.bits(),
+                keyword_flags: 0,
+                tag_offset: 0,
+                tag_len: 0,
+            },
+            ctx,
+            conditions,
+        );
+    };
+    if life_regen_variant {
+        add(
+            db,
+            conditions,
+            StatId::LifeRegen,
+            ModType::More,
+            regen_more,
+            ModFlags::empty(),
+        );
+    } else {
+        add(
+            db,
+            conditions,
+            StatId::ManaRegen,
+            ModType::More,
+            regen_more,
+            ModFlags::empty(),
+        );
+    }
+    add(
+        db,
+        conditions,
+        StatId::Speed,
+        ModType::Inc,
+        cast_speed_inc,
+        ModFlags::Cast,
+    );
+    if surge_damage != 0.0 {
+        add(
+            db,
+            conditions,
+            StatId::Damage,
+            ModType::More,
+            surge_damage,
+            ModFlags::Spell,
+        );
+    }
 }
 
 fn find_skill<'a>(ir: &'a GameIr, id: &str) -> Option<&'a SkillIr> {
@@ -2662,10 +2970,15 @@ fn build_context(skill: &SkillSnapshot, weapons: &WeaponSetResolution, set: u8) 
         if weapons.main_hand.flags.contains(ModFlags::Bow) {
             keywords |= KeywordFlags::Bow;
         }
-    }
-    if skill.is_spell {
-        flags |= ModFlags::Spell;
-        keywords |= KeywordFlags::Spell;
+    } else {
+        // PoB grants `ModFlag.Cast` to every non-attack skill
+        // (`CalcActiveSkill.lua` skillModFlags construction); without it all
+        // cast-speed (`Speed` with Cast flag) modifiers are dropped.
+        flags |= ModFlags::Cast;
+        if skill.is_spell {
+            flags |= ModFlags::Spell;
+            keywords |= KeywordFlags::Spell;
+        }
     }
     if skill.is_melee {
         flags |= ModFlags::Melee | ModFlags::MeleeHit;
@@ -3102,7 +3415,13 @@ fn apply_defence_conversions(arrays: &ModDbArrays, bases: [f64; 6]) -> [f64; 6] 
             }
             let rate = conv_row[target] + gains[source][target];
             if rate > 0.0 {
-                result[target] += src_base * rate / 100.0;
+                let converted = src_base * rate / 100.0;
+                // PoB rounds gains from resource pools before applying the
+                // target defence's increases; equipment defence stays fractional.
+                result[target] += match source {
+                    3 | 4 => lua_round_f64(converted),
+                    _ => converted,
+                };
             }
         }
         if total_conv > 0.0 {
@@ -3375,27 +3694,17 @@ fn resistance(arrays: &ModDbArrays, resist: StatId, max_resist: StatId, element:
 /// (`ArmourIncreasedByUncappedFireRes`, `EvasionRatingIncreasedByOvercappedColdRes`,
 /// ...): returns extra INC for [Armour, Evasion, EnergyShield, Ward].
 fn resist_scaled_defence_inc(arrays: &ModDbArrays) -> [f64; 4] {
-    let (fire_total, fire_over) = resist_total_overcap(
-        arrays,
-        StatId::FireResist,
-        StatId::FireResistMax,
-        true,
-    );
-    let (cold_total, cold_over) = resist_total_overcap(
-        arrays,
-        StatId::ColdResist,
-        StatId::ColdResistMax,
-        true,
-    );
+    let (fire_total, fire_over) =
+        resist_total_overcap(arrays, StatId::FireResist, StatId::FireResistMax, true);
+    let (cold_total, cold_over) =
+        resist_total_overcap(arrays, StatId::ColdResist, StatId::ColdResistMax, true);
     let (lightning_total, lightning_over) = resist_total_overcap(
         arrays,
         StatId::LightningResist,
         StatId::LightningResistMax,
         true,
     );
-    let flag = |name: &str| {
-        StatId::from_name(name).is_some_and(|s| arrays.flag(s))
-    };
+    let flag = |name: &str| StatId::from_name(name).is_some_and(|s| arrays.flag(s));
     let mut extra = [0.0_f64; 4];
     if flag("ArmourIncreasedByUncappedFireRes") {
         extra[0] += fire_total;
@@ -3470,17 +3779,21 @@ fn evaluate_defences_per_slot(
         arrays.raw_more(StatId::Ward) * def_more,
     ];
 
-    let mut totals = [
+    let global_defences = [
         global_conv[0] * (1.0 + g_inc[0] / 100.0) * lua_round_dec(g_more[0], 2),
         global_conv[1] * (1.0 + g_inc[1] / 100.0) * lua_round_dec(g_more[1], 2),
         global_conv[2] * (1.0 + g_inc[2] / 100.0) * lua_round_dec(g_more[2], 2)
             + arrays.base(StatId::EnergyShieldTotal),
         global_conv[5] * (1.0 + g_inc[3] / 100.0) * lua_round_dec(g_more[3], 2),
     ];
+    let mut totals = [0.0; 4];
     let mut extra_life = 0.0_f64;
     let mut extra_mana = 0.0_f64;
 
-    for (slot_idx, slot) in snapshot.gear.slots.iter().enumerate() {
+    // PoB accumulates Helmet, Gloves, Boots, Body Armour, then offhand
+    // before adding global defences. Preserve that order at half-point ties.
+    for slot_idx in [0, 2, 3, 1, 4] {
+        let slot = &snapshot.gear.slots[slot_idx];
         if slot.armour == 0.0
             && slot.evasion == 0.0
             && slot.energy_shield == 0.0
@@ -3511,6 +3824,9 @@ fn evaluate_defences_per_slot(
             let more = lua_round_dec(g_more[def_idx] * arrays.slot_more[slot_idx][def_idx], 2);
             totals[def_idx] += base * (1.0 + inc / 100.0) * more;
         }
+    }
+    for (total, global) in totals.iter_mut().zip(global_defences) {
+        *total += global;
     }
 
     let armour = arrays
@@ -3670,7 +3986,10 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
     // PoB2 applies support mana multipliers to the base cost first, floors it,
     // applies increased/more mana cost modifiers with per-step rounding, then
     // divides by cost efficiency and rounds to integer (`CalcOffence.lua:2311-2339`).
-    let mana_base = (snapshot.skill.mana_cost * snapshot.support_mana_multiplier).floor();
+    let mana_base = ((snapshot.skill.mana_cost + arrays.base(StatId::ManaCostBase))
+        * snapshot.support_mana_multiplier
+        + arrays.base(StatId::ManaCostNoMult))
+    .floor();
     let mana_inc = arrays.inc(StatId::ManaCost) + arrays.inc(StatId::Cost);
     let mana_type_more = lua_round_dec(arrays.raw_more(StatId::ManaCost), 2);
     let generic_cost_more = lua_round_dec(arrays.raw_more(StatId::Cost), 2);
@@ -3808,24 +4127,36 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
 
     let (speed, hit_speed, effective_cooldown) =
         compute_speed_and_hit_speed(snapshot, arrays, weapon_set);
-    let total_dps = average_damage * hit_speed;
+    // PoB scales total DPS by the `DPS` INC/MORE product (`DpsMultiplier`,
+    // e.g. Unleash's seals) in addition to average damage and hit speed.
+    let dps_multiplier =
+        (1.0 + arrays.inc(StatId::DPS) / 100.0) * combined_more(arrays, &[StatId::DPS]);
+    let total_dps = average_damage * hit_speed * dps_multiplier;
     let ailment_speed = match effective_cooldown {
         Some(cd) if cd > 0.0 && hit_speed > 0.0 => (1.0 / cd).min(hit_speed),
         _ => hit_speed,
     };
-    let (poison_dps, bleed_dps, impale_dps) = compute_ailments(
+    let (poison_dps, bleed_dps) = compute_ailments(
         snapshot,
         arrays,
         &stored_hit_min,
         &stored_hit_max,
         &stored_crit_min,
         &stored_crit_max,
-        &stored_hit_avg,
         crit.chance,
         chance_to_hit,
         ailment_speed,
     );
-    let ignite_dps = 0.0_f64;
+    let ignite = compute_ignite(
+        snapshot,
+        arrays,
+        (&stored_hit_min, &stored_hit_max),
+        (&stored_crit_min, &stored_crit_max),
+        crit_fraction,
+        chance_to_hit / 100.0 * hit_speed * dps_multiplier,
+        chance_to_hit / 100.0 * ailment_speed * dps_multiplier,
+    );
+    let ignite_dps = ignite.sheet_dps;
     // PoB2's culling strike threshold against a unique enemy is 5%.
     let cull_multiplier = if snapshot.skill.can_cull || arrays.flag(StatId::CanCull) {
         100.0 / 95.0
@@ -3838,8 +4169,8 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
     } else {
         total_dps + total_dot
     };
-    let combined_dps = (displayed_dps + impale_dps) * cull_multiplier;
-    let full_dps = (total_dps + total_dot + impale_dps) * cull_multiplier;
+    let combined_dps = displayed_dps * cull_multiplier;
+    let full_dps = (total_dps + total_dot) * cull_multiplier;
 
     // Maximum hits and EHP (both PoB2-exact discrete and smooth continuous).
     let pools = HitPools {
@@ -4021,7 +4352,6 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
     let phys_non_crit_hit = stored_hit_avg[DamageType::Physical.index()];
     let poison_chance_pct = poison_chance(arrays);
     let bleed_chance_pct = arrays.base(StatId::BleedChance).clamp(0.0, 100.0);
-    let impale_chance_pct = arrays.base(StatId::ImpaleChance).clamp(0.0, 100.0);
     let ailment_magnitude_mult = (1.0 + arrays.inc(StatId::AilmentMagnitude) / 100.0)
         * lua_round_dec(arrays.raw_more(StatId::AilmentMagnitude), 2);
     let duration_mult = (1.0 + arrays.inc(StatId::Duration) / 100.0)
@@ -4043,8 +4373,7 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
         && (lightning_hit > 0.0 || arrays.base(StatId::ElectrocuteBuildup) > 0.0);
     let pin_buildup = arrays.base(StatId::AggravateBleedingOnPinChance)
         + StatId::from_name("PinChance").map_or(0.0, |s| arrays.base(s));
-    let can_inflict_pin =
-        !cannot_pin && phys_non_crit_hit > 0.0 && pin_buildup > 0.0;
+    let can_inflict_pin = !cannot_pin && phys_non_crit_hit > 0.0 && pin_buildup > 0.0;
     let power_charges = arrays.override_value(StatId::PowerCharges).unwrap_or(0.0);
     let frenzy_charges = arrays.override_value(StatId::FrenzyCharges).unwrap_or(0.0);
     let endurance_charges = arrays
@@ -4053,15 +4382,15 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
     // Flask-charge economy (Concoction throws): per-cast charge cost comes
     // from the skill stat set (`flask_throw_base_charges_used`, supports may
     // add to it); generation scales with increased charges gained mods.
-    let flask_charge_cost_per_cast: f64 = StatId::from_name("flask_throw_base_charges_used")
-        .map_or(0.0, |s| arrays.base(s).max(0.0));
+    let flask_charge_cost_per_cast: f64 =
+        StatId::from_name("flask_throw_base_charges_used").map_or(0.0, |s| arrays.base(s).max(0.0));
     // PoB2 `CalcPerform`: flat generation is BASE charges/sec
     // (`FlaskChargesGenerated` + `ManaFlaskChargesGenerated`), scaled by
     // the "% increased Flask Charges gained" inc/more modifiers.
-    let flask_gain_inc = arrays.inc(StatId::FlaskChargesGained)
-        + arrays.inc(StatId::ManaFlaskChargesGained);
-    let flask_generated_base = arrays.base(StatId::FlaskChargesGenerated)
-        + arrays.base(StatId::ManaFlaskChargesGenerated);
+    let flask_gain_inc =
+        arrays.inc(StatId::FlaskChargesGained) + arrays.inc(StatId::ManaFlaskChargesGained);
+    let flask_generated_base =
+        arrays.base(StatId::FlaskChargesGenerated) + arrays.base(StatId::ManaFlaskChargesGenerated);
     let flask_charges_per_s = (snapshot.flask_charges_per_s_base + flask_generated_base)
         * (1.0 + flask_gain_inc / 100.0)
         * lua_round_dec(
@@ -4072,8 +4401,7 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
         .max(0.0);
     let mana_flask_max_charges = snapshot.mana_flask_max_charges
         * (1.0
-            + StatId::from_name("ManaFlaskMaxChargesPercent")
-                .map_or(0.0, |s| arrays.inc(s))
+            + StatId::from_name("ManaFlaskMaxChargesPercent").map_or(0.0, |s| arrays.inc(s))
                 / 100.0);
 
     CalcOutput {
@@ -4121,8 +4449,10 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
         full_dps,
         poison_dps,
         bleed_dps,
-        impale_dps,
+        // CalcOffence.lua disables the legacy PoE1 Impale calculation.
+        impale_dps: 0.0,
         ignite_dps,
+        ignite,
         pre_mitigation_hit,
         pre_mitigation_non_crit_hit,
         poison_source_hit,
@@ -4130,7 +4460,7 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
         phys_non_crit_hit,
         poison_chance: poison_chance_pct,
         bleed_chance: bleed_chance_pct,
-        impale_chance: impale_chance_pct,
+        impale_chance: 0.0,
         ailment_magnitude_mult,
         duration_mult,
         mana_cost,
@@ -4387,6 +4717,116 @@ fn compute_speed_and_hit_speed(
     (speed, hit_speed, effective_cooldown)
 }
 
+fn compute_ignite(
+    snapshot: &CalcSnapshot,
+    arrays: &ModDbArrays,
+    hit: (&[f64; 5], &[f64; 5]),
+    crit: (&[f64; 5], &[f64; 5]),
+    crit_fraction: f64,
+    hit_rate: f64,
+    application_rate: f64,
+) -> IgniteApplication {
+    if !snapshot.skill.is_hit || arrays.flag(StatId::CannotIgnite) {
+        return IgniteApplication::default();
+    }
+    let mut hit_min = 0.0;
+    let mut hit_max = 0.0;
+    let mut crit_min = 0.0;
+    let mut crit_max = 0.0;
+    for (kind, enabled) in [
+        (DamageType::Fire, !arrays.flag(StatId::FireCannotIgnite)),
+        (DamageType::Cold, arrays.flag(StatId::ColdCanIgnite)),
+        (
+            DamageType::Lightning,
+            arrays.flag(StatId::LightningCanIgnite),
+        ),
+        (DamageType::Chaos, arrays.flag(StatId::ChaosCanIgnite)),
+    ] {
+        if enabled {
+            let i = kind.index();
+            let override_hit = (kind == DamageType::Fire)
+                .then(|| arrays.override_value(StatId::IgniteFireHitDamage))
+                .flatten();
+            hit_min += override_hit.unwrap_or(hit.0[i]);
+            hit_max += override_hit.unwrap_or(hit.1[i]);
+            crit_min += crit.0[i];
+            crit_max += crit.1[i];
+        }
+    }
+    if hit_max <= 0.0 && crit_max <= 0.0 {
+        return IgniteApplication::default();
+    }
+
+    let chance_stats = [StatId::EnemyIgniteChance, StatId::AilmentChance];
+    let chance_base = chance_stats.iter().map(|&s| arrays.base(s)).sum::<f64>();
+    let chance_inc = chance_stats.iter().map(|&s| arrays.inc(s)).sum::<f64>();
+    let chance_multiplier = (1.0 + chance_inc / 100.0) * combined_more(arrays, &chance_stats);
+    let chance_from_damage =
+        snapshot.patch.ignite_chance_multiplier / snapshot.enemy_ailment_threshold.max(1.0);
+    let hit_chance =
+        ((hit_min + hit_max) * 0.5 * chance_from_damage + chance_base) * chance_multiplier;
+    let crit_chance =
+        ((crit_min + crit_max) * 0.5 * chance_from_damage + chance_base) * chance_multiplier;
+    let previous_flammability = (hit_chance * (1.0 - crit_fraction) + crit_chance * crit_fraction)
+        * (hit_rate * snapshot.patch.flammability_duration_s - 1.0).max(0.0);
+    let hit_chance = ((hit_chance + previous_flammability) / 100.0).clamp(0.0, 1.0);
+    let crit_chance = ((crit_chance + previous_flammability) / 100.0).clamp(0.0, 1.0);
+    let chance = hit_chance * (1.0 - crit_fraction) + crit_chance * crit_fraction;
+    let rate = (1.0 + arrays.inc(StatId::IgniteFaster) / 100.0)
+        * combined_more(arrays, &[StatId::IgniteFaster]);
+    if chance <= 0.0 || rate <= 0.0 {
+        return IgniteApplication::default();
+    }
+
+    let duration_stats = [
+        StatId::EnemyIgniteDuration,
+        StatId::EnemyAilmentDuration,
+        StatId::EnemyElementalAilmentDuration,
+        StatId::DamagingAilmentDuration,
+    ];
+    let duration_inc = duration_stats.iter().map(|&s| arrays.inc(s)).sum::<f64>();
+    let duration = snapshot.patch.ignite_base_duration_s
+        * ((1.0 + duration_inc / 100.0) * combined_more(arrays, &duration_stats)).max(0.0)
+        / rate;
+    // Only the strongest overlapping ignite deals damage.
+    let stacks = chance * duration * application_rate;
+    let roll = if stacks > 1.0 {
+        stacks / (stacks + 1.0)
+    } else {
+        0.5
+    };
+    let best_crit_fraction = 1.0 - (1.0 - crit_fraction).powf(stacks.max(1.0));
+    let hit_weight = hit_chance * (1.0 - best_crit_fraction);
+    let crit_weight = crit_chance * best_crit_fraction;
+    let source = ((hit_min + (hit_max - hit_min) * roll) * hit_weight
+        + (crit_min + (crit_max - crit_min) * roll) * crit_weight)
+        / (hit_weight + crit_weight).max(f64::MIN_POSITIVE);
+    let magnitude = (1.0
+        + (arrays.inc(StatId::AilmentMagnitude) + arrays.ailment_mag_inc[2]) / 100.0)
+        * lua_round_dec(
+            arrays.raw_more(StatId::AilmentMagnitude) * arrays.ailment_mag_more[2],
+            2,
+        );
+    let (kind, resistance) = if arrays.flag(StatId::IgniteToChaos) {
+        (DamageType::Chaos, snapshot.enemy.enemy_chaos_res)
+    } else {
+        (DamageType::Fire, snapshot.enemy.enemy_fire_res)
+    };
+    let i = kind.index();
+    let effective = (1.0 - (f64::from(resistance) + snapshot.enemy_debuffs.res_delta[i]) / 100.0)
+        .max(0.0)
+        * (1.0 + snapshot.enemy_debuffs.damage_taken_inc[i] / 100.0)
+        * lua_round_dec(snapshot.enemy_debuffs.damage_taken_more[i], 2);
+    let active_dps =
+        source * snapshot.patch.ignite_base_dps_fraction * magnitude * rate * effective;
+    IgniteApplication {
+        chance,
+        duration_s: duration,
+        active_dps,
+        sheet_dps: active_dps * stacks.min(1.0),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_ailments(
     snapshot: &CalcSnapshot,
@@ -4395,11 +4835,10 @@ fn compute_ailments(
     stored_hit_max: &[f64; 5],
     stored_crit_min: &[f64; 5],
     stored_crit_max: &[f64; 5],
-    stored_hit_avg: &[f64; 5],
     crit_chance: f64,
     hit_chance: f64,
     speed: f64,
-) -> (f64, f64, f64) {
+) -> (f64, f64) {
     let crit_fraction = crit_chance / 100.0;
 
     let poison_mag = (1.0
@@ -4526,29 +4965,7 @@ fn compute_ailments(
         0.0
     };
 
-    let impale_chance = arrays.base(StatId::ImpaleChance).clamp(0.0, 100.0);
-    let impale_dps = if impale_chance > 0.0 {
-        let stored = snapshot.patch.impale_stored_fraction
-            * (1.0 + arrays.inc(StatId::ImpaleEffect) / 100.0)
-            * lua_round_dec(arrays.raw_more(StatId::ImpaleEffect), 2);
-        let stacks = f64::from(snapshot.patch.impale_max_stacks);
-        let physical_stored = stored_hit_avg[DamageType::Physical.index()];
-        let impale_resist = armour_reduction_f(
-            f64::from(snapshot.enemy.enemy_armour),
-            physical_stored * stored * stacks,
-        ) / 100.0;
-        physical_stored
-            * stored
-            * stacks
-            * (1.0 - impale_resist).max(0.0)
-            * (impale_chance / 100.0)
-            * (hit_chance / 100.0)
-            * speed
-    } else {
-        0.0
-    };
-
-    (poison_dps, bleed_dps, impale_dps)
+    (poison_dps, bleed_dps)
 }
 
 fn poison_chance(arrays: &ModDbArrays) -> f64 {
@@ -5121,6 +5538,8 @@ mod tests {
             uniques: Vec::new(),
             affixes: Vec::new(),
             runes: Vec::new(),
+            mod_templates: vec![],
+            ailment_thresholds: vec![],
             patch_constants: pob_ir::PatchConstantsIr::default(),
         }
     }
