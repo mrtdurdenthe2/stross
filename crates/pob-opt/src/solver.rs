@@ -21,7 +21,9 @@ use crate::bcd::{
 };
 use crate::contract::ContractedTree;
 use crate::map_elites::{MapElitesArchive, shadow_niche_grid};
-use crate::prune::prune_search_space;
+use crate::prune::{
+    PrunedSearchSpace, prune_affixes, prune_passives, prune_supports, prune_uniques,
+};
 use crate::synergy::{SynergyPiece, screen_synergy_pairs};
 use crate::types::{
     CandidateBuild, DefenseAxis, EvaluatedCandidate, JewelRadiusMod, NicheKey, OffenseAxis,
@@ -157,9 +159,52 @@ pub fn optimize_shadow_builds(ir: &GameIr, config: &OptimizerConfig) -> Optimiza
         .map(|(k, r, t)| (k, (r, t)))
         .collect();
 
+    type SupportCacheKey = (String, OffenseAxis, DefenseAxis, ProgressionStage);
+    type SupportCacheVal = (Vec<String>, usize);
+    let mut passive_cache: BTreeMap<(u32, OffenseAxis, DefenseAxis), (Vec<u32>, usize)> =
+        BTreeMap::new();
+    let mut affix_cache: BTreeMap<(OffenseAxis, DefenseAxis, ProgressionStage), (Vec<usize>, usize)> =
+        BTreeMap::new();
+    let mut unique_cache: BTreeMap<(OffenseAxis, DefenseAxis), Vec<usize>> = BTreeMap::new();
+    let mut support_cache: BTreeMap<SupportCacheKey, SupportCacheVal> = BTreeMap::new();
+    for (_, niche, stage) in &tasks {
+        let budget = StageBudget::for_stage(*stage);
+        passive_cache
+            .entry((niche.ascendancy_id, niche.offense, niche.defense))
+            .or_insert_with(|| prune_passives(ir, niche));
+        affix_cache
+            .entry((niche.offense, niche.defense, *stage))
+            .or_insert_with(|| prune_affixes(ir, niche, &budget));
+        unique_cache
+            .entry((niche.offense, niche.defense))
+            .or_insert_with(|| prune_uniques(ir, niche));
+        support_cache
+            .entry((niche.main_skill.clone(), niche.offense, niche.defense, *stage))
+            .or_insert_with(|| prune_supports(ir, niche, &budget, config.top_support_candidates));
+    }
+
     let run_task = |(task_idx, niche, stage): &(usize, NicheKey, ProgressionStage)| -> (usize, NicheKey, ProgressionStage, BcdOutcome) {
         let budget = StageBudget::for_stage(*stage);
-        let pruned = prune_search_space(ir, niche, &budget, config.top_support_candidates);
+        let (relevant_nodes, stripped_nodes) =
+            &passive_cache[&(niche.ascendancy_id, niche.offense, niche.defense)];
+        let (candidate_affix_indices, stripped_affixes) =
+            &affix_cache[&(niche.offense, niche.defense, *stage)];
+        let candidate_unique_indices = &unique_cache[&(niche.offense, niche.defense)];
+        let (candidate_supports, stripped_supports) = &support_cache[&(
+            niche.main_skill.clone(),
+            niche.offense,
+            niche.defense,
+            *stage,
+        )];
+        let pruned = PrunedSearchSpace {
+            relevant_nodes: relevant_nodes.clone(),
+            candidate_supports: candidate_supports.clone(),
+            candidate_affix_indices: candidate_affix_indices.clone(),
+            candidate_unique_indices: candidate_unique_indices.clone(),
+            stripped_nodes: *stripped_nodes,
+            stripped_supports: *stripped_supports,
+            stripped_affixes: *stripped_affixes,
+        };
         let (class_id, class_start) = resolve_class_for_niche(ir, niche);
         let tree_key = TreeCacheKey {
             class_id,
@@ -352,18 +397,21 @@ fn score_triple(
 }
 
 fn build_synergy_baseline(ir: &GameIr, first_niche: Option<&NicheKey>) -> CandidateBuild {
+    let default_class = ir
+        .passive_graph
+        .classes
+        .iter()
+        .find(|c| matches!(c.name.as_str(), "Monk" | "Ranger" | "Huntress" | "Shadow"))
+        .or_else(|| ir.passive_graph.classes.first());
+    let default_class_id = default_class.map_or(0, |c| c.class_id);
     let niche = first_niche.cloned().unwrap_or_else(|| NicheKey {
         main_skill: "TempestFlurryPlayer".to_string(),
+        class_id: default_class_id,
         ascendancy_id: 0,
         offense: OffenseAxis::HitCrit,
         defense: DefenseAxis::EvasionEs,
     });
-    let class_id = ir
-        .passive_graph
-        .classes
-        .iter()
-        .find(|c| matches!(c.class_id, 10 | 2 | 8))
-        .map_or(10, |c| c.class_id);
+    let (class_id, _) = resolve_class_for_niche(ir, &niche);
 
     let mut weapon = ParsedItem::new("Baseline Quarterstaff");
     weapon.item_type = "Quarterstaff".to_string();
@@ -450,6 +498,7 @@ mod tests {
             stage: ProgressionStage::Early,
             niche: NicheKey {
                 main_skill: "S".to_string(),
+                class_id: 10,
                 ascendancy_id: 1,
                 offense: OffenseAxis::HitCrit,
                 defense: DefenseAxis::EvasionEs,

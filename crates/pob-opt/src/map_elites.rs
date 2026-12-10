@@ -295,32 +295,77 @@ pub fn shadow_niche_grid(ir: &GameIr) -> Vec<NicheKey> {
         }
     }
 
-    let mut shadow_ascendancies: Vec<u32> = Vec::new();
+    let mut shadow_classes: Vec<(u32, u32, &str)> = Vec::new();
     for class in &ir.passive_graph.classes {
         let is_shadow_quad = matches!(
             class.name.as_str(),
             "Monk" | "Ranger" | "Huntress" | "Shadow"
-        ) || matches!(class.class_id, 2 | 8 | 10);
+        );
         if !is_shadow_quad {
             continue;
         }
-        if let Some(first_asc) = class.ascendancies.first() {
-            shadow_ascendancies.push(u32::from(first_asc.ascend_id));
+        if class.ascendancies.is_empty() {
+            shadow_classes.push((class.class_id, 0, class.name.as_str()));
         } else {
-            shadow_ascendancies.push(0);
-        }
-        // Include a second ascendancy for richer diversity when available
-        if let Some(second_asc) = class.ascendancies.get(1) {
-            shadow_ascendancies.push(u32::from(second_asc.ascend_id));
+            for asc in class.ascendancies.iter().take(2) {
+                shadow_classes.push((class.class_id, u32::from(asc.ascend_id), class.name.as_str()));
+            }
         }
     }
-    if shadow_ascendancies.is_empty() {
-        shadow_ascendancies.push(0);
+    if shadow_classes.is_empty() {
+        if let Some(first) = ir.passive_graph.classes.first() {
+            let asc_id = first
+                .ascendancies
+                .first()
+                .map_or(0, |a| u32::from(a.ascend_id));
+            shadow_classes.push((first.class_id, asc_id, first.name.as_str()));
+        } else {
+            shadow_classes.push((0, 0, ""));
+        }
     }
-    shadow_ascendancies.sort_unstable();
-    shadow_ascendancies.dedup();
+    shadow_classes.sort_unstable();
+    shadow_classes.dedup();
 
-    // Map each skill/offense to representative ascendancies & all 3 defense axes
+    let pick_class_asc_pair = |skill_id: &str| -> Vec<(u32, u32)> {
+        let lower = skill_id.to_ascii_lowercase();
+        let preferred_names: &[&str] = if lower.contains("arrow")
+            || lower.contains("snipe")
+            || lower.contains("toxic")
+            || lower.contains("concoction")
+        {
+            &["Ranger", "Huntress", "Shadow", "Monk"]
+        } else if lower.contains("whirling") || lower.contains("spear") {
+            &["Huntress", "Ranger", "Shadow", "Monk"]
+        } else {
+            &["Monk", "Shadow", "Ranger", "Huntress"]
+        };
+
+        let mut pool: Vec<(u32, u32)> = Vec::new();
+        for &pref in preferred_names {
+            for &(cid, aid, cname) in &shadow_classes {
+                if cname == pref && !pool.contains(&(cid, aid)) {
+                    pool.push((cid, aid));
+                }
+            }
+            if pool.len() >= 2 {
+                break;
+            }
+        }
+        if pool.is_empty() {
+            for &(cid, aid, _) in &shadow_classes {
+                if !pool.contains(&(cid, aid)) {
+                    pool.push((cid, aid));
+                }
+                if pool.len() >= 2 {
+                    break;
+                }
+            }
+        }
+        pool.truncate(2);
+        pool
+    };
+
+    // Map each skill/offense to representative (class_id, ascendancy_id) pairs & all 3 defense axes
     let defenses = [
         DefenseAxis::EvasionEs,
         DefenseAxis::LifeEvasion,
@@ -328,20 +373,13 @@ pub fn shadow_niche_grid(ir: &GameIr) -> Vec<NicheKey> {
     ];
 
     let mut grid = Vec::new();
-    for (idx, (main_skill, offense)) in resolved_skills.iter().enumerate() {
-        // Assign 2 representative ascendancies per skill so the total niche count stays crisp (~24-36)
-        let asc_primary = shadow_ascendancies[idx % shadow_ascendancies.len()];
-        let asc_secondary = shadow_ascendancies[(idx + 1) % shadow_ascendancies.len()];
-        let asc_list: &[u32] = if asc_primary == asc_secondary {
-            &[asc_primary]
-        } else {
-            &[asc_primary, asc_secondary]
-        };
-
-        for &ascendancy_id in asc_list {
+    for (main_skill, offense) in &resolved_skills {
+        let class_asc_list = pick_class_asc_pair(main_skill);
+        for (class_id, ascendancy_id) in class_asc_list {
             for &defense in &defenses {
                 grid.push(NicheKey {
                     main_skill: main_skill.clone(),
+                    class_id,
                     ascendancy_id,
                     offense: *offense,
                     defense,
@@ -378,6 +416,7 @@ mod tests {
     ) -> EvaluatedCandidate {
         let niche = NicheKey {
             main_skill: skill.to_string(),
+            class_id: 10,
             ascendancy_id: 1,
             offense,
             defense,
@@ -451,6 +490,7 @@ mod tests {
             archive
                 .best_for_niche(&NicheKey {
                     main_skill: "TempestFlurryPlayer".to_string(),
+                    class_id: 10,
                     ascendancy_id: 1,
                     offense: OffenseAxis::HitCrit,
                     defense: DefenseAxis::EvasionEs,

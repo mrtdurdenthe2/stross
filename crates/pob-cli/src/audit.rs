@@ -380,8 +380,67 @@ fn run_zero_drift_export(
     let mut max_drift_overall = 0.0_f64;
     let mut passed_builds = 0_usize;
 
-    for (idx, (exported, oracle_res)) in exported_builds.iter().zip(oracle_results).enumerate() {
+    for (idx, ((winner, exported), oracle_res)) in winners
+        .iter()
+        .zip(&exported_builds)
+        .zip(oracle_results)
+        .enumerate()
+    {
         let mut violations = Vec::new();
+        let candidate = &winner.candidate;
+
+        // 0. Verbatim export fidelity assertions (no class/skill/support/tree substitution).
+        assert_eq!(
+            exported.spec.class_id, candidate.class_id,
+            "export class_id mismatch for {}",
+            candidate.id
+        );
+        assert_eq!(
+            exported.spec.ascend_class_id, candidate.ascendancy_id,
+            "export ascendancy_id mismatch for {}",
+            candidate.id
+        );
+        assert_eq!(
+            exported.calc_input.main_skill.skill_id, candidate.main_skill_id,
+            "export main_skill_id mismatch for {}",
+            candidate.id
+        );
+        assert!(
+            exported.spec.passive_nodes.len() >= candidate.shared_nodes.len(),
+            "export passive tree stripped for {}: {} < {}",
+            candidate.id,
+            exported.spec.passive_nodes.len(),
+            candidate.shared_nodes.len()
+        );
+        let exported_node_set: BTreeSet<u64> =
+            exported.spec.passive_nodes.iter().copied().collect();
+        for &nid in candidate
+            .shared_nodes
+            .iter()
+            .chain(&candidate.weapon_set1_nodes)
+            .chain(&candidate.weapon_set2_nodes)
+        {
+            assert!(
+                exported_node_set.contains(&u64::from(nid)),
+                "export passive tree missing node {} for {}",
+                nid,
+                candidate.id
+            );
+        }
+        let exported_support_ids: Vec<&str> = exported
+            .calc_input
+            .main_skill
+            .supports
+            .iter()
+            .map(|s| s.skill_id.as_str())
+            .collect();
+        let candidate_support_ids: Vec<&str> =
+            candidate.support_names.iter().map(String::as_str).collect();
+        assert_eq!(
+            exported_support_ids, candidate_support_ids,
+            "export supports mismatch for {}",
+            candidate.id
+        );
 
         // 1. Round-trip share-code decode + XML parse validation.
         let round_trip_ok = match decode_share_code(&exported.share_code) {

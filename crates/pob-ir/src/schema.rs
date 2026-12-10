@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::graph::{
     AscendancyInfo, ClassInfo, HighwayAttributePool, PassiveGraph, PassiveNode, PassiveNodeType,
+    PassiveSwitchOption,
 };
-use crate::mod_types::{CompiledMod, ModType, Tag};
+use crate::mod_types::{CompiledMod, ModType, Tag, slot_mask_from_names};
 use crate::stat_ids;
 
 /// The complete compiled game IR.
@@ -268,12 +269,14 @@ impl GrantedSkillSource {
 }
 
 /// A skill gem and its stat sets.
-#[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct SkillIr {
     /// Internal skill id.
     pub id: String,
-    /// Gem id.
+    /// Gem game id (`gameId` in PoB2 `Gems.lua`).
     pub gem_id: String,
+    /// Gem variant id (`variantId` in PoB2 `Gems.lua`).
+    pub variant_id: String,
     /// Display name.
     pub name: String,
     /// Whether this is a support gem.
@@ -282,10 +285,24 @@ pub struct SkillIr {
     pub support_tier: u16,
     /// Whether this is a lineage support.
     pub is_lineage: bool,
+    /// Whether this active skill cannot be supported.
+    pub cannot_be_supported: bool,
+    /// Whether this support triggers another skill.
+    pub is_trigger: bool,
+    /// Whether this support only applies to skill gems (not item/tree skills).
+    pub support_gems_only: bool,
+    /// Whether this skill/support is hidden, from an item, or from a tree node.
+    pub hidden: bool,
+    /// Mutually exclusive gem families (e.g. `Rapid Attacks`).
+    pub gem_families: Vec<String>,
     /// Skill tags.
     pub tags: Vec<String>,
     /// PoB2 skill type ids.
     pub skill_types: Vec<u16>,
+    /// RPN skill type expression required by this support.
+    pub require_skill_types: Vec<u16>,
+    /// RPN skill type expression excluded by this support.
+    pub exclude_skill_types: Vec<u16>,
     /// Requiring weapon types.
     pub weapon_types: Vec<String>,
     /// Start index in `GameIr::mods`.
@@ -296,8 +313,87 @@ pub struct SkillIr {
     pub stat_sets: Vec<StatSetIr>,
 }
 
+/// PoB2 `SkillType` logical operators used in `require_skill_types` / `exclude_skill_types`.
+const SKILL_TYPE_OR: u16 = 73;
+const SKILL_TYPE_AND: u16 = 74;
+const SKILL_TYPE_NOT: u16 = 75;
+const SKILL_TYPE_META: u16 = 122;
+
+/// Evaluate a PoB2 `SkillType` RPN expression against `active_types`.
+#[must_use]
+pub fn does_type_expression_match(expr: &[u16], active_types: &[u16]) -> bool {
+    let mut stack = [false; 64];
+    let mut sp = 0_usize;
+    for &op in expr {
+        match op {
+            SKILL_TYPE_OR => {
+                if sp >= 2 {
+                    sp -= 1;
+                    stack[sp - 1] = stack[sp - 1] || stack[sp];
+                }
+            }
+            SKILL_TYPE_AND => {
+                if sp >= 2 {
+                    sp -= 1;
+                    stack[sp - 1] = stack[sp - 1] && stack[sp];
+                }
+            }
+            SKILL_TYPE_NOT => {
+                if sp >= 1 {
+                    stack[sp - 1] = !stack[sp - 1];
+                }
+            }
+            ty => {
+                if sp < stack.len() {
+                    stack[sp] = active_types.contains(&ty);
+                    sp += 1;
+                }
+            }
+        }
+    }
+    stack[..sp].iter().any(|&v| v)
+}
+
+impl SkillIr {
+    /// Returns `true` when `self` (a support gem) can legally support `active` in PoB2.
+    #[must_use]
+    pub fn can_support(&self, active: &SkillIr) -> bool {
+        if !self.is_support || active.cannot_be_supported || self.is_trigger || self.hidden {
+            return false;
+        }
+        if self.support_gems_only && active.gem_id.is_empty() {
+            return false;
+        }
+        if self.skill_types.contains(&SKILL_TYPE_META) {
+            return false;
+        }
+        if !self.exclude_skill_types.is_empty()
+            && does_type_expression_match(&self.exclude_skill_types, &active.skill_types)
+        {
+            return false;
+        }
+        if !self.require_skill_types.is_empty()
+            && !does_type_expression_match(&self.require_skill_types, &active.skill_types)
+        {
+            return false;
+        }
+        if !active.weapon_types.is_empty() && !self.weapon_types.is_empty() {
+            let shares_weapon = self.weapon_types.iter().any(|wt| {
+                active
+                    .weapon_types
+                    .iter()
+                    .any(|mw| mw.eq_ignore_ascii_case(wt))
+            });
+            if !shares_weapon {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// One stat set of a skill.
-#[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct StatSetIr {
     /// Stat set label.
     pub label: String,
@@ -313,6 +409,12 @@ pub struct StatSetIr {
     pub damage_effectiveness: f32,
     /// Cooldown in seconds.
     pub cooldown: f32,
+    /// Number of stored cooldown uses (<= 1 snaps cooldown to server ticks).
+    pub stored_uses: u16,
+    /// Multiplier from attack/cast time to hit time (e.g. `1.33` for Snipe).
+    pub hit_time_multiplier: f32,
+    /// Minimum channel duration in seconds (`0` if none).
+    pub min_channel_time: f32,
     /// Base mana cost.
     pub mana_cost: f32,
     /// Base spirit cost.
@@ -618,7 +720,12 @@ fn collect_stat_names(raw: &RawIrDump) -> Vec<String> {
             && !tag.var.is_empty()
             && tag.var != "Unknown"
         {
-            discovered.insert(tag.var.clone());
+            for part in tag.var.split(',') {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() && trimmed != "Unknown" {
+                    discovered.insert(trimmed.to_string());
+                }
+            }
         }
     });
 
@@ -643,13 +750,23 @@ fn collect_tag_strings(raw: &RawIrDump) -> Vec<String> {
     let mut interned = BTreeSet::new();
     visit_tags(raw, &mut |tag| match tag.tag_type.as_str() {
         "Condition" => {
-            interned.insert(tag.var.clone());
+            for part in tag.var.split(',') {
+                interned.insert(part.trim().to_string());
+            }
         }
         "ActorCondition" => {
             interned.insert(tag.actor.clone());
-            interned.insert(tag.var.clone());
+            for part in tag.var.split(',') {
+                interned.insert(part.trim().to_string());
+            }
         }
         "Multiplier" => {
+            interned.insert(tag.var.clone());
+        }
+        "MultiplierThreshold" => {
+            if !tag.actor.is_empty() {
+                interned.insert(tag.actor.clone());
+            }
             interned.insert(tag.var.clone());
         }
         "GlobalEffect" => {
@@ -737,19 +854,82 @@ fn compile_tag(
     tag_lookup: &FxHashMap<String, u32>,
 ) -> Tag {
     match raw_tag.tag_type.as_str() {
-        "Condition" => Tag::Condition {
-            var_id: tag_id(tag_lookup, &raw_tag.var),
-            neg: raw_tag.neg,
-        },
-        "ActorCondition" => Tag::ActorCondition {
-            actor_id: tag_id(tag_lookup, &raw_tag.actor),
-            var_id: tag_id(tag_lookup, &raw_tag.var),
-            neg: raw_tag.neg,
-        },
+        "Condition" => {
+            if raw_tag.var.contains(',') {
+                let mut var_ids = [u32::MAX; 8];
+                for (slot, part) in var_ids
+                    .iter_mut()
+                    .zip(raw_tag.var.split(',').map(str::trim).filter(|s| !s.is_empty()))
+                {
+                    *slot = tag_id(tag_lookup, part);
+                }
+                Tag::ConditionAny {
+                    actor_id: u32::MAX,
+                    var_ids,
+                    neg: raw_tag.neg,
+                }
+            } else {
+                Tag::Condition {
+                    var_id: tag_id(tag_lookup, &raw_tag.var),
+                    neg: raw_tag.neg,
+                }
+            }
+        }
+        "ActorCondition" => {
+            if raw_tag.var.contains(',') {
+                let mut var_ids = [u32::MAX; 8];
+                for (slot, part) in var_ids
+                    .iter_mut()
+                    .zip(raw_tag.var.split(',').map(str::trim).filter(|s| !s.is_empty()))
+                {
+                    *slot = tag_id(tag_lookup, part);
+                }
+                Tag::ConditionAny {
+                    actor_id: tag_id(tag_lookup, &raw_tag.actor),
+                    var_ids,
+                    neg: raw_tag.neg,
+                }
+            } else {
+                Tag::ActorCondition {
+                    actor_id: tag_id(tag_lookup, &raw_tag.actor),
+                    var_id: tag_id(tag_lookup, &raw_tag.var),
+                    neg: raw_tag.neg,
+                }
+            }
+        }
         "SkillType" => Tag::SkillType {
             skill_type: raw_tag.skill_type,
             neg: raw_tag.neg,
         },
+        "SkillTypeList" => {
+            let mut skill_types = [0_u16; 4];
+            for (slot, part) in skill_types
+                .iter_mut()
+                .zip(raw_tag.var.split(',').filter_map(|s| s.trim().parse::<u16>().ok()))
+            {
+                *slot = part;
+            }
+            if skill_types == [0; 4] && raw_tag.skill_type > 0 {
+                skill_types[0] = raw_tag.skill_type;
+            }
+            Tag::SkillTypeList {
+                skill_types,
+                neg: raw_tag.neg,
+            }
+        }
+        "SlotName" => {
+            let slot_mask = slot_mask_from_names(&raw_tag.var);
+            if slot_mask == 0 {
+                Tag::Unsupported {
+                    kind_id: tag_id(tag_lookup, "SlotName"),
+                }
+            } else {
+                Tag::SlotName {
+                    slot_mask,
+                    neg: raw_tag.neg,
+                }
+            }
+        }
         "ModFlagOr" => Tag::ModFlagOr {
             flags: raw_tag.flags,
         },
@@ -758,15 +938,58 @@ fn compile_tag(
             threshold: sanitize_float(raw_tag.threshold),
             neg: raw_tag.neg,
         },
-        "PerStat" => Tag::PerStat {
-            stat: stat_id(stat_lookup, &raw_tag.var),
-            div: sanitize_float(raw_tag.div),
-            limit: sanitize_float(raw_tag.limit),
-        },
+        "PerStat" => {
+            if raw_tag.var.contains(',') {
+                let mut stats = [0_u16; 3];
+                for (slot, part) in stats
+                    .iter_mut()
+                    .zip(raw_tag.var.split(',').map(str::trim).filter(|s| !s.is_empty()))
+                {
+                    *slot = stat_id(stat_lookup, part);
+                }
+                Tag::PerStatList {
+                    stats,
+                    div: sanitize_float(raw_tag.div),
+                    limit: sanitize_float(raw_tag.limit),
+                }
+            } else {
+                Tag::PerStat {
+                    stat: stat_id(stat_lookup, &raw_tag.var),
+                    div: sanitize_float(raw_tag.div),
+                    limit: sanitize_float(raw_tag.limit),
+                }
+            }
+        }
+        "DistanceRamp" => {
+            let mut dists = [0.0_f32; 3];
+            let mut mults = [0.0_f32; 3];
+            let mut len = 0_u8;
+            for part in raw_tag.var.split(',').take(3) {
+                if let Some((d_str, m_str)) = part.split_once(':')
+                    && let (Ok(d), Ok(m)) = (d_str.trim().parse::<f32>(), m_str.trim().parse::<f32>())
+                {
+                    let idx = usize::from(len);
+                    dists[idx] = sanitize_float(d);
+                    mults[idx] = sanitize_float(m);
+                    len += 1;
+                }
+            }
+            Tag::DistanceRamp { dists, mults, len }
+        }
         "Multiplier" => Tag::Multiplier {
             var_id: tag_id(tag_lookup, &raw_tag.var),
             div: sanitize_float(raw_tag.div),
             limit: sanitize_float(raw_tag.limit),
+        },
+        "MultiplierThreshold" => Tag::MultiplierThreshold {
+            actor_id: if raw_tag.actor.is_empty() {
+                u32::MAX
+            } else {
+                tag_id(tag_lookup, &raw_tag.actor)
+            },
+            var_id: tag_id(tag_lookup, &raw_tag.var),
+            threshold: sanitize_float(raw_tag.threshold),
+            upper: raw_tag.neg,
         },
         "WeaponSet" => Tag::WeaponSet {
             set: raw_tag.weapon_set,
@@ -828,6 +1051,7 @@ fn compile_passive_graph(
 
     let mut nodes = Vec::with_capacity(raw.nodes.len());
     let mut adjacency = Vec::new();
+    let mut switch_options = Vec::new();
     for raw_node in &raw.nodes {
         let mut neighbours: Vec<u32> = raw_node
             .neighbors
@@ -843,6 +1067,17 @@ fn compile_passive_graph(
         adjacency.extend_from_slice(&neighbours);
         let (mod_offset, mod_len) =
             compile_mods(&raw_node.mods, stat_lookup, tag_lookup, mods, tags);
+
+        for opt in &raw_node.switch_options {
+            let (opt_off, opt_len) =
+                compile_mods(&opt.mods, stat_lookup, tag_lookup, mods, tags);
+            switch_options.push(PassiveSwitchOption {
+                node_id: raw_node.id,
+                option_name: opt.name.clone(),
+                mod_offset: opt_off,
+                mod_len: opt_len,
+            });
+        }
 
         nodes.push(PassiveNode {
             id: raw_node.id,
@@ -861,6 +1096,7 @@ fn compile_passive_graph(
             y: sanitize_float(raw_node.y),
         });
     }
+    switch_options.sort_by(|a, b| a.node_id.cmp(&b.node_id).then_with(|| a.option_name.cmp(&b.option_name)));
 
     let mut dense_index: Vec<(u32, u32)> = nodes
         .iter()
@@ -889,6 +1125,7 @@ fn compile_passive_graph(
         dense_index,
         classes,
         attribute_pool,
+        switch_options,
     }
 }
 
@@ -946,6 +1183,9 @@ fn compile_skills(
                         attack_speed_multiplier: sanitize_float(stat_set.attack_speed_multiplier),
                         damage_effectiveness: sanitize_float(stat_set.damage_effectiveness),
                         cooldown: sanitize_float(stat_set.cooldown),
+                        stored_uses: stat_set.stored_uses,
+                        hit_time_multiplier: sanitize_float(stat_set.hit_time_multiplier),
+                        min_channel_time: sanitize_float(stat_set.min_channel_time),
                         mana_cost: sanitize_float(stat_set.mana_cost),
                         spirit_cost: sanitize_float(stat_set.spirit_cost),
                         cannot_be_evaded: stat_set.cannot_be_evaded,
@@ -960,12 +1200,20 @@ fn compile_skills(
             SkillIr {
                 id: skill.id.clone(),
                 gem_id: skill.gem_id.clone(),
+                variant_id: skill.variant_id.clone(),
                 name: skill.name.clone(),
                 is_support: skill.is_support,
                 support_tier: skill.support_tier,
                 is_lineage: skill.is_lineage,
+                cannot_be_supported: skill.cannot_be_supported,
+                is_trigger: skill.is_trigger,
+                support_gems_only: skill.support_gems_only,
+                hidden: skill.hidden,
+                gem_families: skill.gem_families.clone(),
                 tags: skill.tags.clone(),
                 skill_types: skill.skill_types.clone(),
+                require_skill_types: skill.require_skill_types.clone(),
+                exclude_skill_types: skill.exclude_skill_types.clone(),
                 weapon_types: skill.weapon_types.clone(),
                 mod_offset,
                 mod_len,
@@ -1099,6 +1347,11 @@ fn visit_mods(raw: &RawIrDump, visitor: &mut impl FnMut(&RawMod)) {
         for raw_mod in &node.mods {
             visitor(raw_mod);
         }
+        for opt in &node.switch_options {
+            for raw_mod in &opt.mods {
+                visitor(raw_mod);
+            }
+        }
     }
     for skill in &raw.skills {
         for raw_mod in &skill.mods {
@@ -1206,6 +1459,16 @@ pub struct RawAscendancy {
     pub start_node_id: u32,
 }
 
+/// A class/ascendancy switch variant on a raw passive node.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RawNodeSwitchOption {
+    /// Class or ascendancy name.
+    pub name: String,
+    /// Replacement mods.
+    pub mods: Vec<RawMod>,
+}
+
 /// A raw passive node.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -1227,6 +1490,8 @@ pub struct RawNode {
     pub y: f32,
     /// Symmetric neighbour ids.
     pub neighbors: Vec<u32>,
+    /// Class/ascendancy switch options.
+    pub switch_options: Vec<RawNodeSwitchOption>,
     /// Parsed mods.
     pub mods: Vec<RawMod>,
 }
@@ -1237,8 +1502,10 @@ pub struct RawNode {
 pub struct RawSkill {
     /// Internal id.
     pub id: String,
-    /// Gem id.
+    /// Gem id (`gameId`).
     pub gem_id: String,
+    /// Variant id (`variantId`).
+    pub variant_id: String,
     /// Display name.
     pub name: String,
     /// Whether this is a support gem.
@@ -1247,10 +1514,24 @@ pub struct RawSkill {
     pub support_tier: u16,
     /// Whether this is a lineage support.
     pub is_lineage: bool,
+    /// Whether this active skill cannot be supported.
+    pub cannot_be_supported: bool,
+    /// Whether this support triggers another skill.
+    pub is_trigger: bool,
+    /// Whether this support only applies to skill gems.
+    pub support_gems_only: bool,
+    /// Whether this skill/support is hidden, item-granted, or tree-granted.
+    pub hidden: bool,
+    /// Mutually exclusive gem families.
+    pub gem_families: Vec<String>,
     /// Skill tags.
     pub tags: Vec<String>,
     /// PoB2 skill type ids.
     pub skill_types: Vec<u16>,
+    /// Required skill type expression.
+    pub require_skill_types: Vec<u16>,
+    /// Excluded skill type expression.
+    pub exclude_skill_types: Vec<u16>,
     /// Required weapon types.
     pub weapon_types: Vec<String>,
     /// Stat sets.
@@ -1277,6 +1558,12 @@ pub struct RawStatSet {
     pub damage_effectiveness: f32,
     /// Cooldown.
     pub cooldown: f32,
+    /// Stored cooldown uses.
+    pub stored_uses: u16,
+    /// Hit time multiplier.
+    pub hit_time_multiplier: f32,
+    /// Minimum channel time in seconds.
+    pub min_channel_time: f32,
     /// Mana cost.
     pub mana_cost: f32,
     /// Spirit cost.

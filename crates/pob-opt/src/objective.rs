@@ -537,6 +537,7 @@ mod tests {
                     ascendancies: Vec::new(),
                 }],
                 attribute_pool: Default::default(),
+                switch_options: Vec::new(),
             },
             skills: Vec::new(),
             bases: Vec::new(),
@@ -625,6 +626,7 @@ mod tests {
             stage: ProgressionStage::Mid,
             niche: NicheKey {
                 main_skill: "BasicAttack".to_string(),
+                class_id: 10,
                 ascendancy_id: 0,
                 offense: OffenseAxis::HitCrit,
                 defense: DefenseAxis::EvasionEs,

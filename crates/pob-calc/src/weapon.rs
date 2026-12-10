@@ -567,7 +567,20 @@ impl Default for WeaponSetResolution {
     }
 }
 
-/// Summed armour values after local item resolution.
+/// Per-slot local gear defences (Armour, Evasion, Energy Shield, Ward).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SlotDefences {
+    /// Armour on this slot.
+    pub armour: f64,
+    /// Evasion on this slot.
+    pub evasion: f64,
+    /// Energy shield on this slot.
+    pub energy_shield: f64,
+    /// Ward on this slot.
+    pub ward: f64,
+}
+
+/// Summed armour values after local item resolution, plus per-slot breakdown.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct GearDefences {
     /// Armour.
@@ -582,6 +595,8 @@ pub struct GearDefences {
     pub block_chance: f64,
     /// Spirit from items.
     pub spirit: f64,
+    /// Per-slot local defences (`[Helmet, BodyArmour, Gloves, Boots, Weapon2]`).
+    pub slots: [SlotDefences; 5],
 }
 
 /// Everything resolved from equipment.
@@ -1326,6 +1341,7 @@ pub fn resolve_armour(ir: &GameIr, item: Option<&ParsedItem>) -> GearDefences {
         ward,
         block_chance,
         spirit,
+        slots: [SlotDefences::default(); 5],
     }
 }
 
@@ -1383,6 +1399,20 @@ pub fn resolve_equipment_for_set(
             defences.ward += resolved.ward;
             defences.block_chance += resolved.block_chance;
             defences.spirit += resolved.spirit;
+            let slot_idx = match slot {
+                ItemSlot::Helmet => Some(0),
+                ItemSlot::BodyArmour => Some(1),
+                ItemSlot::Gloves => Some(2),
+                ItemSlot::Boots => Some(3),
+                ItemSlot::Weapon2 | ItemSlot::Weapon2Swap => Some(4),
+                _ => None,
+            };
+            if let Some(idx) = slot_idx {
+                defences.slots[idx].armour += resolved.armour;
+                defences.slots[idx].evasion += resolved.evasion;
+                defences.slots[idx].energy_shield += resolved.energy_shield;
+                defences.slots[idx].ward += resolved.ward;
+            }
         }
 
         // Global item mods (scaled by Sanctification / Catalyst quality).

@@ -156,6 +156,7 @@ pub enum DefenseAxis {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct NicheKey {
     pub main_skill: String,
+    pub class_id: u32,
     pub ascendancy_id: u32,
     pub offense: OffenseAxis,
     pub defense: DefenseAxis,

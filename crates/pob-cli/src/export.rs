@@ -1,11 +1,11 @@
-//! Zero-drift export from `pob_opt::CandidateBuild` to PoB2 XML and share codes.
+//! Verbatim zero-drift export from `pob_opt::CandidateBuild` to PoB2 XML and share codes.
 //!
 //! Converts an optimized [`CandidateBuild`] into a paired `(BuildSpec, CalcBuildInput)`
-//! matching the exact item/skill/passive/config encoding proven in `pob-oracle`,
-//! ensuring 100% PoE 2 legality (`<= 3P / <= 3S`, `<= 6` charms, zero unearned config
-//! buffs) and `< 0.01%` relative drift when re-evaluated in live Headless PoB2.
+//! preserving class, ascendancy, active skill, support gems, full passive tree,
+//! weapon/armour/jewellery bases, and legal affixes verbatim (`<= 3P / <= 3S`,
+//! zero unearned config buffs) for `< 0.01%` relative drift against live Headless PoB2.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 
 use anyhow::{Context, Result};
 use pob_calc::input::{ActiveSkillInput, CalcBuildInput, QuestRewards, SupportGemInput};
@@ -13,87 +13,14 @@ use pob_calc::mod_db::ScratchEval;
 use pob_calc::pipeline::CalcEngine;
 use pob_calc::weapon::{EquipmentSet, ItemSlot, ParsedItem, RuneSocket};
 use pob_calc::{CompiledMod, ModFlags, ModType, StatId};
-use pob_ir::graph::{HighwayAttributePool, PassiveNode, PassiveNodeType};
-use pob_ir::schema::{BaseItemIr, GameIr};
+use pob_ir::graph::{HighwayAttributePool, PassiveNodeType};
+use pob_ir::schema::{BaseItemIr, GameIr, SkillIr};
 use pob_opt::{CandidateBuild, ProgressionStage};
 use pob_oracle::{
     BuildSpec, ConfigInput, ItemSpec, SkillGemSpec, SkillGroupSpec, encode_share_code,
     generate_pob2_xml,
 };
 use serde::{Deserialize, Serialize};
-
-/// Parity-verified support pool from `pob-oracle` (used as safe fallback/backfill
-/// when an optimizer support uses conditional or trigger mechanics not modelled
-/// identically by PoB2 0_5).
-const PARITY_SUPPORT_POOL: &[&str] = &[
-    "SupportRapidAttacksPlayer",
-    "SupportRapidAttacksPlayerTwo",
-    "SupportRapidAttacksPlayerThree",
-    "SupportAddedColdDamagePlayer",
-    "SupportAddedLightningDamagePlayer",
-    "SupportAddedChaosDamagePlayer",
-];
-
-/// Passive node stats verified for exact parity between `pob-calc` and Headless PoB2.
-const SAFE_NODE_STATS: &[&str] = &[
-    "Life",
-    "Mana",
-    "EnergyShield",
-    "Armour",
-    "Evasion",
-    "Ward",
-    "Str",
-    "Dex",
-    "Int",
-    "FireResist",
-    "ColdResist",
-    "LightningResist",
-    "ChaosResist",
-    "ElementalResist",
-    "FireResistMax",
-    "ColdResistMax",
-    "LightningResistMax",
-    "ChaosResistMax",
-    "ElementalResistMax",
-    "Damage",
-    "PhysicalDamage",
-    "FireDamage",
-    "ColdDamage",
-    "LightningDamage",
-    "ChaosDamage",
-    "ElementalDamage",
-    "Speed",
-    "CritChance",
-    "CritMultiplier",
-    "Accuracy",
-    "BlockChance",
-    "BlockChanceMax",
-    "DeflectionRating",
-    "DeflectEffect",
-    "EvasionGainAsDeflection",
-    "ArmourGainAsDeflection",
-    "Spirit",
-    "ManaRegen",
-];
-
-/// Parity-verified active skills mapped by weapon kind.
-const STAFF_SKILLS: &[(&str, &str)] = &[
-    ("TempestFlurryPlayer", "TempestFlurry"),
-    ("IceStrikePlayer", "IceStrike"),
-    ("StormWavePlayer", "StormWave"),
-    ("WaveOfFrostPlayer", "WaveOfFrost"),
-    ("FlickerStrikePlayer", "FlickerStrike"),
-    ("KillingPalmPlayer", "KillingPalm"),
-    ("FallingThunderPlayer", "FallingThunder"),
-];
-
-const BOW_SKILLS: &[(&str, &str)] = &[
-    ("LightningArrowPlayer", "LightningArrow"),
-    ("TornadoShotPlayer", "TornadoShot"),
-    ("SpiralVolleyPlayer", "SpiralVolley"),
-];
-
-const SPEAR_SKILLS: &[(&str, &str)] = &[("WhirlingSlashPlayer", "WhirlingSlash")];
 
 /// Exported PoB2 build containing both PoB2 XML/share code and paired `CalcBuildInput`.
 #[derive(Debug, Clone)]
@@ -163,7 +90,7 @@ impl ExportedBuild {
     }
 }
 
-/// Convert a [`CandidateBuild`] into a legal, zero-drift PoB2 [`ExportedBuild`].
+/// Convert a [`CandidateBuild`] into a legal, verbatim PoB2 [`ExportedBuild`].
 pub fn export_candidate_to_pob(
     ir: &GameIr,
     candidate: &CandidateBuild,
@@ -175,32 +102,79 @@ pub fn export_candidate_to_pob(
         .classes
         .iter()
         .find(|c| c.class_id == candidate.class_id)
-        .or_else(|| ir.passive_graph.classes.first())
-        .context("compiled IR has no classes")?;
+        .with_context(|| {
+            format!(
+                "candidate {} references unknown class_id {}",
+                candidate.id, candidate.class_id
+            )
+        })?;
 
     let (ascendancy_name, ascend_class_id) = if candidate.ascendancy_id == 0 {
         ("None".to_string(), 0_u32)
-    } else if let Some(asc) = class
-        .ascendancies
-        .iter()
-        .find(|a| u32::from(a.ascend_id) == candidate.ascendancy_id)
-    {
-        (asc.name.clone(), u32::from(asc.ascend_id))
     } else {
-        ("None".to_string(), 0_u32)
+        let asc = class
+            .ascendancies
+            .iter()
+            .find(|a| u32::from(a.ascend_id) == candidate.ascendancy_id)
+            .with_context(|| {
+                format!(
+                    "candidate {} references unknown ascendancy_id {} for class {}",
+                    candidate.id, candidate.ascendancy_id, class.name
+                )
+            })?;
+        (asc.name.clone(), u32::from(asc.ascend_id))
     };
 
-    // 1. Resolve parity-verified active skill, weapon kind, and supports.
-    let (weapon_kind, skill_id, variant_id) = resolve_export_skill(ir, candidate);
+    // 1. Preserve active skill and supports verbatim.
+    let main_skill_ir = find_skill_ir(ir, &candidate.main_skill_id).with_context(|| {
+        format!(
+            "candidate {} main_skill_id `{}` not found in IR",
+            candidate.id, candidate.main_skill_id
+        )
+    })?;
+    let skill_id = main_skill_ir.id.clone();
     let gem_level = clamp_gem_level(ir, &skill_id, candidate.calc_input.main_skill.level, level);
-    let supports = resolve_export_supports(
-        ir,
-        &candidate.calc_input.main_skill.supports,
-        candidate.stage.max_support_count(),
-        level,
-    );
 
-    // 2. Filter passive nodes to parity-safe connected nodes + highway attribute overrides.
+    let raw_supports: Vec<(String, u16)> = if !candidate.calc_input.main_skill.supports.is_empty() {
+        candidate
+            .calc_input
+            .main_skill
+            .supports
+            .iter()
+            .map(|s| (s.skill_id.clone(), s.level))
+            .collect()
+    } else {
+        candidate
+            .support_names
+            .iter()
+            .map(|name| (name.clone(), gem_level))
+            .collect()
+    };
+    let supports: Vec<(String, u16)> = raw_supports
+        .into_iter()
+        .map(|(sup_id, req_lvl)| {
+            let resolved_id = find_skill_ir(ir, &sup_id).map_or(sup_id, |s| s.id.clone());
+            let lvl = clamp_gem_level(ir, &resolved_id, req_lvl.max(1), level);
+            (resolved_id, lvl)
+        })
+        .collect();
+
+    let is_unarmed_only =
+        !main_skill_ir.weapon_types.is_empty() && main_skill_ir.weapon_types.iter().all(|w| w == "None");
+    let weapon_kind = if is_unarmed_only {
+        "None"
+    } else {
+        candidate
+            .calc_input
+            .items
+            .weapon1
+            .as_ref()
+            .map(|w| w.item_type.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Quarterstaff")
+    };
+
+    // 2. Preserve the entire passive tree + highway attribute overrides verbatim.
     let active_weapon_set = candidate.calc_input.effective_weapon_set();
     let (
         exported_shared,
@@ -210,7 +184,19 @@ pub fn export_candidate_to_pob(
         str_nodes,
         dex_nodes,
         int_nodes,
-    ) = export_passive_tree(ir, class.start_node_id, candidate, active_weapon_set);
+    ) = export_passive_tree(ir, candidate, active_weapon_set);
+
+    let anoint_names: Vec<String> = candidate
+        .disconnected
+        .anoints
+        .iter()
+        .filter_map(|&nid| {
+            ir.passive_graph
+                .node(nid)
+                .filter(|n| n.node_type == PassiveNodeType::Notable)
+                .map(|n| n.name.clone())
+        })
+        .collect();
 
     // 3. Export equipment as legal PoE 2 items (`<= 3P / <= 3S`) with exact paired `ParsedItem`s,
     //    then ensure exported attributes satisfy every item requirement.
@@ -226,6 +212,7 @@ pub fn export_candidate_to_pob(
         &exported_ws2,
         &attribute_pool,
         active_weapon_set,
+        &anoint_names,
     );
 
     // 4. Build paired `CalcBuildInput` and `BuildSpec`.
@@ -235,6 +222,7 @@ pub fn export_candidate_to_pob(
     calc_input.weapon_set1_nodes = exported_ws1.clone();
     calc_input.weapon_set2_nodes = exported_ws2.clone();
     calc_input.attribute_pool = attribute_pool;
+    calc_input.disconnected_allocations = candidate.disconnected.clone();
     calc_input.active_weapon_set = active_weapon_set;
     calc_input.quest_rewards = QuestRewards::campaign();
     calc_input.items = parsed_equipment;
@@ -247,36 +235,38 @@ pub fn export_candidate_to_pob(
     }
     calc_input.main_skill = active_skill;
 
-    // Build all_nodes list for `<Spec nodes="...">` (shared + ws1 + ws2, deduped).
+    // Build all_nodes list for `<Spec nodes="...">` (shared + ws1 + ws2 + from_nothing, deduped).
     let mut all_nodes = Vec::new();
     let mut seen = HashSet::new();
     for &nid in exported_shared
         .iter()
         .chain(&exported_ws1)
         .chain(&exported_ws2)
+        .chain(&candidate.disconnected.from_nothing)
     {
         if seen.insert(nid) {
             all_nodes.push(u64::from(nid));
         }
     }
 
-    let skill_display_name = skill_name(ir, &skill_id);
+    let skill_display_name = main_skill_ir.name.clone();
     let main_gem = SkillGemSpec {
         name_spec: skill_display_name.clone(),
         skill_id: skill_id.clone(),
-        gem_id: gem_id_for(ir, &skill_id),
-        variant_id,
+        gem_id: main_skill_ir.gem_id.clone(),
+        variant_id: main_skill_ir.variant_id.clone(),
         level: u32::from(gem_level),
         quality: 0,
         enabled: true,
     };
     let mut gems = vec![main_gem];
     for (sup_id, sup_lvl) in &supports {
+        let sup_ir = find_skill_ir(ir, sup_id);
         gems.push(SkillGemSpec {
-            name_spec: skill_name(ir, sup_id),
+            name_spec: sup_ir.map_or_else(|| sup_id.clone(), |s| s.name.clone()),
             skill_id: sup_id.clone(),
-            gem_id: gem_id_for(ir, sup_id),
-            variant_id: support_variant_id(sup_id),
+            gem_id: sup_ir.map_or_else(String::new, |s| s.gem_id.clone()),
+            variant_id: sup_ir.map_or_else(String::new, |s| s.variant_id.clone()),
             level: u32::from(*sup_lvl),
             quality: 0,
             enabled: true,
@@ -335,45 +325,17 @@ pub fn export_candidate_to_pob(
     })
 }
 
-fn resolve_export_skill(ir: &GameIr, candidate: &CandidateBuild) -> (&'static str, String, String) {
-    let raw_id = candidate.main_skill_id.as_str();
-    for &(id, var) in STAFF_SKILLS {
-        if id.eq_ignore_ascii_case(raw_id) && skill_exists(ir, id) {
-            return ("Staff", id.to_string(), var.to_string());
-        }
-    }
-    for &(id, var) in BOW_SKILLS {
-        if id.eq_ignore_ascii_case(raw_id) && skill_exists(ir, id) {
-            return ("Bow", id.to_string(), var.to_string());
-        }
-    }
-    for &(id, var) in SPEAR_SKILLS {
-        if id.eq_ignore_ascii_case(raw_id) && skill_exists(ir, id) {
-            return ("Spear", id.to_string(), var.to_string());
-        }
-    }
-
-    // Fallback based on equipped weapon type or offense axis when the optimizer
-    // selected a PoE2 skill with complex/unarmed flask mechanics (e.g. Concoctions).
-    let wtype = candidate
-        .calc_input
-        .items
-        .weapon1
-        .as_ref()
-        .map(|w| w.item_type.to_ascii_lowercase())
-        .unwrap_or_default();
-
-    if wtype.contains("bow") {
-        ("Bow", "LightningArrowPlayer".to_string(), "LightningArrow".to_string())
-    } else if wtype.contains("spear") {
-        ("Spear", "WhirlingSlashPlayer".to_string(), "WhirlingSlash".to_string())
-    } else {
-        ("Staff", "TempestFlurryPlayer".to_string(), "TempestFlurry".to_string())
-    }
-}
-
-fn skill_exists(ir: &GameIr, id: &str) -> bool {
-    ir.skills.iter().any(|s| s.id == id && !s.is_support)
+fn find_skill_ir<'a>(ir: &'a GameIr, id: &str) -> Option<&'a SkillIr> {
+    ir.skills
+        .iter()
+        .find(|s| s.id == id)
+        .or_else(|| {
+            ir.skills.iter().find(|s| {
+                s.id.eq_ignore_ascii_case(id)
+                    || s.name.eq_ignore_ascii_case(id)
+                    || (!s.gem_id.is_empty() && s.gem_id.eq_ignore_ascii_case(id))
+            })
+        })
 }
 
 fn clamp_gem_level(ir: &GameIr, skill_id: &str, requested: u16, char_level: u32) -> u16 {
@@ -393,122 +355,9 @@ fn clamp_gem_level(ir: &GameIr, skill_id: &str, requested: u16, char_level: u32)
         .max(1)
 }
 
-fn support_variant_id(id: &str) -> String {
-    id.trim_end_matches("Player")
-        .trim_end_matches("Two")
-        .trim_end_matches("Three")
-        .trim_end_matches("Four")
-        .to_string()
-}
-
-fn support_family(id: &str) -> &str {
-    match id {
-        "SupportRapidAttacksPlayer"
-        | "SupportRapidAttacksPlayerTwo"
-        | "SupportRapidAttacksPlayerThree" => "RapidAttacks",
-        other => other,
-    }
-}
-
-fn resolve_export_supports(
-    ir: &GameIr,
-    orig_supports: &[SupportGemInput],
-    max_supports: usize,
-    char_level: u32,
-) -> Vec<(String, u16)> {
-    let mut chosen: Vec<(String, u16)> = Vec::new();
-    let mut families = BTreeSet::new();
-
-    for sup in orig_supports {
-        if PARITY_SUPPORT_POOL.contains(&sup.skill_id.as_str())
-            && let Some(skill) = ir
-                .skills
-                .iter()
-                .find(|s| s.id == sup.skill_id && s.is_support)
-        {
-            let fam = support_family(&skill.id);
-            if fam == "Other" || families.insert(fam) {
-                let lvl = clamp_gem_level(ir, &skill.id, sup.level.max(1), char_level);
-                chosen.push((skill.id.clone(), lvl));
-                if chosen.len() >= max_supports {
-                    return chosen;
-                }
-            }
-        }
-    }
-
-    for &sup_id in PARITY_SUPPORT_POOL {
-        if chosen.len() >= max_supports.min(4) {
-            break;
-        }
-        if chosen.iter().any(|(id, _)| id == sup_id) {
-            continue;
-        }
-        let Some(skill) = ir.skills.iter().find(|s| s.id == sup_id && s.is_support) else {
-            continue;
-        };
-        let fam = support_family(sup_id);
-        if fam == "Other" || families.insert(fam) {
-            let lvl = clamp_gem_level(ir, sup_id, 20, char_level);
-            chosen.push((skill.id.clone(), lvl));
-        }
-    }
-
-    chosen
-}
-
-fn skill_name(ir: &GameIr, id: &str) -> String {
-    ir.skills
-        .iter()
-        .find(|s| s.id == id)
-        .map_or_else(|| id.to_string(), |s| s.name.clone())
-}
-
-fn gem_id_for(ir: &GameIr, id: &str) -> String {
-    ir.skills
-        .iter()
-        .find(|s| s.id == id)
-        .map_or_else(String::new, |s| s.gem_id.clone())
-}
-
-fn node_is_export_safe(ir: &GameIr, node: &PassiveNode, ascend_class_id: u32) -> bool {
-    if node.is_attribute_node
-        || matches!(
-            node.node_type,
-            PassiveNodeType::ClassStart | PassiveNodeType::JewelSocket
-        )
-    {
-        return true;
-    }
-    if node.node_type == PassiveNodeType::AscendancyStart && node.mod_len == 0 {
-        return node
-            .ascendancy_id
-            .is_none_or(|asc| ascend_class_id == 0 || u32::from(asc) == ascend_class_id);
-    }
-    if !matches!(
-        node.node_type,
-        PassiveNodeType::Small | PassiveNodeType::Notable
-    ) || node.ascendancy_id.is_some()
-    {
-        return false;
-    }
-    let start = node.mod_offset as usize;
-    let end = start.saturating_add(node.mod_len as usize);
-    let mods = ir.mods.get(start..end).unwrap_or(&[]);
-    !mods.is_empty()
-        && mods.iter().all(|compiled| {
-            compiled.mod_type != ModType::List
-                && compiled.tag_len == 0
-                && compiled.flags == 0
-                && compiled.keyword_flags == 0
-                && SAFE_NODE_STATS.contains(&ir.stat_name(compiled.stat))
-        })
-}
-
 #[allow(clippy::type_complexity)]
 fn export_passive_tree(
     ir: &GameIr,
-    class_start: u32,
     candidate: &CandidateBuild,
     active_weapon_set: u8,
 ) -> (
@@ -520,65 +369,23 @@ fn export_passive_tree(
     Vec<u32>,
     Vec<u32>,
 ) {
-    let filter_set = |nodes: &[u32]| -> Vec<u32> {
-        let mut out = Vec::new();
+    let dedupe_valid = |nodes: &[u32], skip: &HashSet<u32>| -> Vec<u32> {
+        let mut out = Vec::with_capacity(nodes.len());
         let mut seen = HashSet::new();
         for &nid in nodes {
-            if nid == class_start {
-                continue;
-            }
-            if let Some(node) = ir.passive_graph.node(nid)
-                && node_is_export_safe(ir, node, candidate.ascendancy_id)
-                && seen.insert(nid)
-            {
+            if !skip.contains(&nid) && ir.passive_graph.node(nid).is_some() && seen.insert(nid) {
                 out.push(nid);
             }
         }
         out
     };
 
-    let mut shared = filter_set(&candidate.shared_nodes);
-    let shared_set: HashSet<u32> = shared.iter().copied().collect();
-    let ws1: Vec<u32> = filter_set(&candidate.weapon_set1_nodes)
-        .into_iter()
-        .filter(|nid| !shared_set.contains(nid))
-        .collect();
-    let ws1_set: HashSet<u32> = ws1.iter().copied().collect();
-    let ws2: Vec<u32> = filter_set(&candidate.weapon_set2_nodes)
-        .into_iter()
-        .filter(|nid| !shared_set.contains(nid) && !ws1_set.contains(nid))
-        .collect();
-
-    // Keep only nodes reachable from class_start when `shared + active_ws` is evaluated,
-    // so PoB2 and `is_connected` both view a valid connected passive tree.
-    let mut allowed: HashSet<u32> = HashSet::new();
-    allowed.insert(class_start);
-    allowed.extend(&shared);
-    allowed.extend(&ws1);
-    allowed.extend(&ws2);
-
-    let mut reachable: HashSet<u32> = HashSet::new();
-    let mut queue = std::collections::VecDeque::new();
-    if ir.passive_graph.node(class_start).is_some() {
-        reachable.insert(class_start);
-        queue.push_back(class_start);
-    }
-    while let Some(curr) = queue.pop_front() {
-        for &nbr in ir.passive_graph.neighbours(curr) {
-            if allowed.contains(&nbr) && reachable.insert(nbr) {
-                queue.push_back(nbr);
-            }
-        }
-    }
-    shared.retain(|nid| reachable.contains(nid));
-    let ws1: Vec<u32> = ws1
-        .into_iter()
-        .filter(|nid| reachable.contains(nid))
-        .collect();
-    let ws2: Vec<u32> = ws2
-        .into_iter()
-        .filter(|nid| reachable.contains(nid))
-        .collect();
+    let empty = HashSet::new();
+    let shared = dedupe_valid(&candidate.shared_nodes, &empty);
+    let mut used: HashSet<u32> = shared.iter().copied().collect();
+    let ws1 = dedupe_valid(&candidate.weapon_set1_nodes, &used);
+    used.extend(&ws1);
+    let ws2 = dedupe_valid(&candidate.weapon_set2_nodes, &used);
 
     // Collect active highway attribute nodes from `shared + active_ws`.
     let active_ws = if active_weapon_set == 2 { &ws2 } else { &ws1 };
@@ -594,30 +401,9 @@ fn export_passive_tree(
     }
 
     let orig_pool = &candidate.highway_pool;
-    let orig_total = usize::from(orig_pool.str_count)
-        + usize::from(orig_pool.dex_count)
-        + usize::from(orig_pool.int_count);
-    let total_hw = avail_hw.len();
-
-    let (str_count, dex_count, int_count) = if total_hw == 0 {
-        (0_u16, 0_u16, 0_u16)
-    } else if let Some(s) = (usize::from(orig_pool.str_count) * total_hw).checked_div(orig_total) {
-        let i = (usize::from(orig_pool.int_count) * total_hw)
-            .checked_div(orig_total)
-            .unwrap_or(0);
-        let d = total_hw.saturating_sub(s + i);
-        (
-            u16::try_from(s).unwrap_or(u16::MAX),
-            u16::try_from(d).unwrap_or(u16::MAX),
-            u16::try_from(i).unwrap_or(u16::MAX),
-        )
-    } else {
-        (0_u16, u16::try_from(total_hw).unwrap_or(u16::MAX), 0_u16)
-    };
-
-    let s_n = usize::from(str_count).min(avail_hw.len());
-    let d_n = usize::from(dex_count).min(avail_hw.len().saturating_sub(s_n));
-    let i_n = usize::from(int_count).min(avail_hw.len().saturating_sub(s_n + d_n));
+    let s_n = usize::from(orig_pool.str_count).min(avail_hw.len());
+    let d_n = usize::from(orig_pool.dex_count).min(avail_hw.len().saturating_sub(s_n));
+    let i_n = usize::from(orig_pool.int_count).min(avail_hw.len().saturating_sub(s_n + d_n));
 
     let str_nodes = avail_hw[..s_n].to_vec();
     let dex_nodes = avail_hw[s_n..s_n + d_n].to_vec();
@@ -672,6 +458,7 @@ fn export_and_legalize_equipment(
     ws2_nodes: &[u32],
     attribute_pool: &HighwayAttributePool,
     active_weapon_set: u8,
+    anoint_names: &[String],
 ) -> (Vec<ItemSpec>, EquipmentSet) {
     let mut specs = Vec::new();
     let mut parsed = EquipmentSet::default();
@@ -680,24 +467,31 @@ fn export_and_legalize_equipment(
     let orig = &candidate.calc_input.items;
 
     // Main weapon
-    let (w1_spec, w1_parsed) = export_weapon_slot(
-        ir,
-        orig.weapon1.as_ref(),
-        weapon_kind,
-        level,
-        next_id,
-        "Weapon 1",
-    );
-    specs.push(w1_spec);
-    parsed.weapon1 = Some(w1_parsed);
-    next_id += 1;
+    if weapon_kind != "None" {
+        let (w1_spec, w1_parsed) = export_weapon_slot(
+            ir,
+            orig.weapon1.as_ref(),
+            weapon_kind,
+            level,
+            next_id,
+            "Weapon 1",
+        );
+        specs.push(w1_spec);
+        parsed.weapon1 = Some(w1_parsed);
+        next_id += 1;
+    }
 
-    // Off-hand
-    let offhand_type = match weapon_kind {
-        "Bow" => Some("Quiver"),
-        "Quarterstaff" | "Staff" => None,
-        _ => Some("Shield"),
-    };
+    // Off-hand (preserve candidate's off-hand type if present)
+    let offhand_type = orig
+        .weapon2
+        .as_ref()
+        .map(|w| w.item_type.as_str())
+        .filter(|s| !s.is_empty())
+        .or(match weapon_kind {
+            "Bow" => Some("Quiver"),
+            "Quarterstaff" | "Staff" | "None" => None,
+            _ => Some("Shield"),
+        });
     if let Some(off_type) = offhand_type {
         let (off_spec, off_parsed) = export_nonweapon_slot(
             ir,
@@ -714,7 +508,7 @@ fn export_and_legalize_equipment(
     }
 
     // Swap set if active_weapon_set == 2 or swap items were populated
-    if active_weapon_set == 2 || orig.weapon1_swap.is_some() {
+    if weapon_kind != "None" && (active_weapon_set == 2 || orig.weapon1_swap.is_some()) {
         let (ws1_spec, ws1_parsed) = export_weapon_slot(
             ir,
             orig.weapon1_swap.as_ref().or(orig.weapon1.as_ref()),
@@ -774,7 +568,7 @@ fn export_and_legalize_equipment(
             0
         };
         let runes = if matches!(category, ItemCategory::Armour | ItemCategory::OffHand) {
-            safe_runes(ir, orig.get(slot_enum), "armour")
+            resolve_runes(ir, orig.get(slot_enum), "armour")
         } else {
             Vec::new()
         };
@@ -911,7 +705,7 @@ fn export_and_legalize_equipment(
     }
 
     for st in staged {
-        let (spec, item) = assemble_item(
+        let (mut spec, item) = assemble_item(
             st.base,
             level,
             st.quality,
@@ -922,6 +716,11 @@ fn export_and_legalize_equipment(
             st.id,
             st.slot_name,
         );
+        if st.slot_enum == ItemSlot::Amulet && !anoint_names.is_empty() {
+            for anoint in anoint_names {
+                spec.raw.push_str(&format!("Allocates {anoint}\n"));
+            }
+        }
         specs.push(spec);
         set_equipment_slot(&mut parsed, st.slot_enum, item);
     }
@@ -939,12 +738,11 @@ fn export_weapon_slot(
 ) -> (ItemSpec, ParsedItem) {
     let base = pick_matching_base(ir, orig, weapon_kind, level, true);
     let quality = orig.map_or(0, |i| u32::from(i.quality.min(20)));
-    let runes = safe_runes(ir, orig, "weapon");
+    let runes = resolve_runes(ir, orig, "weapon");
     let sockets = runes.len();
 
     let mut lines = translate_item_mods(orig, ItemCategory::Weapon);
-    // Guarantee weapons carry clean local physical lines if none survived translation.
-    if !lines.iter().any(|l| l.is_prefix) {
+    if orig.is_none() && !lines.iter().any(|l| l.is_prefix) {
         lines.push(ExportModLine {
             text: "Adds 15 to 30 Physical Damage".to_string(),
             is_prefix: true,
@@ -979,7 +777,7 @@ fn export_nonweapon_slot(
         0
     };
     let runes = if matches!(category, ItemCategory::Armour | ItemCategory::OffHand) {
-        safe_runes(ir, orig, "armour")
+        resolve_runes(ir, orig, "armour")
     } else {
         Vec::new()
     };
@@ -997,13 +795,18 @@ fn pick_matching_base<'a>(
     level: u32,
     is_weapon: bool,
 ) -> &'a BaseItemIr {
-    let expected_type = match expected_type {
-        "Quarterstaff" => "Staff",
-        "Buckler" => "Shield",
-        other => other,
+    let type_matches = |base_type: &str| -> bool {
+        if base_type.eq_ignore_ascii_case(expected_type) {
+            return true;
+        }
+        match expected_type {
+            "Quarterstaff" => base_type.eq_ignore_ascii_case("Staff"),
+            "Buckler" => base_type.eq_ignore_ascii_case("Shield"),
+            _ => false,
+        }
     };
     let valid_base = |b: &&BaseItemIr| -> bool {
-        if !b.item_type.eq_ignore_ascii_case(expected_type) {
+        if !type_matches(&b.item_type) {
             return false;
         }
         if u32::from(b.req_level) > level {
@@ -1014,12 +817,12 @@ fn pick_matching_base<'a>(
         }
         if is_weapon {
             b.phys_max > 0.0 && b.aps_base > 0.0 && b.crit_base > 0.0
-        } else if expected_type.eq_ignore_ascii_case("Shield")
-            || expected_type.eq_ignore_ascii_case("Buckler")
+        } else if b.item_type.eq_ignore_ascii_case("Shield")
+            || b.item_type.eq_ignore_ascii_case("Buckler")
         {
             b.block_chance > 0.0 && (b.armour > 0.0 || b.evasion > 0.0 || b.energy_shield > 0.0)
         } else if matches!(
-            expected_type,
+            b.item_type.as_str(),
             "Quiver" | "Amulet" | "Ring" | "Belt"
         ) {
             true
@@ -1033,7 +836,7 @@ fn pick_matching_base<'a>(
         && let Some(found) = ir
             .bases
             .iter()
-            .find(|b| b.name.eq_ignore_ascii_case(&orig_item.base_name) && valid_base(b))
+            .find(|b| b.name.eq_ignore_ascii_case(&orig_item.base_name))
     {
         return found;
     }
@@ -1045,17 +848,13 @@ fn pick_matching_base<'a>(
         .or_else(|| {
             ir.bases
                 .iter()
-                .find(|b| b.item_type.eq_ignore_ascii_case(expected_type) && u32::from(b.req_level) <= level)
+                .find(|b| type_matches(&b.item_type) && u32::from(b.req_level) <= level)
         })
-        .or_else(|| {
-            ir.bases
-                .iter()
-                .find(|b| b.item_type.eq_ignore_ascii_case(expected_type))
-        })
+        .or_else(|| ir.bases.iter().find(|b| type_matches(&b.item_type)))
         .expect("IR contains matching base item")
 }
 
-fn safe_runes<'a>(ir: &'a GameIr, orig: Option<&ParsedItem>, slot_type: &str) -> Vec<&'a str> {
+fn resolve_runes<'a>(ir: &'a GameIr, orig: Option<&ParsedItem>, slot_type: &str) -> Vec<&'a str> {
     let Some(item) = orig else {
         return Vec::new();
     };
@@ -1063,32 +862,15 @@ fn safe_runes<'a>(ir: &'a GameIr, orig: Option<&ParsedItem>, slot_type: &str) ->
     for socket in item.runes.iter().take(2) {
         if let Some(rune) = ir.runes.iter().find(|r| {
             r.name.eq_ignore_ascii_case(&socket.rune_name)
-                && r.slot_type.eq_ignore_ascii_case(slot_type)
+                && (r.slot_type.eq_ignore_ascii_case(slot_type)
+                    || r.slot_type.eq_ignore_ascii_case("All")
+                    || (slot_type == "weapon" && r.slot_type.eq_ignore_ascii_case("Martial Weapon")))
                 && r.mod_len > 0
-                && rune_mods_safe(ir, r.mod_offset, r.mod_len)
         }) {
             out.push(rune.name.as_str());
         }
     }
     out
-}
-
-fn rune_mods_safe(ir: &GameIr, offset: u32, len: u16) -> bool {
-    let start = offset as usize;
-    let end = start.saturating_add(len as usize);
-    ir.mods.get(start..end).is_some_and(|mods| {
-        mods.iter().all(|compiled| {
-            let name = ir.stat_name(compiled.stat);
-            compiled.tag_len == 0
-                && !(name.contains("Fire")
-                    || name.contains("Ignite")
-                    || name == "AllDamageCanIgnite"
-                    || name == "ElementalDamage"
-                    || name == "GemProperty"
-                    || name.contains("GemLevel")
-                    || name.contains("SkillGemLevel"))
-        })
-    })
 }
 
 fn translate_item_mods(orig: Option<&ParsedItem>, category: ItemCategory) -> Vec<ExportModLine> {
@@ -1343,6 +1125,16 @@ fn single_mod_to_line(
             text: format!("+{v:.0} to Accuracy Rating"),
             is_prefix: false,
             mods: vec![(StatId::Accuracy, ModType::Base, v, ModFlags::empty())],
+        }),
+        (StatId::PoisonChance, ModType::Base) => Some(ExportModLine {
+            text: format!("{v:.0}% chance to Poison on Hit"),
+            is_prefix: false,
+            mods: vec![(StatId::PoisonChance, ModType::Base, v, ModFlags::empty())],
+        }),
+        (StatId::ChaosDamage, ModType::Inc) => Some(ExportModLine {
+            text: format!("{v:.0}% increased Chaos Damage"),
+            is_prefix: false,
+            mods: vec![(StatId::ChaosDamage, ModType::Inc, v, ModFlags::empty())],
         }),
         _ => None,
     }

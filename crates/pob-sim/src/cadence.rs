@@ -637,16 +637,8 @@ mod tests {
     fn ir_inference_builds_edges_without_resolved_damage() {
         let producer = SkillIr {
             id: String::from("FreezingSalvo"),
-            gem_id: String::new(),
             name: String::from("Freezing Salvo"),
-            is_support: false,
-            support_tier: 0,
-            is_lineage: false,
             tags: vec![String::from("Attack"), String::from("Cold")],
-            skill_types: Vec::new(),
-            weapon_types: Vec::new(),
-            mod_offset: 0,
-            mod_len: 0,
             stat_sets: vec![StatSetIr {
                 label: String::new(),
                 base_effectiveness: 1.0,
@@ -663,7 +655,9 @@ mod tests {
                 mod_offset: 0,
                 mod_len: 0,
                 levels: Vec::new(),
+                ..Default::default()
             }],
+            ..Default::default()
         };
         let mut consumer = producer.clone();
         consumer.id = String::from("Shatter");

@@ -189,11 +189,27 @@ fn _compare_eval_cand(a: &EvaluatedCandidate, b: &EvaluatedCandidate) -> Orderin
     }
 }
 
-/// Resolve the PoB2 `(class_id, start_node_id)` for a niche.
+/// Resolve the PoB2 `(class_id, start_node_id)` for a niche dynamically from `ir.passive_graph.classes`.
 #[must_use]
 pub fn resolve_class_for_niche(ir: &GameIr, niche: &NicheKey) -> (u32, u32) {
+    if niche.class_id != 0
+        && let Some(class) = ir
+            .passive_graph
+            .classes
+            .iter()
+            .find(|c| c.class_id == niche.class_id)
+    {
+        return (class.class_id, class.start_node_id);
+    }
+
+    let is_shadow_quad = |name: &str| matches!(name, "Monk" | "Ranger" | "Huntress" | "Shadow");
     if niche.ascendancy_id != 0 {
-        for class in &ir.passive_graph.classes {
+        for class in ir
+            .passive_graph
+            .classes
+            .iter()
+            .filter(|c| is_shadow_quad(&c.name))
+        {
             if class
                 .ascendancies
                 .iter()
@@ -203,12 +219,12 @@ pub fn resolve_class_for_niche(ir: &GameIr, niche: &NicheKey) -> (u32, u32) {
             }
         }
     }
-    for preferred in [10_u32, 2, 8] {
+    for preferred in ["Monk", "Ranger", "Huntress", "Shadow"] {
         if let Some(class) = ir
             .passive_graph
             .classes
             .iter()
-            .find(|c| c.class_id == preferred)
+            .find(|c| c.name == preferred)
         {
             return (class.class_id, class.start_node_id);
         }
@@ -216,7 +232,7 @@ pub fn resolve_class_for_niche(ir: &GameIr, niche: &NicheKey) -> (u32, u32) {
     ir.passive_graph
         .classes
         .first()
-        .map_or((10, 1), |c| (c.class_id, c.start_node_id))
+        .map_or((0, 0), |c| (c.class_id, c.start_node_id))
 }
 
 /// Discover nearby jewel socket radius modifiers when allowed by the stage budget.
@@ -315,17 +331,25 @@ fn build_initial_candidate(
         .collect();
 
     let (weapon_type, offhand_type) = choose_weapon_types(skill_ir, niche);
-    let weapon_base = pick_best_base(ir, weapon_type, level, true, niche.defense);
-    let weapon_base_name = weapon_base
-        .map(|b| b.name.clone())
-        .unwrap_or_else(|| format!("Rare {weapon_type}"));
+    let (weapon1, weapon_base_name) = if weapon_type == "None" {
+        (None, "Unarmed".to_string())
+    } else {
+        let weapon_base = pick_best_base(ir, weapon_type, level, true, niche.defense);
+        let name = weapon_base
+            .map(|b| b.name.clone())
+            .unwrap_or_else(|| format!("Rare {weapon_type}"));
+        (
+            Some(build_weapon_item(weapon_base, weapon_type, niche, budget)),
+            name,
+        )
+    };
 
     let weapon2 = offhand_type.map(|off_type| {
         let off_base = pick_best_base(ir, off_type, level, false, niche.defense);
         build_offhand_item(off_base, off_type, niche, budget)
     });
     let equipment = EquipmentSet {
-        weapon1: Some(build_weapon_item(weapon_base, weapon_type, niche, budget)),
+        weapon1,
         weapon2,
         helmet: Some(build_armour_item(
             pick_best_base(ir, "Helmet", level, false, niche.defense),
@@ -391,14 +415,7 @@ fn build_initial_candidate(
         earned_conditions.insert("Shroud");
     }
 
-    let mut disconnected = DisconnectedAllocations::default();
-    if niche.defense == DefenseAxis::Ci
-        && stage != ProgressionStage::Early
-        && let Some(ci_node) = find_keystone_by_name(ir, "Chaos Inoculation")
-        && !shared_nodes.contains(&ci_node)
-    {
-        disconnected.from_nothing.push(ci_node);
-    }
+    let disconnected = DisconnectedAllocations::default();
 
     let flasks = default_flasks(stage, niche.defense);
     let charms = default_charms(stage);
@@ -439,8 +456,8 @@ fn build_initial_candidate(
 
     let _ = class_start;
     let id = format!(
-        "{:?}-{}-{:?}-{:?}-asc{}",
-        stage, niche.main_skill, niche.offense, niche.defense, niche.ascendancy_id
+        "{:?}-{}-{:?}-{:?}-c{}-asc{}",
+        stage, niche.main_skill, niche.offense, niche.defense, class_id, niche.ascendancy_id
     );
 
     let candidate = CandidateBuild {
@@ -467,15 +484,6 @@ fn build_initial_candidate(
     };
 
     (candidate, selected_terminals)
-}
-
-fn find_keystone_by_name(ir: &GameIr, needle: &str) -> Option<u32> {
-    let lower = needle.to_ascii_lowercase();
-    ir.passive_graph
-        .nodes
-        .iter()
-        .find(|n| n.node_type == PassiveNodeType::Keystone && n.name.to_ascii_lowercase() == lower)
-        .map(|n| n.id)
 }
 
 fn initial_earned_sources(niche: &NicheKey) -> EarnedSources {
@@ -676,7 +684,12 @@ fn optimize_tree_sa(
     // Optional 0-cost Anoint optimization (disconnected Notable).
     if budget.allow_anoint {
         let best_set: FxHashSet<u32> = best_nodes.iter().copied().collect();
-        let mut best_anoint = candidate.disconnected.anoints.first().copied();
+        let mut best_anoint = candidate
+            .disconnected
+            .anoints
+            .first()
+            .copied()
+            .filter(|a| !best_set.contains(a));
         let mut best_anoint_score = best_score;
 
         let mut tested = 0_usize;
@@ -782,8 +795,13 @@ fn eval_tree_delta_with_mods(
             if node.is_attribute_node {
                 attr_nodes += 1;
             }
-            let start = node.mod_offset as usize;
-            let end = start.saturating_add(node.mod_len as usize);
+            let (mod_offset, mod_len) = ir.passive_graph.node_mod_range_for_node(
+                node,
+                snapshot.class_id,
+                snapshot.ascendancy_id,
+            );
+            let start = mod_offset as usize;
+            let end = start.saturating_add(mod_len as usize);
             if let Some(slice) = ir.mods.get(start..end) {
                 added_mods.extend_from_slice(slice);
             }
@@ -791,10 +809,12 @@ fn eval_tree_delta_with_mods(
     }
     for node_id in disconnected.iter() {
         if !nodes.contains(&node_id)
-            && let Some(node) = ir.passive_graph.node(node_id)
+            && let Some((mod_offset, mod_len)) =
+                ir.passive_graph
+                    .node_mod_range(node_id, snapshot.class_id, snapshot.ascendancy_id)
         {
-            let start = node.mod_offset as usize;
-            let end = start.saturating_add(node.mod_len as usize);
+            let start = mod_offset as usize;
+            let end = start.saturating_add(mod_len as usize);
             if let Some(slice) = ir.mods.get(start..end) {
                 added_mods.extend_from_slice(slice);
             }
@@ -1283,12 +1303,30 @@ fn optimize_supports_sweep(
             .then_with(|| a.1.cmp(&b.1))
     });
 
-    // Deduplicate support families so we don't stack e.g. RapidAttacks I + II + III redundantly.
+    // Deduplicate support families (using IR `gem_families` + normalized ID fallback)
+    // so we never stack e.g. RapidAttacks I + II + III or same-family gems.
     let mut unique_ranked: Vec<(String, bool)> = Vec::new();
     let mut seen_families = FxHashSet::default();
     for (_, id, is_lineage) in ranked {
-        let fam = normalize_support_family(&id);
-        if seen_families.insert(fam) {
+        let ir_families: Vec<String> = ir
+            .skills
+            .iter()
+            .find(|s| s.id == id || s.name == id)
+            .map(|s| {
+                s.gem_families
+                    .iter()
+                    .map(|f| f.to_ascii_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let norm_fam = normalize_support_family(&id);
+        let conflict = seen_families.contains(&norm_fam)
+            || ir_families.iter().any(|f| seen_families.contains(f));
+        if !conflict {
+            seen_families.insert(norm_fam);
+            for f in ir_families {
+                seen_families.insert(f);
+            }
             unique_ranked.push((id, is_lineage));
             if unique_ranked.len() >= 8 {
                 break;
@@ -1443,6 +1481,9 @@ fn clamp_skill_level_for_char(skill: Option<&SkillIr>, target_gem_lvl: u16, char
 
 fn choose_weapon_types(skill: Option<&SkillIr>, niche: &NicheKey) -> (&'static str, Option<&'static str>) {
     if let Some(s) = skill {
+        if !s.weapon_types.is_empty() && s.weapon_types.iter().all(|w| w == "None") {
+            return ("None", None);
+        }
         for wt in &s.weapon_types {
             match wt.as_str() {
                 "Quarterstaff" | "Staff" | "Warstaff" => return ("Quarterstaff", None),

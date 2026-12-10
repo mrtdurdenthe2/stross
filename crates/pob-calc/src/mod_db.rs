@@ -6,8 +6,8 @@
 //! `O(|delta|)` instead of `O(StatId::COUNT)`.
 
 use pob_ir::{
-    CompiledMod, GameIr, KeywordFlags, ModFlags, ModType, StatId, Tag, match_keyword_flags,
-    match_mod_flags,
+    CompiledMod, GameIr, KeywordFlags, ModFlags, ModType, SLOT_BODY_ARMOUR, SLOT_BOOTS,
+    SLOT_GLOVES, SLOT_HELMET, SLOT_WEAPON_2, StatId, Tag, match_keyword_flags, match_mod_flags,
 };
 
 /// Number of dense stat slots.
@@ -76,6 +76,16 @@ pub struct ModDbArrays {
     pub max_set: Box<[u64]>,
     /// Whether the corresponding `min_val` slot is populated.
     pub min_set: Box<[u64]>,
+    /// Per-slot increased defence modifiers `[slot][def]` where
+    /// `slot`: `0=Helmet, 1=BodyArmour, 2=Gloves, 3=Boots, 4=Weapon2` and
+    /// `def`: `0=Armour, 1=Evasion, 2=EnergyShield, 3=Ward`.
+    pub slot_inc: [[f64; 4]; 5],
+    /// Per-slot more defence multipliers `[slot][def]`.
+    pub slot_more: [[f64; 4]; 5],
+    /// Ailment-specific increased magnitude `[0=Poison, 1=Bleed, 2=Ignite]`.
+    pub ailment_mag_inc: [f64; 3],
+    /// Ailment-specific more magnitude multipliers `[0=Poison, 1=Bleed, 2=Ignite]`.
+    pub ailment_mag_more: [f64; 3],
 }
 
 impl Default for ModDbArrays {
@@ -99,6 +109,10 @@ impl ModDbArrays {
             override_set: vec![0; WORD_COUNT].into_boxed_slice(),
             max_set: vec![0; WORD_COUNT].into_boxed_slice(),
             min_set: vec![0; WORD_COUNT].into_boxed_slice(),
+            slot_inc: [[0.0; 4]; 5],
+            slot_more: [[1.0; 4]; 5],
+            ailment_mag_inc: [0.0; 3],
+            ailment_mag_more: [1.0; 3],
         }
     }
 
@@ -114,6 +128,10 @@ impl ModDbArrays {
         self.override_set.fill(0);
         self.max_set.fill(0);
         self.min_set.fill(0);
+        self.slot_inc = [[0.0; 4]; 5];
+        self.slot_more = [[1.0; 4]; 5];
+        self.ailment_mag_inc = [0.0; 3];
+        self.ailment_mag_more = [1.0; 3];
     }
 
     /// Copy another set of dense arrays into this one.
@@ -128,6 +146,10 @@ impl ModDbArrays {
         self.override_set.copy_from_slice(&other.override_set);
         self.max_set.copy_from_slice(&other.max_set);
         self.min_set.copy_from_slice(&other.min_set);
+        self.slot_inc = other.slot_inc;
+        self.slot_more = other.slot_more;
+        self.ailment_mag_inc = other.ailment_mag_inc;
+        self.ailment_mag_more = other.ailment_mag_more;
     }
 
     /// Reset a single slot to its pristine defaults.
@@ -404,12 +426,130 @@ impl ModDbArrays {
             ModType::List => {}
         }
     }
+
+    /// Apply a slot-scoped defence modifier (`SlotName` tag).
+    pub fn apply_slot_local(&mut self, compiled: CompiledMod, slot_mask: u8) {
+        let def_mask = slot_defence_mask(compiled.stat_id());
+        if def_mask == 0 {
+            return;
+        }
+        let val = f64::from(compiled.value);
+        for (slot_idx, bit) in [
+            SLOT_HELMET,
+            SLOT_BODY_ARMOUR,
+            SLOT_GLOVES,
+            SLOT_BOOTS,
+            SLOT_WEAPON_2,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if (slot_mask & bit) == 0 {
+                continue;
+            }
+            for def_idx in 0..4 {
+                if (def_mask & (1 << def_idx)) == 0 {
+                    continue;
+                }
+                match compiled.mod_type {
+                    ModType::Inc => self.slot_inc[slot_idx][def_idx] += val,
+                    ModType::More => self.slot_more[slot_idx][def_idx] *= 1.0 + val / 100.0,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Remove a slot-scoped defence modifier (`SlotName` tag).
+    pub fn remove_slot_local(&mut self, compiled: CompiledMod, slot_mask: u8) {
+        let def_mask = slot_defence_mask(compiled.stat_id());
+        if def_mask == 0 {
+            return;
+        }
+        let val = f64::from(compiled.value);
+        for (slot_idx, bit) in [
+            SLOT_HELMET,
+            SLOT_BODY_ARMOUR,
+            SLOT_GLOVES,
+            SLOT_BOOTS,
+            SLOT_WEAPON_2,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if (slot_mask & bit) == 0 {
+                continue;
+            }
+            for def_idx in 0..4 {
+                if (def_mask & (1 << def_idx)) == 0 {
+                    continue;
+                }
+                match compiled.mod_type {
+                    ModType::Inc => self.slot_inc[slot_idx][def_idx] -= val,
+                    ModType::More => {
+                        let factor = 1.0 + val / 100.0;
+                        if factor != 0.0 {
+                            self.slot_more[slot_idx][def_idx] /= factor;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Apply an ailment-specific magnitude modifier (`0b001=Poison, 0b010=Bleed, 0b100=Ignite`).
+    pub fn apply_ailment_mag(&mut self, mod_type: ModType, value: f64, ailment_mask: u8) {
+        for idx in 0..3 {
+            if (ailment_mask & (1 << idx)) == 0 {
+                continue;
+            }
+            match mod_type {
+                ModType::Inc => self.ailment_mag_inc[idx] += value,
+                ModType::More => self.ailment_mag_more[idx] *= 1.0 + value / 100.0,
+                _ => {}
+            }
+        }
+    }
+
+    /// Remove an ailment-specific magnitude modifier.
+    pub fn remove_ailment_mag(&mut self, mod_type: ModType, value: f64, ailment_mask: u8) {
+        for idx in 0..3 {
+            if (ailment_mask & (1 << idx)) == 0 {
+                continue;
+            }
+            match mod_type {
+                ModType::Inc => self.ailment_mag_inc[idx] -= value,
+                ModType::More => {
+                    let factor = 1.0 + value / 100.0;
+                    if factor != 0.0 {
+                        self.ailment_mag_more[idx] /= factor;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[inline]
+const fn slot_defence_mask(stat: StatId) -> u8 {
+    match stat {
+        StatId::Armour => 0b0001,
+        StatId::Evasion => 0b0010,
+        StatId::EnergyShield => 0b0100,
+        StatId::Ward => 0b1000,
+        StatId::ArmourAndEvasion => 0b0011,
+        StatId::ArmourAndEnergyShield => 0b0101,
+        StatId::EvasionAndEnergyShield => 0b0110,
+        _ => 0,
+    }
 }
 
 /// Dense bitset of PoE2 skill type ids used by `Tag::SkillType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SkillTypes {
-    words: [u64; 4],
+    words: [u64; 5],
 }
 
 impl SkillTypes {
@@ -441,6 +581,10 @@ pub struct EvalContext {
     pub skill_types: SkillTypes,
     /// Weapon set (1 or 2).
     pub weapon_set: u8,
+    /// Interned `tag_strings` index for `"enemy"` (`u32::MAX` if unused).
+    pub enemy_actor_id: u32,
+    /// Target enemy distance in tenths of a metre (PoB2 default = 15 = 1.5m).
+    pub enemy_distance: u32,
     /// Whether the main skill is an attack.
     pub is_attack: bool,
     /// Whether the main skill is melee.
@@ -462,6 +606,8 @@ impl Default for EvalContext {
             keyword_flags: KeywordFlags::empty(),
             skill_types: SkillTypes::default(),
             weapon_set: 1,
+            enemy_actor_id: u32::MAX,
+            enemy_distance: 15,
             is_attack: false,
             is_melee: false,
             is_projectile: false,
@@ -506,11 +652,16 @@ impl ConditionTable {
 
     /// Set a condition by name.
     pub fn set_name(&mut self, ir: &GameIr, name: &str, value: bool) {
-        let Some(id) = ir
+        let id = ir
             .tag_strings
-            .iter()
-            .position(|candidate| candidate == name)
-        else {
+            .binary_search_by(|candidate| candidate.as_str().cmp(name))
+            .ok()
+            .or_else(|| {
+                (ir.tag_strings.len() <= 16)
+                    .then(|| ir.tag_strings.iter().position(|candidate| candidate == name))
+                    .flatten()
+            });
+        let Some(id) = id else {
             return;
         };
         let Ok(id) = u32::try_from(id) else {
@@ -559,11 +710,16 @@ impl MultiplierTable {
 
     /// Set a multiplier by name.
     pub fn set_name(&mut self, ir: &GameIr, name: &str, value: f64) {
-        let Some(id) = ir
+        let id = ir
             .tag_strings
-            .iter()
-            .position(|candidate| candidate == name)
-        else {
+            .binary_search_by(|candidate| candidate.as_str().cmp(name))
+            .ok()
+            .or_else(|| {
+                (ir.tag_strings.len() <= 16)
+                    .then(|| ir.tag_strings.iter().position(|candidate| candidate == name))
+                    .flatten()
+            });
+        let Some(id) = id else {
             return;
         };
         let Ok(id) = u32::try_from(id) else {
@@ -595,6 +751,15 @@ pub enum ScaleTag {
         /// Maximum multiplier (zero means unlimited).
         limit: f64,
     },
+    /// Scale by the sum of up to 3 stats.
+    PerStatList {
+        /// Driver stats (`0` = unused).
+        stats: [u16; 3],
+        /// Divisor applied before flooring.
+        div: f64,
+        /// Maximum multiplier (zero means unlimited).
+        limit: f64,
+    },
     /// Scale by a multiplier variable.
     Multiplier {
         /// Interned multiplier name.
@@ -610,7 +775,18 @@ pub enum ScaleTag {
         stat: u16,
         /// Threshold value.
         threshold: f64,
-        /// When true the modifier applies above the threshold.
+        /// When true the modifier applies at or below the threshold (`upper = true`).
+        upper: bool,
+    },
+    /// Gate the modifier on a multiplier threshold.
+    MultiplierThreshold {
+        /// Interned actor name (`u32::MAX` for player).
+        actor_id: u32,
+        /// Interned multiplier variable name.
+        var_id: u32,
+        /// Threshold value.
+        threshold: f64,
+        /// When true, fails if multiplier > threshold (`upper = true`); otherwise `< threshold`.
         upper: bool,
     },
 }
@@ -630,6 +806,9 @@ pub struct DynamicMod {
     pub scales: [ScaleTag; MAX_SCALES],
     /// Number of populated scaling rules.
     pub scale_len: u8,
+    /// Optional ailment-magnitude bitmask (`0` = normal dense stat array,
+    /// `0b001` = Poison, `0b010` = Bleed, `0b100` = Ignite).
+    pub ailment_mask: u8,
 }
 
 impl Default for DynamicMod {
@@ -640,6 +819,7 @@ impl Default for DynamicMod {
             value: 0.0,
             scales: [ScaleTag::None; MAX_SCALES],
             scale_len: 0,
+            ailment_mask: 0,
         }
     }
 }
@@ -669,6 +849,20 @@ impl DynamicMod {
                     }
                     value *= mult;
                 }
+                ScaleTag::PerStatList { stats, div, limit } => {
+                    let base: f64 = stats
+                        .iter()
+                        .copied()
+                        .filter(|&s| s != 0)
+                        .map(|s| arrays.total_index(s as usize))
+                        .sum();
+                    let divisor = if div == 0.0 { 1.0 } else { div };
+                    let mut mult = (base / divisor + 0.0001).floor();
+                    if limit > 0.0 {
+                        mult = mult.min(limit);
+                    }
+                    value *= mult;
+                }
                 ScaleTag::Multiplier { var_id, div, limit } => {
                     let base = multipliers.get(var_id);
                     let divisor = if div == 0.0 { 1.0 } else { div };
@@ -688,6 +882,21 @@ impl DynamicMod {
                         return None;
                     }
                 }
+                ScaleTag::MultiplierThreshold {
+                    actor_id,
+                    var_id,
+                    threshold,
+                    upper,
+                } => {
+                    let val = if actor_id == u32::MAX {
+                        multipliers.get(var_id)
+                    } else {
+                        0.0
+                    };
+                    if (!upper && val < threshold) || (upper && val > threshold) {
+                        return None;
+                    }
+                }
             }
         }
         Some(value)
@@ -699,6 +908,20 @@ impl DynamicMod {
 pub enum ModDisposition {
     /// Apply directly to the dense arrays.
     Apply(CompiledMod),
+    /// Apply to per-slot defence buckets (`SlotName` tag).
+    SlotLocal {
+        /// Modifier to apply per slot.
+        compiled: CompiledMod,
+        /// Bitmask of `SLOT_*` targets.
+        slot_mask: u8,
+    },
+    /// Apply to ailment-specific magnitude buckets (`Poison`/`Bleed`/`Ignite`).
+    AilmentMag {
+        /// Modifier to apply per matching damaging ailment.
+        compiled: CompiledMod,
+        /// Bitmask of `0b001=Poison, 0b010=Bleed, 0b100=Ignite`.
+        ailment_mask: u8,
+    },
     /// Apply after the static dense pass, using current stat totals.
     Dynamic(DynamicMod),
     /// Skip (filtered out or unsupported).
@@ -711,15 +934,28 @@ pub enum ModDisposition {
 pub struct ModApplier<'a> {
     /// Evaluation context.
     pub ctx: EvalContext,
-    /// Active conditions.
+    /// Active player conditions.
     pub conditions: &'a ConditionTable,
+    /// Active enemy conditions (for `ActorCondition` with `actor = "enemy"`).
+    pub enemy_conditions: Option<&'a ConditionTable>,
 }
 
 impl<'a> ModApplier<'a> {
     /// Create a new applier.
     #[must_use]
     pub fn new(ctx: EvalContext, conditions: &'a ConditionTable) -> Self {
-        Self { ctx, conditions }
+        Self {
+            ctx,
+            conditions,
+            enemy_conditions: None,
+        }
+    }
+
+    /// Attach enemy conditions for evaluating `ActorCondition` with `actor = "enemy"`.
+    #[must_use]
+    pub fn with_enemy_conditions(mut self, enemy_conditions: &'a ConditionTable) -> Self {
+        self.enemy_conditions = Some(enemy_conditions);
+        self
     }
 
     /// Classify a compiled modifier.
@@ -728,26 +964,56 @@ impl<'a> ModApplier<'a> {
         if compiled.stat_id() == StatId::Unknown {
             return ModDisposition::Skip;
         }
-        if !match_mod_flags(
+        let matches_hit = match_mod_flags(
             self.ctx.mod_flags,
             ModFlags::from_bits_truncate(compiled.flags),
-        ) {
-            return ModDisposition::Skip;
-        }
-        if !match_keyword_flags(
+        ) && match_keyword_flags(
             self.ctx.keyword_flags,
             KeywordFlags::from_bits_truncate(compiled.keyword_flags),
-        ) {
-            return ModDisposition::Skip;
+        );
+        let mut ailment_mask = 0_u8;
+        if !matches_hit {
+            if compiled.stat_id() != StatId::AilmentMagnitude {
+                return ModDisposition::Skip;
+            }
+            let dot_flags = ModFlags::Dot
+                | ModFlags::Ailment
+                | (self.ctx.mod_flags & ModFlags::WeaponMask)
+                | if self.ctx.mod_flags.contains(ModFlags::Melee) {
+                    ModFlags::MeleeHit
+                } else {
+                    ModFlags::empty()
+                };
+            if !match_mod_flags(dot_flags, ModFlags::from_bits_truncate(compiled.flags)) {
+                return ModDisposition::Skip;
+            }
+            let base_kw = self.ctx.keyword_flags - KeywordFlags::Hit;
+            let mod_kw = KeywordFlags::from_bits_truncate(compiled.keyword_flags);
+            let ailment_kws = [
+                KeywordFlags::Poison | KeywordFlags::Ailment | KeywordFlags::ChaosDot,
+                KeywordFlags::Bleed | KeywordFlags::Ailment | KeywordFlags::PhysicalDot,
+                KeywordFlags::Ignite | KeywordFlags::Ailment | KeywordFlags::FireDot,
+            ];
+            for (idx, extra_kw) in ailment_kws.into_iter().enumerate() {
+                if match_keyword_flags(base_kw | extra_kw, mod_kw) {
+                    ailment_mask |= 1 << idx;
+                }
+            }
+            if ailment_mask == 0 {
+                return ModDisposition::Skip;
+            }
         }
 
+        let mut compiled = compiled;
         let mut dynamic = DynamicMod {
             stat: compiled.stat,
             mod_type: compiled.mod_type,
             value: f64::from(compiled.value),
+            ailment_mask,
             ..DynamicMod::default()
         };
         let mut needs_dynamic = false;
+        let mut slot_mask = 0_u8;
 
         for tag in compiled.tags(&ir.tags) {
             match *tag {
@@ -756,13 +1022,72 @@ impl<'a> ModApplier<'a> {
                         return ModDisposition::Skip;
                     }
                 }
-                Tag::ActorCondition { var_id, neg, .. } => {
-                    if self.conditions.get(var_id) == neg {
+                Tag::ActorCondition {
+                    actor_id,
+                    var_id,
+                    neg,
+                } => {
+                    let active = if actor_id == self.ctx.enemy_actor_id {
+                        self.enemy_conditions.is_some_and(|t| t.get(var_id))
+                    } else {
+                        self.conditions.get(var_id)
+                    };
+                    if active == neg {
+                        return ModDisposition::Skip;
+                    }
+                }
+                Tag::ConditionAny {
+                    actor_id,
+                    var_ids,
+                    neg,
+                } => {
+                    let table = if actor_id == u32::MAX {
+                        Some(self.conditions)
+                    } else if actor_id == self.ctx.enemy_actor_id {
+                        self.enemy_conditions
+                    } else {
+                        Some(self.conditions)
+                    };
+                    let any_match = var_ids
+                        .iter()
+                        .copied()
+                        .any(|vid| vid != u32::MAX && table.is_some_and(|t| t.get(vid)));
+                    if any_match == neg {
                         return ModDisposition::Skip;
                     }
                 }
                 Tag::SkillType { skill_type, neg } => {
                     if self.ctx.skill_types.contains(skill_type) == neg {
+                        return ModDisposition::Skip;
+                    }
+                }
+                Tag::SkillTypeList { skill_types, neg } => {
+                    let any_match = skill_types
+                        .iter()
+                        .copied()
+                        .any(|st| st != 0 && self.ctx.skill_types.contains(st));
+                    if any_match == neg {
+                        return ModDisposition::Skip;
+                    }
+                }
+                Tag::SlotName {
+                    slot_mask: tag_mask,
+                    neg,
+                } => {
+                    let eff = if neg {
+                        (!tag_mask) & 0b0001_1111
+                    } else {
+                        tag_mask & 0b0001_1111
+                    };
+                    if eff == 0 || slot_defence_mask(compiled.stat_id()) == 0 {
+                        return ModDisposition::Skip;
+                    }
+                    slot_mask = if slot_mask == 0 {
+                        eff
+                    } else {
+                        slot_mask & eff
+                    };
+                    if slot_mask == 0 {
                         return ModDisposition::Skip;
                     }
                 }
@@ -791,11 +1116,61 @@ impl<'a> ModApplier<'a> {
                     });
                     needs_dynamic = true;
                 }
+                Tag::PerStatList { stats, div, limit } => {
+                    dynamic.push_scale(ScaleTag::PerStatList {
+                        stats,
+                        div: f64::from(div),
+                        limit: f64::from(limit),
+                    });
+                    needs_dynamic = true;
+                }
+                Tag::DistanceRamp { dists, mults, len } => {
+                    if len == 0 {
+                        return ModDisposition::Skip;
+                    }
+                    let d = self.ctx.enemy_distance as f32;
+                    let count = usize::from(len).min(3);
+                    let factor = if d <= dists[0] {
+                        mults[0]
+                    } else if d >= dists[count - 1] {
+                        mults[count - 1]
+                    } else {
+                        let mut f = mults[count - 1];
+                        for i in 0..count - 1 {
+                            if d <= dists[i + 1] {
+                                let span = dists[i + 1] - dists[i];
+                                f = if span.abs() > f32::EPSILON {
+                                    mults[i] + (mults[i + 1] - mults[i]) * (d - dists[i]) / span
+                                } else {
+                                    mults[i]
+                                };
+                                break;
+                            }
+                        }
+                        f
+                    };
+                    compiled.value *= factor;
+                    dynamic.value *= f64::from(factor);
+                }
                 Tag::Multiplier { var_id, div, limit } => {
                     dynamic.push_scale(ScaleTag::Multiplier {
                         var_id,
                         div: f64::from(div),
                         limit: f64::from(limit),
+                    });
+                    needs_dynamic = true;
+                }
+                Tag::MultiplierThreshold {
+                    actor_id,
+                    var_id,
+                    threshold,
+                    upper,
+                } => {
+                    dynamic.push_scale(ScaleTag::MultiplierThreshold {
+                        actor_id,
+                        var_id,
+                        threshold: f64::from(threshold),
+                        upper,
                     });
                     needs_dynamic = true;
                 }
@@ -811,8 +1186,18 @@ impl<'a> ModApplier<'a> {
             }
         }
 
-        if needs_dynamic {
+        if slot_mask != 0 {
+            ModDisposition::SlotLocal {
+                compiled,
+                slot_mask,
+            }
+        } else if needs_dynamic {
             ModDisposition::Dynamic(dynamic)
+        } else if ailment_mask != 0 {
+            ModDisposition::AilmentMag {
+                compiled,
+                ailment_mask,
+            }
         } else {
             ModDisposition::Apply(compiled)
         }
@@ -869,16 +1254,47 @@ impl ModDb {
         ctx: EvalContext,
         conditions: &mut ConditionTable,
     ) {
+        self.add_mod_with_enemy(ir, compiled, ctx, conditions, None);
+    }
+
+    /// Add a compiled modifier with explicit enemy conditions for `ActorCondition`.
+    pub fn add_mod_with_enemy(
+        &mut self,
+        ir: &GameIr,
+        compiled: CompiledMod,
+        ctx: EvalContext,
+        conditions: &mut ConditionTable,
+        enemy_conditions: Option<&ConditionTable>,
+    ) {
         if ModApplier::needs_conditional_buffer(&compiled) {
             self.conditional.push(compiled);
         }
-        let applier = ModApplier::new(ctx, conditions);
+        let mut applier = ModApplier::new(ctx, conditions);
+        if let Some(enemy) = enemy_conditions {
+            applier = applier.with_enemy_conditions(enemy);
+        }
         match applier.classify(ir, compiled) {
             ModDisposition::Apply(modifier) => {
                 if modifier.stat_id() != StatId::Unknown {
                     self.arrays.apply_mod(modifier);
                     self.apply_condition_flag(ir, modifier, conditions);
                 }
+            }
+            ModDisposition::SlotLocal {
+                compiled: modifier,
+                slot_mask,
+            } => {
+                self.arrays.apply_slot_local(modifier, slot_mask);
+            }
+            ModDisposition::AilmentMag {
+                compiled: modifier,
+                ailment_mask,
+            } => {
+                self.arrays.apply_ailment_mag(
+                    modifier.mod_type,
+                    f64::from(modifier.value),
+                    ailment_mask,
+                );
             }
             ModDisposition::Dynamic(modifier) => self.dynamic.push(modifier),
             ModDisposition::Skip => {}
@@ -1042,7 +1458,9 @@ impl DenseSnapshot {
                         total += value;
                     }
                 }
-                ModDisposition::Skip => {}
+                ModDisposition::SlotLocal { .. }
+                | ModDisposition::AilmentMag { .. }
+                | ModDisposition::Skip => {}
             }
         }
         total
@@ -1101,14 +1519,18 @@ pub struct ScratchEval {
     pub dirty: Vec<u16>,
     /// Bitset mirror of `dirty`.
     pub dirty_bits: Box<[u64]>,
+    /// Whether any slot-local defence modifiers were applied to this scratchpad.
+    pub slot_dirty: bool,
+    /// Whether any ailment-specific magnitude modifiers were applied to this scratchpad.
+    pub ailment_dirty: bool,
     /// Snapshot this scratch was last synchronised with.
     pub snapshot_id: u64,
     /// Working condition table.
     pub conditions: ConditionTable,
     /// Working multiplier table.
     pub multipliers: MultiplierTable,
-    /// Values applied by the current dynamic pass, in application order.
-    pub dynamic_trace: Vec<(u16, ModType, f64)>,
+    /// Values applied by the current dynamic pass, in application order (`ailment_mask == 0` for normal).
+    pub dynamic_trace: Vec<(u16, ModType, f64, u8)>,
     /// Reusable storage for pass-1 dynamic values.
     pub dynamic_values: Vec<f64>,
     /// Reusable storage for pass-2 fixpoint check dynamic values.
@@ -1130,6 +1552,8 @@ impl ScratchEval {
             dirty: Vec::with_capacity(STAT_COUNT),
             dirty_bits: vec![0; WORD_COUNT].into_boxed_slice(),
             snapshot_id: u64::MAX,
+            slot_dirty: false,
+            ailment_dirty: false,
             conditions: ConditionTable::new(0),
             multipliers: MultiplierTable::new(0),
             dynamic_trace: Vec::with_capacity(1024),
@@ -1178,7 +1602,19 @@ impl ScratchEval {
                 *word = 0;
             }
             self.dirty.clear();
+            self.slot_dirty = false;
+            self.ailment_dirty = false;
             return;
+        }
+        if self.slot_dirty {
+            self.arrays.slot_inc = snapshot.arrays.slot_inc;
+            self.arrays.slot_more = snapshot.arrays.slot_more;
+            self.slot_dirty = false;
+        }
+        if self.ailment_dirty {
+            self.arrays.ailment_mag_inc = snapshot.arrays.ailment_mag_inc;
+            self.arrays.ailment_mag_more = snapshot.arrays.ailment_mag_more;
+            self.ailment_dirty = false;
         }
         for index in 0..self.dirty.len() {
             let slot = self.dirty[index] as usize;
@@ -1200,18 +1636,63 @@ impl ScratchEval {
     pub fn apply_dynamic_tracked(&mut self, index: usize, mod_type: ModType, value: f64) {
         self.apply_index(index, mod_type, value);
         if let Ok(index) = u16::try_from(index) {
-            self.dynamic_trace.push((index, mod_type, value));
+            self.dynamic_trace.push((index, mod_type, value, 0));
+        }
+    }
+
+    /// Apply a dynamic modifier (supporting `ailment_mask != 0`) and record it for rollback.
+    #[inline]
+    pub fn apply_dynamic_mod_tracked(&mut self, dynamic: &DynamicMod, value: f64) {
+        if dynamic.ailment_mask != 0 {
+            self.apply_ailment_mag(dynamic.mod_type, value, dynamic.ailment_mask);
+            self.dynamic_trace
+                .push((dynamic.stat, dynamic.mod_type, value, dynamic.ailment_mask));
+        } else {
+            self.apply_dynamic_tracked(dynamic.stat as usize, dynamic.mod_type, value);
         }
     }
 
     /// Undo every value applied by the current dynamic pass.
     pub fn rollback_dynamic(&mut self) {
         for idx in (0..self.dynamic_trace.len()).rev() {
-            let (index, mod_type, value) = self.dynamic_trace[idx];
-            self.arrays.remove_index(index as usize, mod_type, value);
-            self.mark_dirty(index as usize);
+            let (index, mod_type, value, ailment_mask) = self.dynamic_trace[idx];
+            if ailment_mask != 0 {
+                self.arrays.remove_ailment_mag(mod_type, value, ailment_mask);
+                self.ailment_dirty = true;
+            } else {
+                self.arrays.remove_index(index as usize, mod_type, value);
+                self.mark_dirty(index as usize);
+            }
         }
         self.dynamic_trace.clear();
+    }
+
+    /// Apply a slot-local defence modifier and mark slot arrays dirty.
+    #[inline]
+    pub fn apply_slot_local(&mut self, compiled: CompiledMod, slot_mask: u8) {
+        self.arrays.apply_slot_local(compiled, slot_mask);
+        self.slot_dirty = true;
+    }
+
+    /// Remove a slot-local defence modifier and mark slot arrays dirty.
+    #[inline]
+    pub fn remove_slot_local(&mut self, compiled: CompiledMod, slot_mask: u8) {
+        self.arrays.remove_slot_local(compiled, slot_mask);
+        self.slot_dirty = true;
+    }
+
+    /// Apply an ailment-specific magnitude modifier and mark ailment arrays dirty.
+    #[inline]
+    pub fn apply_ailment_mag(&mut self, mod_type: ModType, value: f64, ailment_mask: u8) {
+        self.arrays.apply_ailment_mag(mod_type, value, ailment_mask);
+        self.ailment_dirty = true;
+    }
+
+    /// Remove an ailment-specific magnitude modifier and mark ailment arrays dirty.
+    #[inline]
+    pub fn remove_ailment_mag(&mut self, mod_type: ModType, value: f64, ailment_mask: u8) {
+        self.arrays.remove_ailment_mag(mod_type, value, ailment_mask);
+        self.ailment_dirty = true;
     }
 
     /// Apply a raw compiled modifier to the working arrays.

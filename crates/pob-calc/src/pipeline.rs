@@ -51,6 +51,12 @@ const MAX_DELTA_DYNAMIC: usize = 32;
 const ENEMY_PHYS_REDUCTION_CAP: f64 = 75.0;
 /// PoB2 `data.misc.NegArmourDmgBonusCap`.
 const NEG_ARMOUR_DAMAGE_BONUS_CAP: f64 = 100.0;
+/// PoB2 `data.misc.ServerTickRate` (30.3030... ticks per second).
+const SERVER_TICK_RATE: f64 = 1.0 / 0.033;
+/// PoB2 `Data.lua` unarmed base attack rate.
+const UNARMED_ATTACK_RATE: f64 = 1.65;
+/// PoB2 `Data/Misc.lua` `unarmed_base_critical_strike_chance / 100`.
+const UNARMED_CRIT_CHANCE: f64 = 5.0;
 
 /// A resolved main skill.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -99,6 +105,20 @@ pub struct SkillSnapshot {
     pub can_cull: bool,
     /// Whether the skill displays average damage instead of DPS.
     pub show_average: bool,
+    /// Cooldown in seconds (from active skill or support gem).
+    pub cooldown: f64,
+    /// Stored cooldown uses (`<= 1` snaps cooldown to server ticks).
+    pub stored_uses: u16,
+    /// Hit time multiplier relative to attack/cast time (`0.0` = `1.0`).
+    pub hit_time_multiplier: f64,
+    /// Minimum channel time in seconds (`0.0` if none).
+    pub min_channel_time: f64,
+    /// Whether the skill exclusively requires Unarmed (`weapon_types == ["None"]`).
+    pub is_unarmed_only: bool,
+    /// Whether the skill is triggered.
+    pub is_triggered: bool,
+    /// Whether the skill is a mine.
+    pub is_mine: bool,
     /// PoE2 skill type ids.
     pub skill_types: Vec<u16>,
     /// Keyword flags derived from gem tags.
@@ -110,6 +130,8 @@ pub struct SkillSnapshot {
 pub struct CalcSnapshot {
     /// Dense modifier state.
     pub dense: DenseSnapshot,
+    /// Enemy condition table (`ActorCondition` with `actor = "enemy"`).
+    pub enemy_conditions: ConditionTable,
     /// Evaluation context.
     pub ctx: EvalContext,
     /// Enemy configuration.
@@ -310,17 +332,33 @@ impl CalcEngine {
         weapon_sets[(set as usize).saturating_sub(1)].dual_wield_mode =
             input.main_skill.dual_wield_mode;
         let skill = resolve_skill(ir, &input.main_skill);
-        let ctx = build_context(&skill, &weapon_set, set);
+        let mut ctx = build_context(&skill, &weapon_set, set);
+        ctx.enemy_actor_id = ir
+            .tag_strings
+            .iter()
+            .position(|s| s == "enemy")
+            .and_then(|i| u32::try_from(i).ok())
+            .unwrap_or(u32::MAX);
+        ctx.enemy_distance = input.enemy_config.enemy_distance.max(0.0).round() as u32;
         let mut conditions = ConditionTable::new(ir.tag_strings.len());
+        let mut enemy_conditions = ConditionTable::new(ir.tag_strings.len());
         conditions.set_name(ir, "Effective", true);
         conditions.set_name(ir, "MainHandAttack", true);
         conditions.set_name(ir, "Condition:MainHandAttack", true);
+        conditions.set_name(ir, if set == 2 { "WeaponSet2" } else { "WeaponSet1" }, true);
         if input.enemy_config.enemy_is_unique {
             conditions.set_name(ir, "Unique", true);
             conditions.set_name(ir, "Condition:Unique", true);
             conditions.set_name(ir, "RareOrUnique", true);
             conditions.set_name(ir, "Condition:RareOrUnique", true);
+            enemy_conditions.set_name(ir, "Unique", true);
+            enemy_conditions.set_name(ir, "RareOrUnique", true);
+            if input.enemy_config.enemy_distance <= 40.0 {
+                conditions.set_name(ir, "EnemyInPresence", true);
+                enemy_conditions.set_name(ir, "NearbyRareOrUniqueEnemy", true);
+            }
         }
+        populate_equipment_and_skill_conditions(ir, input, &weapon_set, &skill, &mut conditions);
         for condition in &input.earned_conditions.conditions {
             conditions.set_name(ir, condition, true);
             if let Some(stripped) = condition.strip_prefix("Condition:") {
@@ -334,24 +372,49 @@ impl CalcEngine {
         let mut db = ModDb::new();
         add_base_character(&mut db, ir, input, level);
         add_quest_rewards(&mut db, input.quest_rewards);
+        let slots_armour: f64 = equipment.defences.slots.iter().map(|s| s.armour).sum();
+        let slots_evasion: f64 = equipment.defences.slots.iter().map(|s| s.evasion).sum();
+        let slots_es: f64 = equipment.defences.slots.iter().map(|s| s.energy_shield).sum();
+        let slots_ward: f64 = equipment.defences.slots.iter().map(|s| s.ward).sum();
         db.arrays
-            .add_base(StatId::Armour, equipment.defences.armour);
+            .add_base(StatId::Armour, equipment.defences.armour - slots_armour);
         db.arrays
-            .add_base(StatId::Evasion, equipment.defences.evasion);
+            .add_base(StatId::Evasion, equipment.defences.evasion - slots_evasion);
         db.arrays
-            .add_base(StatId::EnergyShield, equipment.defences.energy_shield);
-        db.arrays.add_base(StatId::Ward, equipment.defences.ward);
+            .add_base(StatId::EnergyShield, equipment.defences.energy_shield - slots_es);
+        db.arrays
+            .add_base(StatId::Ward, equipment.defences.ward - slots_ward);
         db.arrays
             .add_base(StatId::BlockChance, equipment.defences.block_chance);
         db.arrays
             .add_base(StatId::Spirit, equipment.defences.spirit);
+        db.arrays
+            .add_base(StatId::ArmourOnWeapon2, equipment.defences.slots[4].armour);
+        db.arrays
+            .add_base(StatId::EvasionOnWeapon2, equipment.defences.slots[4].evasion);
 
         for compiled in &equipment.global_mods {
-            db.add_mod(ir, *compiled, ctx, &mut conditions);
+            db.add_mod_with_enemy(ir, *compiled, ctx, &mut conditions, Some(&enemy_conditions));
         }
-        add_tree_nodes(ir, &mut db, input, set, ctx, &mut conditions);
-        add_skill_mods(ir, &mut db, input, ctx, &mut conditions);
-        add_loadout_1_0_mods(ir, &mut db, input, set, ctx, &mut conditions);
+        add_tree_nodes(
+            ir,
+            &mut db,
+            input,
+            set,
+            ctx,
+            &mut conditions,
+            &enemy_conditions,
+        );
+        add_skill_mods(ir, &mut db, input, ctx, &mut conditions, &enemy_conditions);
+        add_loadout_1_0_mods(
+            ir,
+            &mut db,
+            input,
+            set,
+            ctx,
+            &mut conditions,
+            &enemy_conditions,
+        );
 
         let persistent_spirit_ws1: f64 = input
             .persistent_spirit_skills
@@ -377,6 +440,18 @@ impl CalcEngine {
         let mut resolved_skill = skill;
         resolved_skill.conversion = conversion;
         resolved_skill.gain = gain;
+        for support in &input.main_skill.supports {
+            let Some(sup_ir) = find_skill(ir, &support.skill_id) else {
+                continue;
+            };
+            if let Some(ss) = sup_ir.stat_sets.first()
+                && ss.cooldown > 0.0
+                && resolved_skill.cooldown <= 0.0
+            {
+                resolved_skill.cooldown = f64::from(ss.cooldown);
+                resolved_skill.stored_uses = ss.stored_uses;
+            }
+        }
 
         let item_requirements = collect_item_requirements(ir, &input.items, set);
         let supports: Vec<(u16, bool)> = input
@@ -401,7 +476,8 @@ impl CalcEngine {
                 support_mana_multiplier *= 1.0 + f64::from(level.mana_multiplier) / 100.0;
             }
         }
-        let support_mana_multiplier = lua_round_dec(support_mana_multiplier, 2);
+        // PoB2 floors SupportManaMultiplier at 4 decimal places (`floor(..., 4)`).
+        let support_mana_multiplier = (support_mana_multiplier * 10_000.0).floor() / 10_000.0;
         let mut static_legality = LegalityReport::new();
         validate_affix_counts(&input.items, &mut static_legality);
         validate_charms(input.charms.len(), &mut static_legality);
@@ -437,6 +513,7 @@ impl CalcEngine {
                 conditions,
                 multipliers,
             },
+            enemy_conditions,
             ctx,
             enemy: input.enemy_config,
             weapons: weapon_sets,
@@ -470,13 +547,26 @@ impl CalcEngine {
         scratch: &mut ScratchEval,
     ) -> CalcOutput {
         scratch.reset_from_snapshot(&snapshot.dense);
-        let applier = ModApplier::new(snapshot.ctx, &snapshot.dense.conditions);
+        let applier = ModApplier::new(snapshot.ctx, &snapshot.dense.conditions)
+            .with_enemy_conditions(&snapshot.enemy_conditions);
         let mut delta_dynamic = [DynamicMod::default(); MAX_DELTA_DYNAMIC];
         let mut delta_dynamic_len = 0_usize;
 
         for compiled in added_mods {
             match applier.classify(ir, *compiled) {
                 ModDisposition::Apply(modifier) => scratch.apply_compiled(modifier),
+                ModDisposition::SlotLocal {
+                    compiled: modifier,
+                    slot_mask,
+                } => scratch.apply_slot_local(modifier, slot_mask),
+                ModDisposition::AilmentMag {
+                    compiled: modifier,
+                    ailment_mask,
+                } => scratch.apply_ailment_mag(
+                    modifier.mod_type,
+                    f64::from(modifier.value),
+                    ailment_mask,
+                ),
                 ModDisposition::Dynamic(dynamic) => {
                     if delta_dynamic_len < MAX_DELTA_DYNAMIC {
                         delta_dynamic[delta_dynamic_len] = dynamic;
@@ -487,8 +577,21 @@ impl CalcEngine {
             }
         }
         for compiled in removed_mods {
-            if let ModDisposition::Apply(modifier) = applier.classify(ir, *compiled) {
-                scratch.remove_compiled(modifier);
+            match applier.classify(ir, *compiled) {
+                ModDisposition::Apply(modifier) => scratch.remove_compiled(modifier),
+                ModDisposition::SlotLocal {
+                    compiled: modifier,
+                    slot_mask,
+                } => scratch.remove_slot_local(modifier, slot_mask),
+                ModDisposition::AilmentMag {
+                    compiled: modifier,
+                    ailment_mask,
+                } => scratch.remove_ailment_mag(
+                    modifier.mod_type,
+                    f64::from(modifier.value),
+                    ailment_mask,
+                ),
+                ModDisposition::Dynamic(_) | ModDisposition::Skip => {}
             }
         }
 
@@ -568,6 +671,135 @@ fn add_quest_rewards(db: &mut ModDb, rewards: QuestRewards) {
     db.arrays.add_base(StatId::LightningResist, 10.0);
 }
 
+fn weapon_condition_info(item_type: &str) -> Option<(&'static str, bool, bool)> {
+    match item_type.to_ascii_lowercase().as_str() {
+        "claw" => Some(("UsingClaw", true, true)),
+        "dagger" => Some(("UsingDagger", true, true)),
+        "wand" => Some(("UsingWand", false, true)),
+        "one hand sword" | "sword" | "thrusting one hand sword" => {
+            Some(("UsingSword", true, true))
+        }
+        "one hand axe" | "axe" => Some(("UsingAxe", true, true)),
+        "one hand mace" | "mace" => Some(("UsingMace", true, true)),
+        "sceptre" => Some(("UsingSceptre", false, true)),
+        "spear" => Some(("UsingSpear", true, true)),
+        "flail" => Some(("UsingFlail", true, true)),
+        "bow" => Some(("UsingBow", false, false)),
+        "crossbow" => Some(("UsingCrossbow", false, false)),
+        "staff" | "quarterstaff" => Some(("UsingStaff", true, false)),
+        "warstaff" => Some(("UsingWarstaff", true, false)),
+        "two hand sword" => Some(("UsingSword", true, false)),
+        "two hand axe" => Some(("UsingAxe", true, false)),
+        "two hand mace" => Some(("UsingMace", true, false)),
+        "talisman" => Some(("UsingTalisman", true, false)),
+        _ => None,
+    }
+}
+
+fn populate_equipment_and_skill_conditions(
+    ir: &GameIr,
+    input: &CalcBuildInput,
+    weapon_set: &WeaponSetResolution,
+    skill: &SkillSnapshot,
+    conditions: &mut ConditionTable,
+) {
+    let set = input.effective_weapon_set();
+    let (main_item, off_item) = if set == 2 {
+        (&input.items.weapon1_swap, &input.items.weapon2_swap)
+    } else {
+        (&input.items.weapon1, &input.items.weapon2)
+    };
+    if let Some(off) = off_item {
+        let off_type = off.item_type.to_ascii_lowercase();
+        let resolved_type = if off_type.is_empty() {
+            find_base(ir, off)
+                .map(|b| b.item_type.to_ascii_lowercase())
+                .unwrap_or_default()
+        } else {
+            off_type
+        };
+        if resolved_type == "shield" || resolved_type == "buckler" {
+            conditions.set_name(ir, "UsingShield", true);
+        } else if resolved_type == "focus" {
+            conditions.set_name(ir, "UsingFocus", true);
+        }
+    } else {
+        conditions.set_name(ir, "OffHandIsEmpty", true);
+    }
+
+    if !weapon_set.main_hand.present || skill.is_unarmed_only {
+        conditions.set_name(ir, "Unarmed", true);
+        if off_item.is_none() && input.items.gloves.is_none() {
+            conditions.set_name(ir, "Unencumbered", true);
+        }
+    } else if let Some((flag_name, melee, one_hand)) =
+        weapon_condition_info(&weapon_set.main_hand.item_type)
+    {
+        conditions.set_name(ir, flag_name, true);
+        if melee {
+            conditions.set_name(ir, "UsingMeleeWeapon", true);
+        }
+        if one_hand {
+            conditions.set_name(ir, "UsingOneHandedWeapon", true);
+        } else {
+            conditions.set_name(ir, "UsingTwoHandedWeapon", true);
+        }
+        let is_martial = |item: Option<&crate::weapon::ParsedItem>| {
+            item.is_some_and(|it| {
+                it.base_weapon.is_some()
+                    || find_base(ir, it).is_some_and(|b| b.phys_max > 0.0 || b.aps_base > 0.0)
+            })
+        };
+        if is_martial(main_item.as_ref()) || is_martial(off_item.as_ref()) {
+            conditions.set_name(ir, "UsingMartialWeapon", true);
+        }
+    }
+
+    if weapon_set.dual_wield && !skill.is_unarmed_only {
+        conditions.set_name(ir, "DualWielding", true);
+        if let Some((flag_name, melee, one_hand)) =
+            weapon_condition_info(&weapon_set.off_hand.item_type)
+        {
+            conditions.set_name(ir, flag_name, true);
+            if melee {
+                conditions.set_name(ir, "UsingMeleeWeapon", true);
+            }
+            if one_hand {
+                conditions.set_name(ir, "UsingOneHandedWeapon", true);
+            } else {
+                conditions.set_name(ir, "UsingTwoHandedWeapon", true);
+            }
+        }
+    }
+
+    if input.items.helmet.is_some() {
+        conditions.set_name(ir, "UsingHelmet", true);
+    }
+    if input.items.body_armour.is_some() {
+        conditions.set_name(ir, "UsingBody Armour", true);
+    }
+    if input.items.gloves.is_some() {
+        conditions.set_name(ir, "UsingGloves", true);
+    }
+    if input.items.boots.is_some() {
+        conditions.set_name(ir, "UsingBoots", true);
+    }
+
+    if !skill.is_triggered && !skill.is_trap && !skill.is_mine {
+        if skill.is_attack {
+            conditions.set_name(ir, "AttackedRecently", true);
+        } else if skill.is_spell {
+            conditions.set_name(ir, "CastSpellRecently", true);
+        }
+        if skill.skill_types.contains(&34) {
+            conditions.set_name(ir, "UsedMovementSkillRecently", true);
+        }
+        if skill.skill_types.contains(&48) {
+            conditions.set_name(ir, "Channelling", true);
+        }
+    }
+}
+
 fn add_tree_nodes(
     ir: &GameIr,
     db: &mut ModDb,
@@ -575,6 +807,7 @@ fn add_tree_nodes(
     set: u8,
     ctx: EvalContext,
     conditions: &mut ConditionTable,
+    enemy_conditions: &ConditionTable,
 ) {
     let mut nodes = input.shared_nodes.to_vec();
     if set == 2 {
@@ -588,16 +821,19 @@ fn add_tree_nodes(
         }
     }
     for node_id in nodes {
-        let Some(node) = ir.passive_graph.node(node_id) else {
+        let Some((mod_offset, mod_len)) =
+            ir.passive_graph
+                .node_mod_range(node_id, input.class_id, input.ascendancy_id)
+        else {
             continue;
         };
-        let start = node.mod_offset as usize;
-        let end = start.saturating_add(node.mod_len as usize);
+        let start = mod_offset as usize;
+        let end = start.saturating_add(mod_len as usize);
         let Some(mods) = ir.mods.get(start..end) else {
             continue;
         };
         for compiled in mods {
-            db.add_mod(ir, *compiled, ctx, conditions);
+            db.add_mod_with_enemy(ir, *compiled, ctx, conditions, Some(enemy_conditions));
         }
     }
     // Flexible +5 STR/DEX/INT highway attribute pool assignments.
@@ -622,13 +858,14 @@ fn add_loadout_1_0_mods(
     set: u8,
     ctx: EvalContext,
     conditions: &mut ConditionTable,
+    enemy_conditions: &ConditionTable,
 ) {
     for charm in input.charms.iter().take(crate::input::MAX_CHARMS) {
         if !charm.active {
             continue;
         }
         for compiled in &charm.mods {
-            db.add_mod(ir, *compiled, ctx, conditions);
+            db.add_mod_with_enemy(ir, *compiled, ctx, conditions, Some(enemy_conditions));
         }
     }
     for flask in &input.flasks {
@@ -636,7 +873,7 @@ fn add_loadout_1_0_mods(
             continue;
         }
         for compiled in &flask.mods {
-            db.add_mod(ir, *compiled, ctx, conditions);
+            db.add_mod_with_enemy(ir, *compiled, ctx, conditions, Some(enemy_conditions));
         }
     }
     for skill in &input.persistent_spirit_skills {
@@ -649,7 +886,7 @@ fn add_loadout_1_0_mods(
             continue;
         }
         for compiled in &skill.mods {
-            db.add_mod(ir, *compiled, ctx, conditions);
+            db.add_mod_with_enemy(ir, *compiled, ctx, conditions, Some(enemy_conditions));
         }
     }
 }
@@ -660,6 +897,7 @@ fn add_skill_mods(
     input: &CalcBuildInput,
     ctx: EvalContext,
     conditions: &mut ConditionTable,
+    enemy_conditions: &ConditionTable,
 ) {
     let Some(skill) = find_skill(ir, &input.main_skill.skill_id) else {
         return;
@@ -670,7 +908,7 @@ fn add_skill_mods(
         .take(skill.mod_offset as usize + skill.mod_len as usize)
         .skip(skill.mod_offset as usize)
     {
-        db.add_mod(ir, *compiled, ctx, conditions);
+        db.add_mod_with_enemy(ir, *compiled, ctx, conditions, Some(enemy_conditions));
     }
     if let Some(stat_set) = skill.stat_sets.get(input.main_skill.stat_set_idx) {
         for compiled in ir
@@ -679,7 +917,7 @@ fn add_skill_mods(
             .take(stat_set.mod_offset as usize + stat_set.mod_len as usize)
             .skip(stat_set.mod_offset as usize)
         {
-            db.add_mod(ir, *compiled, ctx, conditions);
+            db.add_mod_with_enemy(ir, *compiled, ctx, conditions, Some(enemy_conditions));
         }
         if let Some(level) = find_level(stat_set, input.main_skill.effective_level()) {
             for compiled in ir
@@ -688,7 +926,7 @@ fn add_skill_mods(
                 .take(level.mod_offset as usize + level.mod_len as usize)
                 .skip(level.mod_offset as usize)
             {
-                db.add_mod(ir, *compiled, ctx, conditions);
+                db.add_mod_with_enemy(ir, *compiled, ctx, conditions, Some(enemy_conditions));
             }
         }
     }
@@ -702,7 +940,7 @@ fn add_skill_mods(
             .take(support_skill.mod_offset as usize + support_skill.mod_len as usize)
             .skip(support_skill.mod_offset as usize)
         {
-            db.add_mod(ir, *compiled, ctx, conditions);
+            db.add_mod_with_enemy(ir, *compiled, ctx, conditions, Some(enemy_conditions));
         }
         if let Some(stat_set) = support_skill.stat_sets.first() {
             for compiled in ir
@@ -711,7 +949,7 @@ fn add_skill_mods(
                 .take(stat_set.mod_offset as usize + stat_set.mod_len as usize)
                 .skip(stat_set.mod_offset as usize)
             {
-                db.add_mod(ir, *compiled, ctx, conditions);
+                db.add_mod_with_enemy(ir, *compiled, ctx, conditions, Some(enemy_conditions));
             }
             if let Some(level) = find_level(stat_set, support.level) {
                 for compiled in ir
@@ -720,7 +958,7 @@ fn add_skill_mods(
                     .take(level.mod_offset as usize + level.mod_len as usize)
                     .skip(level.mod_offset as usize)
                 {
-                    db.add_mod(ir, *compiled, ctx, conditions);
+                    db.add_mod_with_enemy(ir, *compiled, ctx, conditions, Some(enemy_conditions));
                 }
             }
         }
@@ -800,20 +1038,16 @@ fn resolve_skill(ir: &GameIr, input: &crate::input::ActiveSkillInput) -> SkillSn
         base_max[DamageType::Chaos.index()] = f64::from(level.flat_chaos_max);
     }
 
-    let base_crit = if is_attack {
-        0.0
-    } else {
-        f64::from(level.map_or_else(
-            || stat_set.map_or(0.0, |set| set.crit_chance),
-            |level| {
-                if level.crit_chance > 0.0 {
-                    level.crit_chance
-                } else {
-                    stat_set.map_or(0.0, |set| set.crit_chance)
-                }
-            },
-        ))
-    };
+    let base_crit = f64::from(level.map_or_else(
+        || stat_set.map_or(0.0, |set| set.crit_chance),
+        |level| {
+            if level.crit_chance > 0.0 {
+                level.crit_chance
+            } else {
+                stat_set.map_or(0.0, |set| set.crit_chance)
+            }
+        },
+    ));
     let damage_multiplier = level
         .map(|level| {
             if level.damage_multiplier > 0.0 {
@@ -836,6 +1070,10 @@ fn resolve_skill(ir: &GameIr, input: &crate::input::ActiveSkillInput) -> SkillSn
     );
     let spirit_cost = stat_set.map_or(0.0, |set| f64::from(set.spirit_cost));
     let req_level = level.map_or(0, |level| level.req_level);
+    let is_unarmed_only =
+        !skill.weapon_types.is_empty() && skill.weapon_types.iter().all(|w| w == "None");
+    let is_triggered = skill.is_trigger || has_tag("triggered");
+    let is_mine = has_tag("mine");
 
     SkillSnapshot {
         name: skill.name.clone(),
@@ -861,6 +1099,13 @@ fn resolve_skill(ir: &GameIr, input: &crate::input::ActiveSkillInput) -> SkillSn
         cannot_be_evaded: stat_set.is_some_and(|set| set.cannot_be_evaded),
         can_cull: stat_set.is_some_and(|set| set.can_cull),
         show_average: stat_set.is_some_and(|set| set.show_average),
+        cooldown: stat_set.map_or(0.0, |set| f64::from(set.cooldown.max(0.0))),
+        stored_uses: stat_set.map_or(0, |set| set.stored_uses),
+        hit_time_multiplier: stat_set.map_or(0.0, |set| f64::from(set.hit_time_multiplier.max(0.0))),
+        min_channel_time: stat_set.map_or(0.0, |set| f64::from(set.min_channel_time.max(0.0))),
+        is_unarmed_only,
+        is_triggered,
+        is_mine,
         skill_types: skill.skill_types.clone(),
         keyword_flags,
     }
@@ -902,34 +1147,50 @@ fn build_context(skill: &SkillSnapshot, weapons: &WeaponSetResolution, set: u8) 
         is_spell: skill.is_spell,
         is_trap: skill.is_trap,
         is_hit: skill.is_hit,
+        enemy_actor_id: u32::MAX,
+        enemy_distance: 15,
     }
 }
 
-fn stat_base(_ir: &GameIr, arrays: &ModDbArrays, name: &str) -> f64 {
-    StatId::from_name(name).map_or(0.0, |stat| arrays.base(stat))
-}
+static CONVERSION_STATS: std::sync::OnceLock<[[Vec<StatId>; 5]; 5]> = std::sync::OnceLock::new();
+static GAIN_STATS: std::sync::OnceLock<[[Vec<StatId>; 5]; 5]> = std::sync::OnceLock::new();
 
-fn build_conversion(ir: &GameIr, arrays: &ModDbArrays) -> [[f64; 5]; 5] {
+fn build_conversion(_ir: &GameIr, arrays: &ModDbArrays) -> [[f64; 5]; 5] {
+    let table = CONVERSION_STATS.get_or_init(|| {
+        std::array::from_fn(|from_i| {
+            let from = DamageType::ALL[from_i];
+            let from_name = from.stat_prefix();
+            std::array::from_fn(|to_i| {
+                let to = DamageType::ALL[to_i];
+                let to_name = to.stat_prefix();
+                let mut candidates = vec![
+                    format!("DamageConvertTo{to_name}"),
+                    format!("{from_name}DamageConvertTo{to_name}"),
+                    format!("SkillDamageConvertTo{to_name}"),
+                    format!("Skill{from_name}DamageConvertTo{to_name}"),
+                ];
+                if from.is_elemental() {
+                    candidates.push(format!("ElementalDamageConvertTo{to_name}"));
+                    candidates.push(format!("SkillElementalDamageConvertTo{to_name}"));
+                }
+                if from != DamageType::Chaos {
+                    candidates.push(format!("NonChaosDamageConvertTo{to_name}"));
+                    candidates.push(format!("SkillNonChaosDamageConvertTo{to_name}"));
+                }
+                candidates
+                    .into_iter()
+                    .filter_map(|name| StatId::from_name(&name))
+                    .collect()
+            })
+        })
+    });
     let mut conversion = [[0.0_f64; 5]; 5];
     for from in DamageType::ALL {
-        let from_name = from.stat_prefix();
         for to in DamageType::ALL {
-            let to_name = to.stat_prefix();
-            let mut names = vec![
-                format!("DamageConvertTo{to_name}"),
-                format!("{from_name}DamageConvertTo{to_name}"),
-                format!("SkillDamageConvertTo{to_name}"),
-                format!("Skill{from_name}DamageConvertTo{to_name}"),
-            ];
-            if from.is_elemental() {
-                names.push(format!("ElementalDamageConvertTo{to_name}"));
-                names.push(format!("SkillElementalDamageConvertTo{to_name}"));
-            }
-            if from != DamageType::Chaos {
-                names.push(format!("NonChaosDamageConvertTo{to_name}"));
-                names.push(format!("SkillNonChaosDamageConvertTo{to_name}"));
-            }
-            let total: f64 = names.iter().map(|name| stat_base(ir, arrays, name)).sum();
+            let total: f64 = table[from.index()][to.index()]
+                .iter()
+                .map(|&stat| arrays.base(stat))
+                .sum();
             conversion[from.index()][to.index()] = total.max(0.0);
         }
         let total: f64 = conversion[from.index()].iter().sum();
@@ -943,27 +1204,42 @@ fn build_conversion(ir: &GameIr, arrays: &ModDbArrays) -> [[f64; 5]; 5] {
     conversion
 }
 
-fn build_gain(ir: &GameIr, arrays: &ModDbArrays) -> [[f64; 5]; 5] {
+fn build_gain(_ir: &GameIr, arrays: &ModDbArrays) -> [[f64; 5]; 5] {
+    let table = GAIN_STATS.get_or_init(|| {
+        std::array::from_fn(|from_i| {
+            let from = DamageType::ALL[from_i];
+            let from_name = from.stat_prefix();
+            std::array::from_fn(|to_i| {
+                let to = DamageType::ALL[to_i];
+                let to_name = to.stat_prefix();
+                let mut candidates = vec![
+                    format!("DamageGainAs{to_name}"),
+                    format!("{from_name}DamageGainAs{to_name}"),
+                    format!("SkillDamageGainAs{to_name}"),
+                    format!("Skill{from_name}DamageGainAs{to_name}"),
+                ];
+                if from.is_elemental() {
+                    candidates.push(format!("ElementalDamageGainAs{to_name}"));
+                    candidates.push(format!("SkillElementalDamageGainAs{to_name}"));
+                }
+                if from != DamageType::Chaos {
+                    candidates.push(format!("NonChaosDamageGainAs{to_name}"));
+                    candidates.push(format!("SkillNonChaosDamageGainAs{to_name}"));
+                }
+                candidates
+                    .into_iter()
+                    .filter_map(|name| StatId::from_name(&name))
+                    .collect()
+            })
+        })
+    });
     let mut gain = [[0.0_f64; 5]; 5];
     for from in DamageType::ALL {
-        let from_name = from.stat_prefix();
         for to in DamageType::ALL {
-            let to_name = to.stat_prefix();
-            let mut names = vec![
-                format!("DamageGainAs{to_name}"),
-                format!("{from_name}DamageGainAs{to_name}"),
-                format!("SkillDamageGainAs{to_name}"),
-                format!("Skill{from_name}DamageGainAs{to_name}"),
-            ];
-            if from.is_elemental() {
-                names.push(format!("ElementalDamageGainAs{to_name}"));
-                names.push(format!("SkillElementalDamageGainAs{to_name}"));
-            }
-            if from != DamageType::Chaos {
-                names.push(format!("NonChaosDamageGainAs{to_name}"));
-                names.push(format!("SkillNonChaosDamageGainAs{to_name}"));
-            }
-            let total: f64 = names.iter().map(|name| stat_base(ir, arrays, name)).sum();
+            let total: f64 = table[from.index()][to.index()]
+                .iter()
+                .map(|&stat| arrays.base(stat))
+                .sum();
             gain[from.index()][to.index()] = total.max(0.0);
         }
     }
@@ -1052,7 +1328,7 @@ fn resolve_dynamic_mods_fixpoint(
             if scratch.dynamic_values.len() < scratch.dynamic_values.capacity() {
                 scratch.dynamic_values.push(value);
             }
-            scratch.apply_dynamic_tracked(dynamic.stat as usize, dynamic.mod_type, value);
+            scratch.apply_dynamic_mod_tracked(dynamic, value);
         } else if scratch.dynamic_values.len() < scratch.dynamic_values.capacity() {
             scratch.dynamic_values.push(f64::NAN);
         }
@@ -1102,7 +1378,7 @@ fn resolve_dynamic_mods_fixpoint(
         if let Some(&value) = scratch.dynamic_values_next.get(idx)
             && !value.is_nan()
         {
-            scratch.apply_dynamic_tracked(dynamic.stat as usize, dynamic.mod_type, value);
+            scratch.apply_dynamic_mod_tracked(dynamic, value);
         }
     }
 }
@@ -1353,8 +1629,18 @@ fn hit_mitigation(
         DamageType::Physical => {
             let armour_reduction =
                 armour_reduction_f64(f64::from(enemy.enemy_armour), hit_avg.max(0.0));
-            let reduction = arrays.base(StatId::EnemyPhysicalDamageReduction) + armour_reduction;
-            reduction.clamp(-NEG_ARMOUR_DAMAGE_BONUS_CAP, ENEMY_PHYS_REDUCTION_CAP)
+            let ignore_armour =
+                (arrays.base(StatId::ChanceToIgnoreEnemyArmour) / 100.0).clamp(0.0, 1.0);
+            let mut reduction = arrays.base(StatId::EnemyPhysicalDamageReduction)
+                + armour_reduction * (1.0 - ignore_armour);
+            reduction = reduction.clamp(-NEG_ARMOUR_DAMAGE_BONUS_CAP, ENEMY_PHYS_REDUCTION_CAP);
+            let ignore_pdr =
+                arrays.base(StatId::ChanceToIgnoreEnemyPhysicalDamageReduction).clamp(0.0, 100.0)
+                    / 100.0;
+            if reduction > 0.0 && ignore_pdr > 0.0 {
+                reduction *= 1.0 - ignore_pdr;
+            }
+            reduction
         }
         DamageType::Fire => {
             let pen =
@@ -1423,6 +1709,91 @@ fn lua_round_dec_f64(value: f64, decimals: i32) -> f64 {
     (value * power + 0.5).floor() / power
 }
 
+fn unarmed_phys_min_max(class_id: u32) -> (f64, f64) {
+    match class_id {
+        0 | 9 | 11 => (2.0, 6.0), // Scion, Mercenary, Druid
+        6 => (2.0, 8.0),          // Warrior
+        _ => (2.0, 5.0),          // Witch(1), Ranger(2), Sorceress(7), Huntress(8), Monk(10)
+    }
+}
+
+/// Evaluate global + per-slot `[Armour, Evasion, EnergyShield, Ward]` and any
+/// `extra_life`/`extra_mana` produced by slot conversions (`CalcDefence.lua`).
+fn evaluate_defences_per_slot(
+    snapshot: &CalcSnapshot,
+    arrays: &ModDbArrays,
+    global_conv: [f64; 6],
+) -> (f64, f64, f64, f64, f64, f64) {
+    // Global inc/more per defence index: 0=Armour, 1=Evasion, 2=EnergyShield, 3=Ward.
+    let g_inc = [
+        arrays.inc(StatId::Armour) + arrays.inc(StatId::ArmourAndEvasion),
+        arrays.inc(StatId::Evasion) + arrays.inc(StatId::ArmourAndEvasion),
+        arrays.inc(StatId::EnergyShield),
+        arrays.inc(StatId::Ward),
+    ];
+    let g_more = [
+        arrays.raw_more(StatId::Armour) * arrays.raw_more(StatId::ArmourAndEvasion),
+        arrays.raw_more(StatId::Evasion) * arrays.raw_more(StatId::ArmourAndEvasion),
+        arrays.raw_more(StatId::EnergyShield),
+        arrays.raw_more(StatId::Ward),
+    ];
+
+    let mut totals = [
+        global_conv[0] * (1.0 + g_inc[0] / 100.0) * lua_round_dec(g_more[0], 2),
+        global_conv[1] * (1.0 + g_inc[1] / 100.0) * lua_round_dec(g_more[1], 2),
+        global_conv[2] * (1.0 + g_inc[2] / 100.0) * lua_round_dec(g_more[2], 2)
+            + arrays.base(StatId::EnergyShieldTotal),
+        global_conv[5] * (1.0 + g_inc[3] / 100.0) * lua_round_dec(g_more[3], 2),
+    ];
+    let mut extra_life = 0.0_f64;
+    let mut extra_mana = 0.0_f64;
+
+    for (slot_idx, slot) in snapshot.gear.slots.iter().enumerate() {
+        if slot.armour == 0.0
+            && slot.evasion == 0.0
+            && slot.energy_shield == 0.0
+            && slot.ward == 0.0
+        {
+            continue;
+        }
+        let conv = apply_defence_conversions(
+            arrays,
+            [slot.armour, slot.evasion, slot.energy_shield, 0.0, 0.0, slot.ward],
+        );
+        extra_life += conv[3];
+        extra_mana += conv[4];
+        let slot_bases = [conv[0], conv[1], conv[2], conv[5]];
+        for def_idx in 0..4 {
+            let base = slot_bases[def_idx];
+            if base == 0.0 {
+                continue;
+            }
+            let inc = g_inc[def_idx] + arrays.slot_inc[slot_idx][def_idx];
+            let more = lua_round_dec(g_more[def_idx] * arrays.slot_more[slot_idx][def_idx], 2);
+            totals[def_idx] += base * (1.0 + inc / 100.0) * more;
+        }
+    }
+
+    let armour = arrays
+        .override_value(StatId::Armour)
+        .unwrap_or_else(|| lua_round_f64(totals[0]).max(0.0));
+    let evasion = arrays
+        .override_value(StatId::Evasion)
+        .unwrap_or_else(|| lua_round_f64(totals[1]).max(0.0));
+    let energy_shield = if arrays.flag(StatId::CannotHaveES) {
+        0.0
+    } else {
+        arrays
+            .override_value(StatId::EnergyShield)
+            .unwrap_or_else(|| lua_round_f64(totals[2]).max(0.0))
+    };
+    let ward = arrays
+        .override_value(StatId::Ward)
+        .unwrap_or_else(|| totals[3].max(0.0));
+
+    (armour, evasion, energy_shield, ward, extra_life, extra_mana)
+}
+
 fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
     let arrays = &scratch.arrays;
     let enemy = snapshot.enemy;
@@ -1448,24 +1819,21 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
         } else {
             intelligence * 2.0
         };
-    let [
-        armour_base,
-        evasion_base,
-        es_base,
-        life_base,
-        mana_base,
-        ward_base,
-    ] = apply_defence_conversions(
+    let global_conv = apply_defence_conversions(
         arrays,
         [
-            arrays.base(StatId::Armour),
-            arrays.base(StatId::Evasion),
+            arrays.base(StatId::Armour) + arrays.base(StatId::ArmourAndEvasion),
+            arrays.base(StatId::Evasion) + arrays.base(StatId::ArmourAndEvasion),
             arrays.base(StatId::EnergyShield),
             raw_life_base,
             raw_mana_base,
             arrays.base(StatId::Ward),
         ],
     );
+    let (armour, evasion, energy_shield, ward, slot_extra_life, slot_extra_mana) =
+        evaluate_defences_per_slot(snapshot, arrays, global_conv);
+    let life_base = global_conv[3] + slot_extra_life;
+    let mana_base = global_conv[4] + slot_extra_mana;
     let life = lua_round_f64(
         life_base
             * (1.0 + arrays.inc(StatId::Life) / 100.0)
@@ -1478,22 +1846,6 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
             * lua_round_dec(arrays.raw_more(StatId::Mana), 2),
     )
     .max(1.0);
-    let energy_shield = arrays
-        .override_value(StatId::EnergyShield)
-        .unwrap_or_else(|| {
-            lua_round_f64(
-                es_base
-                    * (1.0 + arrays.inc(StatId::EnergyShield) / 100.0)
-                    * lua_round_dec(arrays.raw_more(StatId::EnergyShield), 2),
-            )
-            .max(0.0)
-        });
-    let ward = arrays.override_value(StatId::Ward).unwrap_or_else(|| {
-        (ward_base
-            * (1.0 + arrays.inc(StatId::Ward) / 100.0)
-            * lua_round_dec(arrays.raw_more(StatId::Ward), 2))
-        .max(0.0)
-    });
     let spirit = lua_round_f64(
         arrays.base(StatId::Spirit)
             * (1.0 + arrays.inc(StatId::Spirit) / 100.0)
@@ -1513,23 +1865,6 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
 
     let chaos_inoculation = arrays.flag(StatId::ChaosInoculation);
     let life = if chaos_inoculation { 1.0 } else { life };
-
-    let armour = arrays.override_value(StatId::Armour).unwrap_or_else(|| {
-        lua_round_f64(
-            armour_base
-                * (1.0 + arrays.inc(StatId::Armour) / 100.0)
-                * lua_round_dec(arrays.raw_more(StatId::Armour), 2),
-        )
-        .max(0.0)
-    });
-    let evasion = arrays.override_value(StatId::Evasion).unwrap_or_else(|| {
-        lua_round_f64(
-            evasion_base
-                * (1.0 + arrays.inc(StatId::Evasion) / 100.0)
-                * lua_round_dec(arrays.raw_more(StatId::Evasion), 2),
-        )
-        .max(0.0)
-    });
     let block_max = if arrays.base(StatId::BlockChanceMax) > 0.0 {
         arrays.base(StatId::BlockChanceMax).min(BLOCK_CAP)
     } else {
@@ -1601,36 +1936,71 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
         1,
     );
     // PoB2 applies support mana multipliers to the base cost first, floors it,
-    // then applies increased/more mana cost modifiers with per-step rounding.
+    // applies increased/more mana cost modifiers with per-step rounding, then
+    // divides by cost efficiency and rounds to integer (`CalcOffence.lua:2311-2339`).
     let mana_base = (snapshot.skill.mana_cost * snapshot.support_mana_multiplier).floor();
-    let mana_inc = arrays.inc(StatId::ManaCost);
-    let mana_more = lua_round_dec(arrays.raw_more(StatId::ManaCost), 2);
+    let mana_inc = arrays.inc(StatId::ManaCost) + arrays.inc(StatId::Cost);
+    let mana_type_more = lua_round_dec(arrays.raw_more(StatId::ManaCost), 2);
+    let generic_cost_more = lua_round_dec(arrays.raw_more(StatId::Cost), 2);
+    let cost_eff_inc = arrays.inc(StatId::ManaCostEfficiency) + arrays.inc(StatId::CostEfficiency);
+    let cost_eff_more = lua_round_dec(
+        arrays.raw_more(StatId::ManaCostEfficiency) * arrays.raw_more(StatId::CostEfficiency),
+        2,
+    );
+    let cost_efficiency = (1.0 + cost_eff_inc / 100.0) * cost_eff_more;
     let mut mana_cost = if mana_inc < 0.0 {
-        ((1.0 + mana_inc / 100.0) * mana_base).ceil()
+        ((1.0 + mana_inc / 100.0) * mana_base).ceil().max(0.0)
     } else {
-        ((1.0 + mana_inc / 100.0) * mana_base).floor()
+        ((1.0 + mana_inc / 100.0) * mana_base).floor().max(0.0)
     };
-    mana_cost = if mana_more < 1.0 {
-        (mana_more * mana_cost).ceil()
+    mana_cost = if mana_type_more < 1.0 {
+        (mana_type_more * mana_cost).ceil().max(0.0)
     } else {
-        (mana_more * mana_cost).floor()
+        (mana_type_more * mana_cost).floor().max(0.0)
     };
-    let mana_cost = mana_cost.max(0.0).round();
+    mana_cost = if generic_cost_more < 1.0 {
+        (generic_cost_more * mana_cost).ceil().max(0.0)
+    } else {
+        (generic_cost_more * mana_cost).floor().max(0.0)
+    };
+    if cost_efficiency > 0.0 && cost_efficiency != 1.0 {
+        mana_cost = (mana_cost / cost_efficiency).max(0.0);
+    }
+    let flat_mana_cost = arrays.base(StatId::ManaCost) + arrays.base(StatId::Cost);
+    let mana_cost = (lua_round_f64(mana_cost) + flat_mana_cost).max(0.0);
 
     // Offence.
     let weapon_set = &snapshot.weapons[(snapshot.ctx.weapon_set as usize).saturating_sub(1)];
     let weapon = &weapon_set.main_hand;
+    let use_unarmed = !weapon.present || snapshot.skill.is_unarmed_only;
+    let (unarmed_min, unarmed_max) = unarmed_phys_min_max(snapshot.class_id);
     let mut base_min = [0.0_f64; 5];
     let mut base_max = [0.0_f64; 5];
     for damage_type in DamageType::ALL {
         let index = damage_type.index();
         let weapon_min = if snapshot.skill.is_attack {
-            weapon.min[index]
+            if use_unarmed {
+                if damage_type == DamageType::Physical {
+                    unarmed_min
+                } else {
+                    0.0
+                }
+            } else {
+                weapon.min[index]
+            }
         } else {
             0.0
         };
         let weapon_max = if snapshot.skill.is_attack {
-            weapon.max[index]
+            if use_unarmed {
+                if damage_type == DamageType::Physical {
+                    unarmed_max
+                } else {
+                    0.0
+                }
+            } else {
+                weapon.max[index]
+            }
         } else {
             0.0
         };
@@ -1643,13 +2013,26 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
     }
 
     let (summed_min, summed_max) = apply_conversion(&base_min, &base_max, &snapshot.skill);
+    let can_deal_type = |damage_type: DamageType| -> bool {
+        match damage_type {
+            DamageType::Physical => !arrays.flag(StatId::DealNoPhysical),
+            DamageType::Lightning => !arrays.flag(StatId::DealNoLightning),
+            DamageType::Cold => !arrays.flag(StatId::DealNoCold),
+            DamageType::Fire => !arrays.flag(StatId::DealNoFire),
+            DamageType::Chaos => !arrays.flag(StatId::DealNoChaos),
+        }
+    };
+    let mut stored_hit_min = [0.0_f64; 5];
+    let mut stored_hit_max = [0.0_f64; 5];
+    let mut stored_crit_min = [0.0_f64; 5];
+    let mut stored_crit_max = [0.0_f64; 5];
     let mut stored_hit_avg = [0.0_f64; 5];
     let mut stored_crit_avg = [0.0_f64; 5];
     let mut total_hit_avg = 0.0_f64;
     let mut total_crit_avg = 0.0_f64;
     for damage_type in DamageType::ALL {
         let index = damage_type.index();
-        if summed_min[index] == 0.0 && summed_max[index] == 0.0 {
+        if !can_deal_type(damage_type) || (summed_min[index] == 0.0 && summed_max[index] == 0.0) {
             continue;
         }
         let inc = damage_inc(arrays, damage_type);
@@ -1658,10 +2041,14 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
         let hit_max = (summed_max[index] * inc * more + 0.5).floor();
         let non_crit_avg = (hit_min + hit_max) * 0.5;
         let crit_avg = non_crit_avg * crit.multiplier;
+        stored_hit_min[index] = hit_min;
+        stored_hit_max[index] = hit_max;
+        stored_crit_min[index] = hit_min * crit.multiplier;
+        stored_crit_max[index] = hit_max * crit.multiplier;
         stored_hit_avg[index] = non_crit_avg;
         stored_crit_avg[index] = crit_avg;
         // PoB2 evaluates the critical and non-critical passes separately because
-        // enemy armour mitigation depends on the size of the hit. `Stored*Avg`
+        // enemy armour mitigation depends on the size of the hit. `Stored*`
         // above deliberately keeps the pre-mitigation values for ailments.
         total_hit_avg += non_crit_avg * hit_mitigation(arrays, enemy, damage_type, non_crit_avg);
         total_crit_avg += crit_avg * hit_mitigation(arrays, enemy, damage_type, crit_avg);
@@ -1675,17 +2062,24 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
     };
     let average_damage = average_hit * chance_to_hit / 100.0;
 
-    let speed = compute_speed(snapshot, arrays, weapon_set);
-    let total_dps = average_damage * speed;
+    let (speed, hit_speed, effective_cooldown) =
+        compute_speed_and_hit_speed(snapshot, arrays, weapon_set);
+    let total_dps = average_damage * hit_speed;
+    let ailment_speed = match effective_cooldown {
+        Some(cd) if cd > 0.0 && hit_speed > 0.0 => (1.0 / cd).min(hit_speed),
+        _ => hit_speed,
+    };
     let (poison_dps, bleed_dps, impale_dps) = compute_ailments(
         snapshot,
         arrays,
+        &stored_hit_min,
+        &stored_hit_max,
+        &stored_crit_min,
+        &stored_crit_max,
         &stored_hit_avg,
-        &stored_crit_avg,
         crit.chance,
         chance_to_hit,
-        speed,
-        total_hit_avg,
+        ailment_speed,
     );
     let ignite_dps = 0.0_f64;
     // PoB2's culling strike threshold against a unique enemy is 5%.
@@ -1710,32 +2104,89 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
         ward,
         chaos_inoculation,
     };
-    let phys_max_hit_continuous = max_hit_physical_continuous(pools, armour, arrays);
+    let applied_armour = effective_applied_armour_by_type(arrays, armour, evasion, energy_shield);
+    let phys_max_hit_continuous =
+        max_hit_physical_continuous(pools, applied_armour[DamageType::Physical.index()], arrays);
     let phys_max_hit = phys_max_hit_continuous.floor();
     let ele_pen = f64::from(enemy.enemy_ele_pen);
-    let fire_max_hit_continuous =
-        max_hit_elemental_continuous(pools, incoming_resistance(fire_res, ele_pen));
-    let cold_max_hit_continuous =
-        max_hit_elemental_continuous(pools, incoming_resistance(cold_res, ele_pen));
-    let lightning_max_hit_continuous =
-        max_hit_elemental_continuous(pools, incoming_resistance(lightning_res, ele_pen));
-    let chaos_max_hit_continuous = max_hit_chaos_continuous(
+    let fire_applied = applied_armour[DamageType::Fire.index()];
+    let cold_applied = applied_armour[DamageType::Cold.index()];
+    let lightning_applied = applied_armour[DamageType::Lightning.index()];
+    let chaos_applied = applied_armour[DamageType::Chaos.index()];
+    let fire_max_hit_continuous = max_hit_elemental_with_armour(
+        pools,
+        incoming_resistance(fire_res, ele_pen),
+        fire_applied,
+    );
+    let cold_max_hit_continuous = max_hit_elemental_with_armour(
+        pools,
+        incoming_resistance(cold_res, ele_pen),
+        cold_applied,
+    );
+    let lightning_max_hit_continuous = max_hit_elemental_with_armour(
+        pools,
+        incoming_resistance(lightning_res, ele_pen),
+        lightning_applied,
+    );
+    let chaos_max_hit_continuous = max_hit_chaos_with_armour(
         pools,
         incoming_resistance(chaos_res, f64::from(enemy.enemy_chaos_pen)),
+        chaos_applied,
     );
-    let fire_max_hit = fire_max_hit_continuous.round();
-    let cold_max_hit = cold_max_hit_continuous.round();
-    let lightning_max_hit = lightning_max_hit_continuous.round();
+    let fire_max_hit = if fire_applied > 0.0 {
+        fire_max_hit_continuous.floor()
+    } else {
+        fire_max_hit_continuous.round()
+    };
+    let cold_max_hit = if cold_applied > 0.0 {
+        cold_max_hit_continuous.floor()
+    } else {
+        cold_max_hit_continuous.round()
+    };
+    let lightning_max_hit = if lightning_applied > 0.0 {
+        lightning_max_hit_continuous.floor()
+    } else {
+        lightning_max_hit_continuous.round()
+    };
     let chaos_max_hit = if pools.chaos_inoculation {
         1.0e9
+    } else if chaos_applied > 0.0 {
+        chaos_max_hit_continuous.floor()
     } else {
         chaos_max_hit_continuous.round()
     };
     let evade_chance =
         (100.0 - monster_hit_chance(evasion, f64::from(enemy.enemy_accuracy))).clamp(0.0, EVADE_CHANCE_CAP);
+    let es_bypass = [
+        (arrays
+            .override_value(StatId::PhysicalEnergyShieldBypass)
+            .unwrap_or_else(|| arrays.base(StatId::PhysicalEnergyShieldBypass))
+            / 100.0)
+            .clamp(0.0, 1.0),
+        (arrays
+            .override_value(StatId::LightningEnergyShieldBypass)
+            .unwrap_or_else(|| arrays.base(StatId::LightningEnergyShieldBypass))
+            / 100.0)
+            .clamp(0.0, 1.0),
+        (arrays
+            .override_value(StatId::ColdEnergyShieldBypass)
+            .unwrap_or_else(|| arrays.base(StatId::ColdEnergyShieldBypass))
+            / 100.0)
+            .clamp(0.0, 1.0),
+        (arrays
+            .override_value(StatId::FireEnergyShieldBypass)
+            .unwrap_or_else(|| arrays.base(StatId::FireEnergyShieldBypass))
+            / 100.0)
+            .clamp(0.0, 1.0),
+        (arrays
+            .override_value(StatId::ChaosEnergyShieldBypass)
+            .unwrap_or_else(|| arrays.base(StatId::ChaosEnergyShieldBypass))
+            / 100.0)
+            .clamp(0.0, 1.0),
+    ];
     let (total_ehp, smooth_ehp, taken_hit_total) = compute_ehp_and_smooth(
         pools,
-        armour,
+        applied_armour,
         fire_res,
         cold_res,
         lightning_res,
@@ -1745,6 +2196,7 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
         deflect,
         deflect_effect,
         evade_chance,
+        es_bypass,
         enemy,
     );
 
@@ -1878,12 +2330,17 @@ fn compute_crit(snapshot: &CalcSnapshot, arrays: &ModDbArrays, hit_chance: f64) 
             multiplier: 1.0,
         };
     }
-    let base_crit = if snapshot.skill.is_attack {
-        snapshot.weapons[(snapshot.ctx.weapon_set as usize).saturating_sub(1)]
-            .main_hand
-            .crit
-    } else {
+    let base_crit = if snapshot.skill.base_crit > 0.0 {
         snapshot.skill.base_crit
+    } else if snapshot.skill.is_attack {
+        let weapon = &snapshot.weapons[(snapshot.ctx.weapon_set as usize).saturating_sub(1)].main_hand;
+        if !weapon.present || snapshot.skill.is_unarmed_only {
+            UNARMED_CRIT_CHANCE
+        } else {
+            weapon.crit
+        }
+    } else {
+        0.0
     };
     let raw = if let Some(override_value) = arrays.override_value(StatId::CritChance) {
         override_value
@@ -1968,10 +2425,9 @@ fn apply_conversion(
         remaining_max[from_index] = base_max[from_index] * keep;
         for to in DamageType::ALL {
             let to_index = to.index();
-            converted_min[to_index] +=
-                base_min[from_index] * skill.conversion[from_index][to_index] * factor / 100.0;
-            converted_max[to_index] +=
-                base_max[from_index] * skill.conversion[from_index][to_index] * factor / 100.0;
+            let conv_frac = skill.conversion[from_index][to_index] * factor / 100.0;
+            converted_min[to_index] += base_min[from_index] * conv_frac;
+            converted_max[to_index] += base_max[from_index] * conv_frac;
         }
     }
     let mut gained_min = [0.0_f64; 5];
@@ -1982,8 +2438,9 @@ fn apply_conversion(
         let available_max = remaining_max[from_index] + converted_max[from_index];
         for to in DamageType::ALL {
             let to_index = to.index();
-            gained_min[to_index] += available_min * skill.gain[from_index][to_index] / 100.0;
-            gained_max[to_index] += available_max * skill.gain[from_index][to_index] / 100.0;
+            let gain_frac = skill.gain[from_index][to_index] / 100.0;
+            gained_min[to_index] += available_min * gain_frac;
+            gained_max[to_index] += available_max * gain_frac;
         }
     }
     let mut summed_min = [0.0_f64; 5];
@@ -1996,110 +2453,226 @@ fn apply_conversion(
     (summed_min, summed_max)
 }
 
-fn compute_speed(
+fn compute_speed_and_hit_speed(
     snapshot: &CalcSnapshot,
     arrays: &ModDbArrays,
     weapon_set: &WeaponSetResolution,
- ) -> f64 {
+) -> (f64, f64, Option<f64>) {
+    let added_cd = arrays.base(StatId::CooldownRecovery);
+    let cd_base = snapshot.skill.cooldown + added_cd;
+    let effective_cooldown = if let Some(ov) = arrays.override_value(StatId::CooldownRecovery) {
+        Some(ov.max(0.0))
+    } else if cd_base > 0.0 {
+        let cd_mod = ((1.0 + arrays.inc(StatId::CooldownRecovery) / 100.0)
+            * lua_round_dec(arrays.raw_more(StatId::CooldownRecovery), 2))
+            .max(0.0);
+        let mut cd = if cd_mod > 0.0 {
+            cd_base / cd_mod
+        } else {
+            cd_base
+        };
+        if snapshot.skill.stored_uses <= 1 {
+            cd = (cd * SERVER_TICK_RATE).ceil() / SERVER_TICK_RATE;
+        }
+        Some(cd.max(0.0))
+    } else {
+        None
+    };
+
     let inc = arrays.inc(StatId::Speed);
     let more = combined_more(arrays, &[StatId::Speed]);
-    if snapshot.skill.is_trap {
+    let mut speed = if snapshot.skill.is_trap {
         let base_speed = 1.0 / snapshot.skill.cast_time.max(0.01);
         let trap_mod = (1.0 + arrays.inc(StatId::TrapThrowingSpeed) / 100.0)
             * lua_round_dec(arrays.raw_more(StatId::TrapThrowingSpeed), 2);
-        return (base_speed * trap_mod).max(0.0);
-    }
-    let base_time = if snapshot.skill.is_attack {
-        let asm = 1.0 + snapshot.skill.attack_speed_multiplier / 100.0;
-        let attack_rate = if weapon_set.dual_wield {
-            let main = weapon_set.main_hand.aps * asm;
-            let off = weapon_set.off_hand.aps * asm;
-            if main > 0.0 && off > 0.0 {
-                2.0 / (1.0 / main + 1.0 / off)
+        (base_speed * trap_mod).max(0.0)
+    } else {
+        let base_time = if snapshot.skill.is_attack {
+            let asm = 1.0 + snapshot.skill.attack_speed_multiplier / 100.0;
+            let attack_rate = if snapshot.skill.is_unarmed_only || !weapon_set.main_hand.present {
+                UNARMED_ATTACK_RATE * asm
+            } else if weapon_set.dual_wield {
+                let main = weapon_set.main_hand.aps * asm;
+                let off = weapon_set.off_hand.aps * asm;
+                if main > 0.0 && off > 0.0 {
+                    2.0 / (1.0 / main + 1.0 / off)
+                } else {
+                    main.max(off)
+                }
             } else {
-                main.max(off)
+                weapon_set.main_hand.aps * asm
+            };
+            let attack_rate = if attack_rate > 0.0 { attack_rate } else { 1.0 };
+            1.0 / attack_rate + arrays.base(StatId::Speed)
+        } else {
+            snapshot.skill.cast_time.max(0.0) + arrays.base(StatId::Speed)
+        };
+        if base_time <= 0.0 {
+            0.0
+        } else {
+            let modifier = lua_round_dec((1.0 + inc / 100.0) * more, 2);
+            if modifier <= 0.0 {
+                0.0
+            } else {
+                (1.0
+                    / (base_time / modifier
+                        + arrays.base(StatId::TotalAttackTime)
+                        + arrays.base(StatId::TotalCastTime)))
+                .max(0.0)
+            }
+        }
+    };
+
+    if let Some(cd) = effective_cooldown.filter(|&c| c > 0.0) {
+        speed = speed.min(1.0 / cd);
+    }
+    if !snapshot.skill.skill_types.contains(&48) {
+        speed = speed.min(SERVER_TICK_RATE);
+    }
+
+    let hit_speed = if snapshot.skill.hit_time_multiplier > 0.0 && speed > 0.0 {
+        let time = 1.0 / speed;
+        let mut hit_time = time * snapshot.skill.hit_time_multiplier;
+        if snapshot.skill.min_channel_time > 0.0 {
+            hit_time = hit_time.max(snapshot.skill.min_channel_time);
+        }
+        if let Some(cd) = effective_cooldown.filter(|&c| c > 0.0) {
+            if snapshot.skill.is_triggered {
+                1.0 / hit_time.max(cd)
+            } else {
+                1.0 / (hit_time + cd)
             }
         } else {
-            weapon_set.main_hand.aps * asm
-        };
-        let attack_rate = if attack_rate > 0.0 { attack_rate } else { 1.0 };
-        1.0 / attack_rate + arrays.base(StatId::Speed)
+            (1.0 / hit_time).min(SERVER_TICK_RATE)
+        }
     } else {
-        snapshot.skill.cast_time.max(0.0) + arrays.base(StatId::Speed)
+        speed
     };
-    if base_time <= 0.0 {
-        return 0.0;
-    }
-    let modifier = lua_round_dec((1.0 + inc / 100.0) * more, 2);
-    if modifier <= 0.0 {
-        return 0.0;
-    }
-    let speed = 1.0
-        / (base_time / modifier
-            + arrays.base(StatId::TotalAttackTime)
-            + arrays.base(StatId::TotalCastTime));
-    speed.max(0.0)
+
+    (speed, hit_speed, effective_cooldown)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn compute_ailments(
     snapshot: &CalcSnapshot,
     arrays: &ModDbArrays,
+    stored_hit_min: &[f64; 5],
+    stored_hit_max: &[f64; 5],
+    stored_crit_min: &[f64; 5],
+    stored_crit_max: &[f64; 5],
     stored_hit_avg: &[f64; 5],
-    stored_crit_avg: &[f64; 5],
     crit_chance: f64,
     hit_chance: f64,
     speed: f64,
-    total_hit_avg: f64,
 ) -> (f64, f64, f64) {
     let crit_fraction = crit_chance / 100.0;
-    let non_crit_fraction = 1.0 - crit_fraction;
-    let magnitude = (1.0 + arrays.inc(StatId::AilmentMagnitude) / 100.0)
-        * lua_round_dec(arrays.raw_more(StatId::AilmentMagnitude), 2);
 
-    let poison_source = (stored_hit_avg[DamageType::Physical.index()]
-        + stored_hit_avg[DamageType::Chaos.index()])
-        * non_crit_fraction
-        + (stored_crit_avg[DamageType::Physical.index()]
-            + stored_crit_avg[DamageType::Chaos.index()])
-            * crit_fraction;
+    let poison_mag = (1.0 + (arrays.inc(StatId::AilmentMagnitude) + arrays.ailment_mag_inc[0]) / 100.0)
+        * lua_round_dec(arrays.raw_more(StatId::AilmentMagnitude) * arrays.ailment_mag_more[0], 2);
     let poison_chance = poison_chance(arrays);
     let poison_dps = if poison_chance > 0.0 {
-        let stacks = ailment_stacks(
-            arrays,
-            StatId::PoisonCanStack,
-            StatId::PoisonStacks,
-            hit_chance,
-            poison_chance,
-            speed,
-            snapshot.patch.poison_base_duration_s,
+        let rate_mod = (1.0 + arrays.inc(StatId::PoisonFaster) / 100.0)
+            * lua_round_dec(arrays.raw_more(StatId::PoisonFaster), 2);
+        let duration_inc = arrays.inc(StatId::EnemyPoisonDuration)
+            + arrays.inc(StatId::EnemyAilmentDuration)
+            + arrays.inc(StatId::DamagingAilmentDuration);
+        let duration_more = lua_round_dec(
+            arrays.raw_more(StatId::EnemyPoisonDuration)
+                * arrays.raw_more(StatId::EnemyAilmentDuration)
+                * arrays.raw_more(StatId::DamagingAilmentDuration),
+            2,
         );
-        let base_value = poison_source * snapshot.patch.poison_base_dps_fraction * magnitude;
+        let duration_mod = ((1.0 + duration_inc / 100.0) * duration_more).max(0.0);
+        let duration = if rate_mod > 0.0 {
+            (snapshot.patch.poison_base_duration_s * duration_mod / rate_mod).max(0.0)
+        } else {
+            0.0
+        };
+        let max_stacks = if arrays.flag(StatId::PoisonCanStack) {
+            arrays.override_value(StatId::PoisonStacks).unwrap_or_else(|| {
+                (1.0 + arrays.base(StatId::PoisonStacks))
+                    * lua_round_dec(arrays.raw_more(StatId::PoisonStacks), 2)
+            })
+        } else {
+            1.0
+        }
+        .max(0.0);
+        let raw_stacks = (hit_chance / 100.0) * (poison_chance / 100.0) * duration * speed;
+        let stack_potential = if max_stacks > 0.0 {
+            raw_stacks / max_stacks
+        } else {
+            0.0
+        };
+        let roll_avg = if stack_potential > 1.0 {
+            (raw_stacks - (max_stacks - 1.0) * 0.5) / (raw_stacks + 1.0)
+        } else {
+            0.5
+        };
+        let ailment_crit_fraction = 1.0 - (1.0 - crit_fraction).powf(stack_potential.max(1.0));
+        let hit_min =
+            stored_hit_min[DamageType::Physical.index()] + stored_hit_min[DamageType::Chaos.index()];
+        let hit_max =
+            stored_hit_max[DamageType::Physical.index()] + stored_hit_max[DamageType::Chaos.index()];
+        let crit_min = stored_crit_min[DamageType::Physical.index()]
+            + stored_crit_min[DamageType::Chaos.index()];
+        let crit_max = stored_crit_max[DamageType::Physical.index()]
+            + stored_crit_max[DamageType::Chaos.index()];
+        let hit_avg = hit_min + (hit_max - hit_min) * roll_avg;
+        let crit_avg = crit_min + (crit_max - crit_min) * roll_avg;
+        let poison_source =
+            hit_avg * (1.0 - ailment_crit_fraction) + crit_avg * ailment_crit_fraction;
+        let active_stacks = raw_stacks.min(max_stacks);
+        let base_value = poison_source * snapshot.patch.poison_base_dps_fraction * poison_mag;
         let effective = (1.0 - f64::from(snapshot.enemy.enemy_chaos_res) / 100.0).max(0.0);
-        base_value * effective * stacks
+        base_value * rate_mod * active_stacks * effective
     } else {
         0.0
     };
 
-    let bleed_source = stored_hit_avg[DamageType::Physical.index()] * non_crit_fraction
-        + stored_crit_avg[DamageType::Physical.index()] * crit_fraction;
-    let bleed_chance = arrays.base(StatId::BleedChance).clamp(0.0, 100.0);
+    let bleed_mag = (1.0 + (arrays.inc(StatId::AilmentMagnitude) + arrays.ailment_mag_inc[1]) / 100.0)
+        * lua_round_dec(arrays.raw_more(StatId::AilmentMagnitude) * arrays.ailment_mag_more[1], 2);
+    let bleed_chance = (arrays.base(StatId::BleedChance)
+        * (1.0 + arrays.inc(StatId::BleedChance) / 100.0)
+        * lua_round_dec(arrays.raw_more(StatId::BleedChance), 2))
+    .clamp(0.0, 100.0);
     let bleed_dps = if bleed_chance > 0.0 {
-        let stacks = ailment_stacks(
-            arrays,
-            StatId::BleedChance,
-            StatId::BleedChance,
-            hit_chance,
-            bleed_chance,
-            speed,
-            snapshot.patch.bleed_base_duration_s,
-        )
-        .min(1.0);
-        let phys_reduction =
-            armour_reduction_f(f64::from(snapshot.enemy.enemy_armour), total_hit_avg.max(1.0))
-                / 100.0;
-        let base_value = bleed_source * snapshot.patch.bleed_base_dps_fraction * magnitude;
-        base_value * (1.0 - phys_reduction).max(0.0) * stacks
+        let rate_mod = (1.0 + arrays.inc(StatId::BleedFaster) / 100.0)
+            * lua_round_dec(arrays.raw_more(StatId::BleedFaster), 2);
+        let duration_inc = arrays.inc(StatId::EnemyBleedDuration)
+            + arrays.inc(StatId::EnemyAilmentDuration)
+            + arrays.inc(StatId::DamagingAilmentDuration);
+        let duration_more = lua_round_dec(
+            arrays.raw_more(StatId::EnemyBleedDuration)
+                * arrays.raw_more(StatId::EnemyAilmentDuration)
+                * arrays.raw_more(StatId::DamagingAilmentDuration),
+            2,
+        );
+        let duration_mod = ((1.0 + duration_inc / 100.0) * duration_more).max(0.0);
+        let duration = if rate_mod > 0.0 {
+            (snapshot.patch.bleed_base_duration_s * duration_mod / rate_mod).max(0.0)
+        } else {
+            0.0
+        };
+        let max_stacks = 1.0_f64;
+        let raw_stacks = (hit_chance / 100.0) * (bleed_chance / 100.0) * duration * speed;
+        let stack_potential = raw_stacks / max_stacks;
+        let roll_avg = if stack_potential > 1.0 {
+            (raw_stacks - (max_stacks - 1.0) * 0.5) / (raw_stacks + 1.0)
+        } else {
+            0.5
+        };
+        let ailment_crit_fraction = 1.0 - (1.0 - crit_fraction).powf(stack_potential.max(1.0));
+        let hit_min = stored_hit_min[DamageType::Physical.index()];
+        let hit_max = stored_hit_max[DamageType::Physical.index()];
+        let crit_min = stored_crit_min[DamageType::Physical.index()];
+        let crit_max = stored_crit_max[DamageType::Physical.index()];
+        let hit_avg = hit_min + (hit_max - hit_min) * roll_avg;
+        let crit_avg = crit_min + (crit_max - crit_min) * roll_avg;
+        let bleed_source =
+            hit_avg * (1.0 - ailment_crit_fraction) + crit_avg * ailment_crit_fraction;
+        let active_stacks = raw_stacks.min(max_stacks);
+        let base_value = bleed_source * snapshot.patch.bleed_base_dps_fraction * bleed_mag;
+        base_value * rate_mod * active_stacks
     } else {
         0.0
     };
@@ -2136,29 +2709,6 @@ fn poison_chance(arrays: &ModDbArrays) -> f64 {
     (base * (1.0 + inc / 100.0) * more).clamp(0.0, 100.0)
 }
 
-fn ailment_stacks(
-    arrays: &ModDbArrays,
-    can_stack: StatId,
-    stacks_stat: StatId,
-    hit_chance: f64,
-    ailment_chance: f64,
-    speed: f64,
-    duration_base: f64,
-) -> f64 {
-    let duration_mod = (1.0 + arrays.inc(StatId::Duration) / 100.0)
-        * lua_round_dec(arrays.raw_more(StatId::Duration), 2);
-    let duration = (duration_base * duration_mod).max(0.0);
-    let stacks = (hit_chance / 100.0) * (ailment_chance / 100.0) * duration * speed;
-    if arrays.flag(can_stack) {
-        let max = arrays.override_value(stacks_stat).unwrap_or_else(|| {
-            (1.0 + arrays.base(stacks_stat)) * lua_round_dec(arrays.raw_more(stacks_stat), 2)
-        });
-        stacks.min(max.max(0.0))
-    } else {
-        stacks.min(1.0)
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 struct HitPools {
     life: f64,
@@ -2171,23 +2721,83 @@ fn hit_pool(pools: HitPools) -> f64 {
     pools.life + pools.energy_shield + pools.ward
 }
 
+fn effective_applied_armour_by_type(
+    arrays: &ModDbArrays,
+    armour: f64,
+    evasion: f64,
+    energy_shield: f64,
+) -> [f64; 5] {
+    let armour_defense = arrays.max(StatId::ArmourDefense).unwrap_or(0.0) / 100.0;
+    let ele_armour = arrays.base(StatId::ArmourAppliesToElementalDamageTaken);
+    let mut result = [0.0_f64; 5];
+    for damage_type in DamageType::ALL {
+        let idx = damage_type.index();
+        let (pct_armour, pct_evasion, pct_es) = match damage_type {
+            DamageType::Physical => (
+                100.0,
+                arrays.base(StatId::EvasionAppliesToPhysicalDamageTaken),
+                arrays.base(StatId::EnergyShieldAppliesToPhysicalDamageTaken),
+            ),
+            DamageType::Lightning => (
+                arrays.base(StatId::ArmourAppliesToLightningDamageTaken) + ele_armour,
+                arrays.base(StatId::EvasionAppliesToLightningDamageTaken),
+                arrays.base(StatId::EnergyShieldAppliesToLightningDamageTaken),
+            ),
+            DamageType::Cold => (
+                arrays.base(StatId::ArmourAppliesToColdDamageTaken) + ele_armour,
+                arrays.base(StatId::EvasionAppliesToColdDamageTaken),
+                arrays.base(StatId::EnergyShieldAppliesToColdDamageTaken),
+            ),
+            DamageType::Fire => (
+                arrays.base(StatId::ArmourAppliesToFireDamageTaken) + ele_armour,
+                arrays.base(StatId::EvasionAppliesToFireDamageTaken),
+                arrays.base(StatId::EnergyShieldAppliesToFireDamageTaken),
+            ),
+            DamageType::Chaos => (arrays.base(StatId::ArmourAppliesToChaosDamageTaken), 0.0, 0.0),
+        };
+        result[idx] = (armour * pct_armour / 100.0) * (1.0 + armour_defense)
+            + (evasion * pct_evasion / 100.0).max(0.0)
+            + (energy_shield * pct_es / 100.0).max(0.0);
+    }
+    result
+}
+
+fn max_hit_with_applied_armour(
+    total_pool: f64,
+    resist_mult: f64,
+    applied_armour: f64,
+    flat_dr: f64,
+) -> f64 {
+    if total_pool <= 0.0 {
+        return 0.0;
+    }
+    if resist_mult <= 0.0 {
+        return f64::INFINITY;
+    }
+    let no_dr = total_pool / resist_mult;
+    if applied_armour <= 0.0 && flat_dr <= 0.0 {
+        return no_dr;
+    }
+    let one_minus_flat = (1.0 - flat_dr).clamp(0.0, 1.0);
+    let a = ARMOUR_RATIO * one_minus_flat;
+    let b = applied_armour * one_minus_flat - applied_armour - no_dr * ARMOUR_RATIO;
+    let c = -no_dr * applied_armour;
+    let raw = if a.abs() > f64::EPSILON {
+        (((b * b - 4.0 * a * c).max(0.0)).sqrt() - b) / (2.0 * a)
+    } else {
+        no_dr / one_minus_flat.max(0.01)
+    };
+    let max_dr = no_dr / (1.0 - 90.0 / 100.0);
+    raw.min(max_dr).max(no_dr)
+}
+
 fn max_hit_physical_continuous(pools: HitPools, armour: f64, arrays: &ModDbArrays) -> f64 {
     let total_pool = hit_pool(pools);
     if total_pool <= 0.0 {
         return 0.0;
     }
     let flat_reduction = (arrays.base(StatId::PhysicalDamageReduction) / 100.0).clamp(0.0, 1.0);
-    let one_minus_flat = 1.0 - flat_reduction;
-    let hp = total_pool;
-    let ratio = ARMOUR_RATIO;
-    let a = ratio * one_minus_flat;
-    let b = armour * one_minus_flat - armour - hp * ratio;
-    let c = -hp * armour;
-    if a.abs() > f64::EPSILON {
-        (((b * b - 4.0 * a * c).max(0.0)).sqrt() - b) / (2.0 * a)
-    } else {
-        hp / one_minus_flat.max(0.01)
-    }
+    max_hit_with_applied_armour(total_pool, 1.0, armour, flat_reduction)
 }
 
 #[cfg(test)]
@@ -2195,13 +2805,15 @@ fn max_hit_physical(pools: HitPools, armour: f64, arrays: &ModDbArrays) -> f64 {
     max_hit_physical_continuous(pools, armour, arrays).floor()
 }
 
-fn max_hit_elemental_continuous(pools: HitPools, resist: f64) -> f64 {
+fn max_hit_elemental_with_armour(pools: HitPools, resist: f64, applied_armour: f64) -> f64 {
     let total_pool = hit_pool(pools);
     let multiplier = (1.0 - resist / 100.0).max(0.0);
-    if multiplier <= 0.0 {
-        return f64::INFINITY;
-    }
-    total_pool / multiplier
+    max_hit_with_applied_armour(total_pool, multiplier, applied_armour, 0.0)
+}
+
+#[cfg(test)]
+fn max_hit_elemental_continuous(pools: HitPools, resist: f64) -> f64 {
+    max_hit_elemental_with_armour(pools, resist, 0.0)
 }
 
 #[cfg(test)]
@@ -2209,16 +2821,13 @@ fn max_hit_elemental(pools: HitPools, resist: f64) -> f64 {
     max_hit_elemental_continuous(pools, resist).round()
 }
 
-fn max_hit_chaos_continuous(pools: HitPools, resist: f64) -> f64 {
+fn max_hit_chaos_with_armour(pools: HitPools, resist: f64, applied_armour: f64) -> f64 {
     if pools.chaos_inoculation {
         return 1.0e9;
     }
     let total_pool = pools.life + pools.energy_shield / 2.0 + pools.ward;
     let multiplier = (1.0 - resist / 100.0).max(0.0);
-    if multiplier <= 0.0 {
-        return f64::INFINITY;
-    }
-    total_pool / multiplier
+    max_hit_with_applied_armour(total_pool, multiplier, applied_armour, 0.0)
 }
 
 /// Effective character resistance against an incoming enemy hit.
@@ -2235,7 +2844,7 @@ fn incoming_resistance(resist: f64, penetration: f64) -> f64 {
 #[allow(clippy::too_many_arguments)]
 fn compute_ehp_and_smooth(
     pools: HitPools,
-    armour: f64,
+    applied_armour: [f64; 5],
     fire_res: f64,
     cold_res: f64,
     lightning_res: f64,
@@ -2245,6 +2854,7 @@ fn compute_ehp_and_smooth(
     deflect_chance: f64,
     deflect_effect: f64,
     evade_chance: f64,
+    es_bypass: [f64; 5],
     enemy: EnemyConfig,
 ) -> (f64, f64, f64) {
     let enemy_crit_chance =
@@ -2255,39 +2865,39 @@ fn compute_ehp_and_smooth(
     // adjusted enemy hit, then resistance. Negative resistances ignore enemy
     // penetration.
     let phys_damage = f64::from(enemy.enemy_phys_dmg) * enemy_crit_effect;
-    let phys_reduction_raw = armour_reduction_f(armour, phys_damage);
-    let phys_reduction = phys_reduction_raw.round();
+    let ele_damage = f64::from(enemy.enemy_ele_dmg) * enemy_crit_effect;
+    let chaos_damage = f64::from(enemy.enemy_chaos_dmg) * enemy_crit_effect;
     let ele_pen = f64::from(enemy.enemy_ele_pen);
-    let ele_lightning = f64::from(enemy.enemy_ele_dmg)
-        * enemy_crit_effect
-        * (1.0 - incoming_resistance(lightning_res, ele_pen) / 100.0).max(0.0);
-    let ele_cold = f64::from(enemy.enemy_ele_dmg)
-        * enemy_crit_effect
-        * (1.0 - incoming_resistance(cold_res, ele_pen) / 100.0).max(0.0);
-    let ele_fire = f64::from(enemy.enemy_ele_dmg)
-        * enemy_crit_effect
-        * (1.0 - incoming_resistance(fire_res, ele_pen) / 100.0).max(0.0);
-    let chaos_taken = if pools.chaos_inoculation {
+    let chaos_pen = f64::from(enemy.enemy_chaos_pen);
+
+    let phys_red_raw = armour_reduction_f(applied_armour[DamageType::Physical.index()], phys_damage);
+    let ltn_red_raw = armour_reduction_f(applied_armour[DamageType::Lightning.index()], ele_damage);
+    let cold_red_raw = armour_reduction_f(applied_armour[DamageType::Cold.index()], ele_damage);
+    let fire_red_raw = armour_reduction_f(applied_armour[DamageType::Fire.index()], ele_damage);
+    let chaos_red_raw = armour_reduction_f(applied_armour[DamageType::Chaos.index()], chaos_damage);
+
+    let ltn_res_mult = (1.0 - incoming_resistance(lightning_res, ele_pen) / 100.0).max(0.0);
+    let cold_res_mult = (1.0 - incoming_resistance(cold_res, ele_pen) / 100.0).max(0.0);
+    let fire_res_mult = (1.0 - incoming_resistance(fire_res, ele_pen) / 100.0).max(0.0);
+    let chaos_res_mult = if pools.chaos_inoculation {
         0.0
     } else {
-        f64::from(enemy.enemy_chaos_dmg)
-            * enemy_crit_effect
-            * (1.0 - incoming_resistance(chaos_res, f64::from(enemy.enemy_chaos_pen)) / 100.0)
-                .max(0.0)
+        (1.0 - incoming_resistance(chaos_res, chaos_pen) / 100.0).max(0.0)
     };
+
     let taken = [
-        phys_damage * (1.0 - phys_reduction / 100.0).max(0.0),
-        ele_lightning,
-        ele_cold,
-        ele_fire,
-        chaos_taken,
+        phys_damage * (1.0 - phys_red_raw.round().min(90.0) / 100.0).max(0.0),
+        ele_damage * ltn_res_mult * (1.0 - ltn_red_raw.round().min(90.0) / 100.0).max(0.0),
+        ele_damage * cold_res_mult * (1.0 - cold_red_raw.round().min(90.0) / 100.0).max(0.0),
+        ele_damage * fire_res_mult * (1.0 - fire_red_raw.round().min(90.0) / 100.0).max(0.0),
+        chaos_damage * chaos_res_mult * (1.0 - chaos_red_raw.round().min(90.0) / 100.0).max(0.0),
     ];
     let taken_smooth = [
-        phys_damage * (1.0 - phys_reduction_raw / 100.0).max(0.0),
-        ele_lightning,
-        ele_cold,
-        ele_fire,
-        chaos_taken,
+        phys_damage * (1.0 - phys_red_raw.min(90.0) / 100.0).max(0.0),
+        ele_damage * ltn_res_mult * (1.0 - ltn_red_raw.min(90.0) / 100.0).max(0.0),
+        ele_damage * cold_res_mult * (1.0 - cold_red_raw.min(90.0) / 100.0).max(0.0),
+        ele_damage * fire_res_mult * (1.0 - fire_red_raw.min(90.0) / 100.0).max(0.0),
+        chaos_damage * chaos_res_mult * (1.0 - chaos_red_raw.min(90.0) / 100.0).max(0.0),
     ];
     let total_incoming =
         f64::from(enemy.enemy_phys_dmg + 3.0 * enemy.enemy_ele_dmg + enemy.enemy_chaos_dmg);
@@ -2307,7 +2917,7 @@ fn compute_ehp_and_smooth(
     let total_ehp = if not_hit_chance >= 1.0 {
         f64::INFINITY
     } else {
-        let hits = mitigated_hits_to_die(pools, damage);
+        let hits = mitigated_hits_to_die(pools, damage, es_bypass);
         if hits.is_finite() {
             hits / (1.0 - not_hit_chance) * total_incoming
         } else {
@@ -2413,7 +3023,7 @@ fn compute_recovery_per_sec(
 
 /// Simulate PoB2's `reducePoolsByDamage` / `numberOfHitsToDie` for the simple
 /// case with life, energy shield and runic ward (no aegis, guard, MoM or regen).
-fn mitigated_hits_to_die(pools: HitPools, damage: [f64; 5]) -> f64 {
+fn mitigated_hits_to_die(pools: HitPools, damage: [f64; 5], es_bypass: [f64; 5]) -> f64 {
     let damage_total: f64 = damage.iter().sum();
     if damage_total <= 0.0 {
         return f64::INFINITY;
@@ -2427,7 +3037,7 @@ fn mitigated_hits_to_die(pools: HitPools, damage: [f64; 5]) -> f64 {
     // realistic generated build.
     while life > 0.0 && hits < 200_000.0 {
         let (next_life, next_es, next_ward, hit_overkill) =
-            reduce_pools(life, energy_shield, ward, damage);
+            reduce_pools(life, energy_shield, ward, damage, es_bypass);
         life = next_life;
         energy_shield = next_es;
         ward = next_ward;
@@ -2445,13 +3055,14 @@ fn reduce_pools(
     energy_shield: f64,
     ward: f64,
     damage: [f64; 5],
+    es_bypass: [f64; 5],
 ) -> (f64, f64, f64, f64) {
     let mut life = life;
     let mut energy_shield = energy_shield;
     let mut ward = ward;
     let mut overkill = 0.0;
     // PoB2 drains energy shield in reverse damage-type order so chaos damage
-    // (which costs double ES) is applied first.
+    // (which costs double ES) is applied first (`CalcDefence.lua:588-672`).
     for index in (0..damage.len()).rev() {
         let mut remainder = damage[index];
         if remainder <= 0.0 {
@@ -2462,8 +3073,16 @@ fn reduce_pools(
         } else {
             1.0
         };
-        if energy_shield > 0.0 {
-            let taken = remainder.min(energy_shield / es_multiplier);
+        let bypass = es_bypass[index];
+        if energy_shield > 0.0 && bypass < 1.0 {
+            let eb_pool = if bypass > 0.0 {
+                (life / bypass * es_multiplier - life)
+                    .max(0.0)
+                    .min(energy_shield)
+            } else {
+                energy_shield
+            };
+            let taken = (remainder * (1.0 - bypass)).min(eb_pool / es_multiplier);
             energy_shield -= taken * es_multiplier;
             remainder -= taken;
         }
@@ -2524,6 +3143,7 @@ mod tests {
                 dense_index: Vec::new(),
                 classes: Vec::new(),
                 attribute_pool: pob_ir::HighwayAttributePool::default(),
+                switch_options: Vec::new(),
             },
             skills: Vec::new(),
             bases: Vec::new(),
@@ -3046,14 +3666,7 @@ mod tests {
             id: "TestAttack".to_string(),
             gem_id: "TestAttack".to_string(),
             name: "TestAttack".to_string(),
-            is_support: false,
-            support_tier: 0,
-            is_lineage: false,
             tags: vec!["attack".to_string(), "melee".to_string()],
-            skill_types: Vec::new(),
-            weapon_types: Vec::new(),
-            mod_offset: 0,
-            mod_len: 0,
             stat_sets: vec![pob_ir::schema::StatSetIr {
                 label: "Default".to_string(),
                 base_effectiveness: 1.0,
@@ -3089,7 +3702,9 @@ mod tests {
                     mod_offset: 0,
                     mod_len: 0,
                 }],
+                ..Default::default()
             }],
+            ..Default::default()
         });
         input.main_skill = ActiveSkillInput::new("TestAttack", 1)
             .with_source(pob_ir::GrantedSkillSource::ItemGranted { item_level: 85 });

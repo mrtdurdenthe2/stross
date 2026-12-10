@@ -83,7 +83,7 @@ pub(crate) fn score_passive_node(ir: &GameIr, node: &PassiveNode, niche: &NicheK
     score.max(0.0)
 }
 
-fn prune_passives(ir: &GameIr, niche: &NicheKey) -> (Vec<u32>, usize) {
+pub(crate) fn prune_passives(ir: &GameIr, niche: &NicheKey) -> (Vec<u32>, usize) {
     let mut relevant_nodes = Vec::with_capacity(ir.passive_graph.nodes.len());
     for node in &ir.passive_graph.nodes {
         let wrong_ascendancy = node
@@ -115,7 +115,7 @@ fn prune_passives(ir: &GameIr, niche: &NicheKey) -> (Vec<u32>, usize) {
     (relevant_nodes, stripped)
 }
 
-fn prune_supports(
+pub(crate) fn prune_supports(
     ir: &GameIr,
     niche: &NicheKey,
     budget: &StageBudget,
@@ -132,9 +132,17 @@ fn prune_supports(
     let max_tier = stage_max_support_tier(budget.stage);
     let allow_lineage = budget.stage != ProgressionStage::Early;
 
+    let has_gem_ids = ir
+        .skills
+        .iter()
+        .any(|s| s.is_support && !s.gem_id.is_empty() && !s.variant_id.is_empty());
+
     let mut scored: Vec<(f64, bool, String)> = Vec::new();
     for skill in &ir.skills {
-        if !skill.is_support {
+        if !skill.is_support || skill.hidden {
+            continue;
+        }
+        if has_gem_ids && (skill.gem_id.is_empty() || skill.variant_id.is_empty()) {
             continue;
         }
         if skill.support_tier > max_tier {
@@ -235,6 +243,9 @@ fn support_compatible_with_niche(
     }
 
     if let Some(main) = main_skill {
+        if !skill.can_support(main) {
+            return false;
+        }
         let main_attack = main_has("attack");
         let main_spell = main_has("spell");
         if main_attack && !main_spell && has_tag("spell") && !has_tag("attack") {
@@ -242,16 +253,6 @@ fn support_compatible_with_niche(
         }
         if main_spell && !main_attack && has_tag("attack") && !has_tag("spell") {
             return false;
-        }
-        if !main.weapon_types.is_empty() && !skill.weapon_types.is_empty() {
-            let shares_weapon = skill.weapon_types.iter().any(|wt| {
-                main.weapon_types
-                    .iter()
-                    .any(|mw| mw.eq_ignore_ascii_case(wt))
-            });
-            if !shares_weapon {
-                return false;
-            }
         }
     } else if niche.offense == OffenseAxis::HitCrit && has_tag("spell") && !has_tag("attack") {
         return false;
@@ -340,7 +341,7 @@ fn affix_signature(ir: &GameIr, affix: &AffixIr) -> Option<(AffixSignature, Vec<
     Some((AffixSignature { mods: sig_mods }, values))
 }
 
-fn prune_affixes(ir: &GameIr, niche: &NicheKey, budget: &StageBudget) -> (Vec<usize>, usize) {
+pub(crate) fn prune_affixes(ir: &GameIr, niche: &NicheKey, budget: &StageBudget) -> (Vec<usize>, usize) {
     let mut eligible: Vec<usize> = Vec::new();
     let mut grouped: AffixGroupMap<'_> = FxHashMap::default();
     let mut ungrouped: Vec<usize> = Vec::new();
@@ -405,7 +406,7 @@ fn prune_affixes(ir: &GameIr, niche: &NicheKey, budget: &StageBudget) -> (Vec<us
     (eligible, stripped)
 }
 
-fn prune_uniques(ir: &GameIr, niche: &NicheKey) -> Vec<usize> {
+pub(crate) fn prune_uniques(ir: &GameIr, niche: &NicheKey) -> Vec<usize> {
     let mut scored: Vec<(f64, usize)> = ir
         .uniques
         .iter()
@@ -841,27 +842,20 @@ mod tests {
             SkillIr {
                 id: "IceStrikePlayer".to_string(),
                 gem_id: "IceStrike".to_string(),
+                variant_id: "IceStrike".to_string(),
                 name: "Ice Strike".to_string(),
-                is_support: false,
-                support_tier: 0,
-                is_lineage: false,
                 tags: vec!["Attack".to_string(), "Melee".to_string()],
-                skill_types: Vec::new(),
                 weapon_types: vec!["Dagger".to_string()],
-                mod_offset: 0,
-                mod_len: 0,
-                stat_sets: Vec::new(),
+                ..Default::default()
             },
             SkillIr {
                 id: "SupportCritDmg".to_string(),
                 gem_id: "SupportCritDmg".to_string(),
+                variant_id: "SupportCritDmg".to_string(),
                 name: "Increased Critical Damage".to_string(),
                 is_support: true,
                 support_tier: 2,
-                is_lineage: false,
                 tags: vec!["Support".to_string(), "Attack".to_string()],
-                skill_types: Vec::new(),
-                weapon_types: Vec::new(),
                 mod_offset: s_good_off,
                 mod_len: s_good_len,
                 stat_sets: vec![StatSetIr {
@@ -899,35 +893,34 @@ mod tests {
                         mod_offset: 0,
                         mod_len: 0,
                     }],
+                    ..Default::default()
                 }],
+                ..Default::default()
             },
             SkillIr {
                 id: "SupportMinionDmg".to_string(),
                 gem_id: "SupportMinionDmg".to_string(),
+                variant_id: "SupportMinionDmg".to_string(),
                 name: "Minion Damage".to_string(),
                 is_support: true,
                 support_tier: 1,
-                is_lineage: false,
                 tags: vec!["Support".to_string(), "Minion".to_string()],
-                skill_types: Vec::new(),
-                weapon_types: Vec::new(),
                 mod_offset: s_bad_off,
                 mod_len: s_bad_len,
-                stat_sets: Vec::new(),
+                ..Default::default()
             },
             SkillIr {
                 id: "SupportLineageBrutality".to_string(),
                 gem_id: "SupportLineageBrutality".to_string(),
+                variant_id: "SupportLineageBrutality".to_string(),
                 name: "Lineage Brutality".to_string(),
                 is_support: true,
                 support_tier: 5,
                 is_lineage: true,
                 tags: vec!["Support".to_string(), "Attack".to_string()],
-                skill_types: Vec::new(),
-                weapon_types: Vec::new(),
                 mod_offset: s_lineage_off,
                 mod_len: s_lineage_len,
-                stat_sets: Vec::new(),
+                ..Default::default()
             },
         ];
 
@@ -1007,6 +1000,7 @@ mod tests {
                     ascendancies: Vec::new(),
                 }],
                 attribute_pool: pob_ir::HighwayAttributePool::default(),
+                switch_options: Vec::new(),
             },
             skills,
             bases: Vec::new(),
@@ -1022,6 +1016,7 @@ mod tests {
         let ir = test_ir();
         let niche = NicheKey {
             main_skill: "IceStrikePlayer".to_string(),
+            class_id: 10,
             ascendancy_id: 0,
             offense: OffenseAxis::HitCrit,
             defense: DefenseAxis::EvasionEs,
@@ -1077,6 +1072,7 @@ mod tests {
         let ir = test_ir();
         let ci_niche = NicheKey {
             main_skill: "IceStrikePlayer".to_string(),
+            class_id: 10,
             ascendancy_id: 0,
             offense: OffenseAxis::HitCrit,
             defense: DefenseAxis::Ci,

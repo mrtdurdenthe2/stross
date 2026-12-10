@@ -125,6 +125,37 @@ impl CompiledMod {
     }
 }
 
+/// Slot bitmask constants for [`Tag::SlotName`].
+pub const SLOT_HELMET: u8 = 1 << 0;
+/// Slot bit for `Body Armour`.
+pub const SLOT_BODY_ARMOUR: u8 = 1 << 1;
+/// Slot bit for `Gloves`.
+pub const SLOT_GLOVES: u8 = 1 << 2;
+/// Slot bit for `Boots`.
+pub const SLOT_BOOTS: u8 = 1 << 3;
+/// Slot bit for `Weapon 2` (shield/focus/offhand).
+pub const SLOT_WEAPON_2: u8 = 1 << 4;
+/// Slot bit for `Weapon 1`.
+pub const SLOT_WEAPON_1: u8 = 1 << 5;
+
+/// Convert a comma-separated PoB2 slot name list into a [`Tag::SlotName`] bitmask.
+#[must_use]
+pub fn slot_mask_from_names(names: &str) -> u8 {
+    let mut mask = 0_u8;
+    for part in names.split(',') {
+        match part.trim() {
+            "Helmet" => mask |= SLOT_HELMET,
+            "Body Armour" => mask |= SLOT_BODY_ARMOUR,
+            "Gloves" => mask |= SLOT_GLOVES,
+            "Boots" => mask |= SLOT_BOOTS,
+            "Weapon 2" => mask |= SLOT_WEAPON_2,
+            "Weapon 1" => mask |= SLOT_WEAPON_1,
+            _ => {}
+        }
+    }
+    mask
+}
+
 /// A condition or scaling rule attached to a modifier.
 ///
 /// All strings are interned into [`GameIr::tag_strings`](crate::schema::GameIr::tag_strings),
@@ -152,6 +183,20 @@ pub enum Tag {
     SkillType {
         /// PoB2 skill type id.
         skill_type: u16,
+        /// Whether the condition is negated.
+        neg: bool,
+    },
+    /// Any-of skill type condition (`skillTypeList`). Non-zero entries are OR'd.
+    SkillTypeList {
+        /// Up to 4 PoB2 skill type ids (`0` = unused).
+        skill_types: [u16; 4],
+        /// Whether the condition is negated.
+        neg: bool,
+    },
+    /// Equipment slot condition (`SlotName` / `slotNameList`).
+    SlotName {
+        /// Bitmask of `SLOT_*` flags.
+        slot_mask: u8,
         /// Whether the condition is negated.
         neg: bool,
     },
@@ -186,6 +231,44 @@ pub enum Tag {
         div: f32,
         /// Maximum multiplier.
         limit: f32,
+    },
+    /// Gate the modifier on a multiplier threshold (`MultiplierThreshold`).
+    MultiplierThreshold {
+        /// Interned actor name (`u32::MAX` for player).
+        actor_id: u32,
+        /// Interned multiplier variable name.
+        var_id: u32,
+        /// Threshold value.
+        threshold: f32,
+        /// When true, fails if multiplier > threshold (`upper`); otherwise `< threshold`.
+        upper: bool,
+    },
+    /// Any-of condition (`varList`) on the player (`actor_id == u32::MAX`) or a named actor.
+    ConditionAny {
+        /// Interned actor name (`u32::MAX` for player `Condition`).
+        actor_id: u32,
+        /// Up to 8 interned variable ids (`u32::MAX` = unused).
+        var_ids: [u32; 8],
+        /// Whether the condition is negated.
+        neg: bool,
+    },
+    /// Scale the value by the sum of up to 3 stats (`PerStat` with `statList`).
+    PerStatList {
+        /// Discriminants of the scaling stats (`0` = unused).
+        stats: [u16; 3],
+        /// Divisor applied to the summed stat total.
+        div: f32,
+        /// Maximum multiplier.
+        limit: f32,
+    },
+    /// Piecewise-linear multiplier ramp by enemy distance.
+    DistanceRamp {
+        /// Distance thresholds.
+        dists: [f32; 3],
+        /// Multiplier factors at each threshold.
+        mults: [f32; 3],
+        /// Number of populated points (0..=3).
+        len: u8,
     },
     /// Restrict to one weapon set.
     WeaponSet {
@@ -252,7 +335,7 @@ mod tests {
         };
         let copy = tag;
         assert_eq!(copy, tag);
-        assert!(core::mem::size_of::<Tag>() <= 24);
+        assert!(core::mem::size_of::<Tag>() <= 48);
     }
 
     #[test]

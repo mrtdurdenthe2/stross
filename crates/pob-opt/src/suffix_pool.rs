@@ -464,6 +464,7 @@ mod tests {
                     ascendancies: Vec::new(),
                 }],
                 attribute_pool: HighwayAttributePool::default(),
+                switch_options: Vec::new(),
             },
             skills: Vec::new(),
             bases: Vec::new(),

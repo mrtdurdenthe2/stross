@@ -829,14 +829,8 @@ mod tests {
             id: "TempestFlurryPlayer".to_string(),
             gem_id: "Metadata/Items/Gems/SkillGemTempestFlurry".to_string(),
             name: "Tempest Flurry".to_string(),
-            is_support: false,
-            support_tier: 0,
-            is_lineage: false,
             tags: vec!["Attack".to_string(), "Melee".to_string()],
-            skill_types: vec![],
             weapon_types: vec!["Quarterstaff".to_string()],
-            mod_offset: 0,
-            mod_len: 0,
             stat_sets: vec![StatSetIr {
                 label: "Tempest Flurry".to_string(),
                 base_effectiveness: 1.0,
@@ -872,7 +866,9 @@ mod tests {
                     mod_offset: 0,
                     mod_len: 0,
                 }],
+                ..Default::default()
             }],
+            ..Default::default()
         };
 
         GameIr {
@@ -899,6 +895,7 @@ mod tests {
                     ascendancies: vec![],
                 }],
                 attribute_pool: Default::default(),
+                switch_options: vec![],
             },
             skills: vec![skill],
             bases: vec![],
@@ -946,6 +943,7 @@ mod tests {
 
         let niche = NicheKey {
             main_skill: "TempestFlurryPlayer".to_string(),
+            class_id: 10,
             ascendancy_id: 0,
             offense: OffenseAxis::HitCrit,
             defense: DefenseAxis::EvasionEs,

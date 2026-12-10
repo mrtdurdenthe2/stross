@@ -22,12 +22,23 @@ pub struct ContractedTree {
     pub terminal_index: FxHashMap<u32, usize>,
     pub shortest_paths: Vec<Vec<Vec<u32>>>,
     pub terminal_scores: Vec<f64>,
+    pub ascendancy_nodes: FxHashSet<u32>,
+}
+
+struct DijkstraGraph {
+    dense_to_id: Vec<u32>,
+    weights: Vec<f64>,
+    adj_offsets: Vec<usize>,
+    adj_targets: Vec<usize>,
+    term_dense: Vec<usize>,
+    is_terminal: Vec<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 struct DijkstraState {
     cost: f64,
     node_id: u32,
+    dense_idx: usize,
 }
 
 impl Eq for DijkstraState {}
@@ -68,8 +79,24 @@ impl ContractedTree {
                 terminal_index: FxHashMap::default(),
                 shortest_paths: Vec::new(),
                 terminal_scores: Vec::new(),
+                ascendancy_nodes: FxHashSet::default(),
             };
         }
+
+        let allowed_asc_nodes = compute_allowed_asc_nodes(ir, niche);
+        let ascendancy_nodes: FxHashSet<u32> = allowed_asc_nodes
+            .as_ref()
+            .map(|set| {
+                set.iter()
+                    .copied()
+                    .filter(|nid| {
+                        graph
+                            .node(*nid)
+                            .is_some_and(|n| n.node_type == PassiveNodeType::Ascendancy)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
         // Spatial jewel radius re-weighting (Time-Lost, Against the Darkness, Timeless).
         let mut small_bonus_pct: FxHashMap<u32, f64> = FxHashMap::default();
@@ -114,10 +141,7 @@ impl ContractedTree {
                 let Some(node) = graph.node(neighbour) else {
                     continue;
                 };
-                if let Some(asc) = node.ascendancy_id
-                    && niche.ascendancy_id != 0
-                    && u32::from(asc) != niche.ascendancy_id
-                {
+                if !node_allowed_in_tree(node, niche, allowed_asc_nodes.as_ref()) {
                     continue;
                 }
                 if let std::collections::hash_map::Entry::Vacant(entry) = hop_dist.entry(neighbour)
@@ -219,10 +243,22 @@ impl ContractedTree {
         }
 
         let n = terminals.len();
+        let dgraph = build_dijkstra_graph(ir, &hop_dist, &step_weight, &terminals);
+        let num_nodes = dgraph.dense_to_id.len();
+        let mut dist = vec![f64::INFINITY; num_nodes];
+        let mut prev = vec![u32::MAX; num_nodes];
+        let mut settled = vec![false; num_nodes];
+        let mut heap = BinaryHeap::with_capacity(num_nodes);
         let mut shortest_paths = vec![vec![Vec::new(); n]; n];
-        for (src_idx, &src_id) in terminals.iter().enumerate() {
-            shortest_paths[src_idx] =
-                dijkstra_from_terminal(ir, src_id, &terminals, &terminal_index, &step_weight, niche);
+        for (src_idx, row) in shortest_paths.iter_mut().enumerate().take(n) {
+            *row = dijkstra_from_terminal_dense(
+                &dgraph,
+                src_idx,
+                &mut dist,
+                &mut prev,
+                &mut settled,
+                &mut heap,
+            );
         }
 
         Self {
@@ -231,6 +267,7 @@ impl ContractedTree {
             terminal_index,
             shortest_paths,
             terminal_scores,
+            ascendancy_nodes,
         }
     }
 
@@ -263,6 +300,7 @@ impl ContractedTree {
             }
         }
 
+        let mut asc_count = 0_usize;
         while !targets.is_empty() && connected.len() < max_points {
             let mut best: Option<(usize, usize, usize, f64)> = None;
 
@@ -275,6 +313,13 @@ impl ContractedTree {
                     }
                     let new_count = path.iter().filter(|nid| !allocated.contains(nid)).count();
                     if connected.len() + new_count > max_points {
+                        continue;
+                    }
+                    let new_asc = path
+                        .iter()
+                        .filter(|nid| !allocated.contains(nid) && self.ascendancy_nodes.contains(nid))
+                        .count();
+                    if asc_count + new_asc > 8 {
                         continue;
                     }
                     let replace = match best {
@@ -298,6 +343,9 @@ impl ContractedTree {
             for &node_id in path {
                 if allocated.insert(node_id) {
                     connected.push(node_id);
+                    if self.ascendancy_nodes.contains(&node_id) {
+                        asc_count += 1;
+                    }
                     if let Some(&inter_idx) = self.terminal_index.get(&node_id)
                         && connected_term_set.insert(inter_idx)
                     {
@@ -495,81 +543,196 @@ impl ContractedTree {
     }
 }
 
-fn dijkstra_from_terminal(
-    ir: &GameIr,
-    src_id: u32,
-    terminals: &[u32],
-    terminal_index: &FxHashMap<u32, usize>,
-    step_weight: &FxHashMap<u32, f64>,
+fn compute_allowed_asc_nodes(ir: &GameIr, niche: &NicheKey) -> Option<FxHashSet<u32>> {
+    if niche.ascendancy_id == 0 {
+        return Some(FxHashSet::default());
+    }
+    let class = ir
+        .passive_graph
+        .classes
+        .iter()
+        .find(|c| c.class_id == niche.class_id)?;
+    let asc = class
+        .ascendancies
+        .iter()
+        .find(|a| u32::from(a.ascend_id) == niche.ascendancy_id)?;
+    if asc.start_node_id == 0 || ir.passive_graph.node(asc.start_node_id).is_none() {
+        return None;
+    }
+    let mut allowed = FxHashSet::default();
+    let mut queue = VecDeque::new();
+    allowed.insert(asc.start_node_id);
+    queue.push_back(asc.start_node_id);
+    while let Some(cur) = queue.pop_front() {
+        for &nbr in ir.passive_graph.neighbours(cur) {
+            if let Some(node) = ir.passive_graph.node(nbr)
+                && matches!(
+                    node.node_type,
+                    PassiveNodeType::Ascendancy | PassiveNodeType::AscendancyStart
+                )
+                && allowed.insert(nbr)
+            {
+                queue.push_back(nbr);
+            }
+        }
+    }
+    Some(allowed)
+}
+
+fn node_allowed_in_tree(
+    node: &pob_ir::PassiveNode,
     niche: &NicheKey,
-) -> Vec<Vec<u32>> {
+    allowed_asc_nodes: Option<&FxHashSet<u32>>,
+) -> bool {
+    if matches!(
+        node.node_type,
+        PassiveNodeType::Ascendancy | PassiveNodeType::AscendancyStart
+    ) || node.ascendancy_id.is_some()
+    {
+        if let Some(allowed) = allowed_asc_nodes {
+            return allowed.contains(&node.id);
+        }
+        return node
+            .ascendancy_id
+            .is_none_or(|asc| niche.ascendancy_id != 0 && u32::from(asc) == niche.ascendancy_id);
+    }
+    true
+}
+
+fn build_dijkstra_graph(
+    ir: &GameIr,
+    hop_dist: &FxHashMap<u32, u32>,
+    step_weight: &FxHashMap<u32, f64>,
+    terminals: &[u32],
+) -> DijkstraGraph {
     let graph = &ir.passive_graph;
-    let n = terminals.len();
+    let mut dense_to_id: Vec<u32> = hop_dist.keys().copied().collect();
+    dense_to_id.sort_unstable();
+    let num_nodes = dense_to_id.len();
+
+    let mut id_to_dense: FxHashMap<u32, usize> =
+        FxHashMap::with_capacity_and_hasher(num_nodes, Default::default());
+    let mut weights = Vec::with_capacity(num_nodes);
+    for (idx, &nid) in dense_to_id.iter().enumerate() {
+        id_to_dense.insert(nid, idx);
+        weights.push(step_weight.get(&nid).copied().unwrap_or(1.0));
+    }
+
+    let mut adj_offsets = Vec::with_capacity(num_nodes + 1);
+    let mut adj_targets = Vec::with_capacity(num_nodes * 3);
+    for &nid in &dense_to_id {
+        adj_offsets.push(adj_targets.len());
+        for &nbr in graph.neighbours(nid) {
+            if let Some(&nbr_dense) = id_to_dense.get(&nbr) {
+                adj_targets.push(nbr_dense);
+            }
+        }
+    }
+    adj_offsets.push(adj_targets.len());
+
+    let mut is_terminal = vec![false; num_nodes];
+    let mut term_dense = Vec::with_capacity(terminals.len());
+    for &tid in terminals {
+        if let Some(&dense) = id_to_dense.get(&tid) {
+            is_terminal[dense] = true;
+            term_dense.push(dense);
+        } else {
+            term_dense.push(usize::MAX);
+        }
+    }
+
+    DijkstraGraph {
+        dense_to_id,
+        weights,
+        adj_offsets,
+        adj_targets,
+        term_dense,
+        is_terminal,
+    }
+}
+
+fn dijkstra_from_terminal_dense(
+    g: &DijkstraGraph,
+    src_term_idx: usize,
+    dist: &mut [f64],
+    prev: &mut [u32],
+    settled: &mut [bool],
+    heap: &mut BinaryHeap<DijkstraState>,
+) -> Vec<Vec<u32>> {
+    let n = g.term_dense.len();
     let mut paths = vec![Vec::new(); n];
+    let src_dense = g.term_dense[src_term_idx];
+    if src_dense == usize::MAX {
+        return paths;
+    }
 
-    let mut dist: FxHashMap<u32, f64> = FxHashMap::default();
-    let mut prev: FxHashMap<u32, u32> = FxHashMap::default();
-    let mut heap = BinaryHeap::new();
+    dist.fill(f64::INFINITY);
+    prev.fill(u32::MAX);
+    settled.fill(false);
+    heap.clear();
+
+    let src_id = g.dense_to_id[src_dense];
     let mut remaining_terminals = n;
-
-    dist.insert(src_id, 0.0);
+    dist[src_dense] = 0.0;
     heap.push(DijkstraState {
         cost: 0.0,
         node_id: src_id,
+        dense_idx: src_dense,
     });
 
-    let mut settled_terminals: FxHashSet<u32> = FxHashSet::default();
-    while let Some(DijkstraState { cost, node_id }) = heap.pop() {
-        if cost > dist.get(&node_id).copied().unwrap_or(f64::INFINITY) {
+    while let Some(DijkstraState {
+        cost,
+        node_id: _,
+        dense_idx,
+    }) = heap.pop()
+    {
+        if cost > dist[dense_idx] {
             continue;
         }
-        if terminal_index.contains_key(&node_id) && settled_terminals.insert(node_id) {
-            remaining_terminals = remaining_terminals.saturating_sub(1);
+        if g.is_terminal[dense_idx] && !settled[dense_idx] {
+            settled[dense_idx] = true;
+            remaining_terminals -= 1;
             if remaining_terminals == 0 {
                 break;
             }
         }
-        for &neighbour in graph.neighbours(node_id) {
-            let Some(node) = graph.node(neighbour) else {
-                continue;
-            };
-            if let Some(asc) = node.ascendancy_id
-                && niche.ascendancy_id != 0
-                && u32::from(asc) != niche.ascendancy_id
-            {
-                continue;
-            }
-            let w = step_weight.get(&neighbour).copied().unwrap_or(1.0);
-            let next_cost = cost + w;
-            let best = dist.get(&neighbour).copied().unwrap_or(f64::INFINITY);
-            if next_cost < best {
-                dist.insert(neighbour, next_cost);
-                prev.insert(neighbour, node_id);
+        let start = g.adj_offsets[dense_idx];
+        let end = g.adj_offsets[dense_idx + 1];
+        for &nbr_dense in &g.adj_targets[start..end] {
+            let next_cost = cost + g.weights[nbr_dense];
+            if next_cost < dist[nbr_dense] {
+                dist[nbr_dense] = next_cost;
+                prev[nbr_dense] = dense_idx as u32;
                 heap.push(DijkstraState {
                     cost: next_cost,
-                    node_id: neighbour,
+                    node_id: g.dense_to_id[nbr_dense],
+                    dense_idx: nbr_dense,
                 });
             }
         }
     }
 
-    for (dst_idx, &dst_id) in terminals.iter().enumerate() {
-        if dst_id == src_id {
+    for (dst_idx, &dst_dense) in g.term_dense.iter().enumerate() {
+        if dst_dense == usize::MAX {
+            continue;
+        }
+        if dst_dense == src_dense {
             paths[dst_idx] = vec![src_id];
             continue;
         }
-        if !dist.contains_key(&dst_id) {
+        if !dist[dst_dense].is_finite() {
             continue;
         }
-        let mut path = vec![dst_id];
-        let mut cur = dst_id;
-        while cur != src_id {
-            let Some(&p) = prev.get(&cur) else {
+        let mut path = vec![g.dense_to_id[dst_dense]];
+        let mut cur = dst_dense;
+        while cur != src_dense {
+            let p = prev[cur];
+            if p == u32::MAX {
                 path.clear();
                 break;
-            };
-            path.push(p);
-            cur = p;
+            }
+            cur = p as usize;
+            path.push(g.dense_to_id[cur]);
         }
         path.reverse();
         paths[dst_idx] = path;
@@ -683,6 +846,7 @@ mod tests {
                     ascendancies: Vec::new(),
                 }],
                 attribute_pool: Default::default(),
+                switch_options: Vec::new(),
             },
             skills: Vec::new(),
             bases: Vec::new(),
@@ -698,6 +862,7 @@ mod tests {
         let ir = build_tree_ir();
         let niche = NicheKey {
             main_skill: "IceStrikePlayer".to_string(),
+            class_id: 10,
             ascendancy_id: 0,
             offense: OffenseAxis::HitCrit,
             defense: DefenseAxis::EvasionEs,
@@ -726,6 +891,7 @@ mod tests {
         let ir = build_tree_ir();
         let niche = NicheKey {
             main_skill: "IceStrikePlayer".to_string(),
+            class_id: 10,
             ascendancy_id: 0,
             offense: OffenseAxis::HitCrit,
             defense: DefenseAxis::EvasionEs,
@@ -754,6 +920,7 @@ mod tests {
         let ir = build_tree_ir();
         let niche = NicheKey {
             main_skill: "IceStrikePlayer".to_string(),
+            class_id: 10,
             ascendancy_id: 0,
             offense: OffenseAxis::HitCrit,
             defense: DefenseAxis::EvasionEs,

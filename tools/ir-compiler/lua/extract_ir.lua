@@ -244,20 +244,74 @@ local function encode_tag(tag, source_kind, source_id, line)
 		out.tag_type = "ActorCondition"
 		out.var = tag_var(tag)
 	elseif tag_type == "SkillType" then
-		out.tag_type = "SkillType"
+		if type(tag.skillTypeList) == "table" then
+			local list_ids = {}
+			for _, st in pairs(tag.skillTypeList) do
+				if type(st) == "number" and st > 0 then
+					list_ids[#list_ids + 1] = norm(st)
+				end
+			end
+			table.sort(list_ids)
+			if #list_ids > 0 then
+				out.tag_type = "SkillTypeList"
+				local str_ids = {}
+				for i, id in ipairs(list_ids) do
+					str_ids[i] = tostring(id)
+				end
+				out.var = table.concat(str_ids, ",")
+				out.skill_type = list_ids[1]
+			else
+				out.tag_type = "SkillType"
+			end
+		else
+			out.tag_type = "SkillType"
+		end
+	elseif tag_type == "SlotName" then
+		out.tag_type = "SlotName"
+		if type(tag.slotNameList) == "table" then
+			out.var = table.concat(tag.slotNameList, ",")
+		else
+			out.var = tag.slotName or ""
+		end
 	elseif tag_type == "ModFlagOr" then
 		out.tag_type = "ModFlagOr"
 	elseif tag_type == "StatThreshold" then
-		out.tag_type = "StatThreshold"
-		out.var = tag_var(tag)
+		if tag.thresholdStat or tag.thresholdPercent or tag.thresholdPercentVar or tag.statList then
+			out.var = tostring(tag_type or "")
+			add_unparsed(source_kind, source_id, line, "unsupported_tag:StatThreshold_complex")
+		else
+			out.tag_type = "StatThreshold"
+			out.var = tag_var(tag)
+			out.neg = tag.upper == true
+		end
 	elseif tag_type == "PerStat" then
 		out.tag_type = "PerStat"
 		out.var = tag_var(tag)
 	elseif tag_type == "Multiplier" then
 		out.tag_type = "Multiplier"
 		out.var = tag_var(tag)
+	elseif tag_type == "MultiplierThreshold" then
+		if tag.thresholdVar or tag.equals then
+			out.var = tostring(tag_type or "")
+			add_unparsed(source_kind, source_id, line, "unsupported_tag:MultiplierThreshold_complex")
+		else
+			out.tag_type = "MultiplierThreshold"
+			out.var = tag_var(tag)
+			out.neg = tag.upper == true
+		end
 	elseif tag_type == "WeaponSet" then
 		out.tag_type = "WeaponSet"
+	elseif tag_type == "DistanceRamp" then
+		out.tag_type = "DistanceRamp"
+		if type(tag.ramp) == "table" then
+			local pts = {}
+			for _, pt in ipairs(tag.ramp) do
+				if type(pt) == "table" and type(pt[1]) == "number" and type(pt[2]) == "number" then
+					pts[#pts + 1] = jnum(pt[1]) .. ":" .. jnum(pt[2])
+				end
+			end
+			out.var = table.concat(pts, ",")
+		end
 	elseif tag_type == "GlobalEffect" then
 		out.tag_type = "GlobalEffect"
 		out.var = tag.effectName or ""
@@ -339,7 +393,7 @@ local function encode_raw_mod(mod, source_kind, source_id, line, override, has_o
 
 	local tags = {}
 	for _, tag in ipairs(mod) do
-		if type(tag) == "table" then
+		if type(tag) == "table" and tag.type ~= "Global" then
 			tags[#tags + 1] = encode_tag(tag, source_kind, source_id, line)
 		end
 	end
@@ -428,13 +482,12 @@ local function parse_stat_lines(lines, source_kind, source_id, allow_combine)
 			end
 		end
 
-		if list and #list > 0 then
+		if list and #list > 0 and not extra then
 			for _, mod in ipairs(list) do
 				mods[#mods + 1] = encode_raw_mod(mod, source_kind, source_id, raw_line)
 			end
-			if extra then
-				add_unparsed(source_kind, source_id, raw_line, "partial_parse")
-			end
+		elseif list and #list > 0 and extra then
+			add_unparsed(source_kind, source_id, raw_line, "partial_parse")
 		else
 			add_unparsed(source_kind, source_id, raw_line, "parse_failed")
 		end
@@ -787,13 +840,32 @@ for ni, node_id in ipairs(node_ids) do
 		neighbor_parts[i] = jnum(other_id)
 	end
 
-	local stats = {}
-	for _, raw_line in ipairs(node.stats or {}) do
-		for _, line in ipairs(split_lines(raw_line)) do
-			stats[#stats + 1] = line
+	-- Use PoB2's already-processed `node.modList` (which handles unbounded
+	-- multi-line combining and drops `extra` partial parses identically to PoB2).
+	local mods = {}
+	for _, mod in ipairs(node.modList or {}) do
+		mods[#mods + 1] = encode_raw_mod(mod, "node", tostring(node_id), node.name or "")
+	end
+	local switch_parts = {}
+	if node.isSwitchable and type(node.options) == "table" then
+		local opt_names = {}
+		for opt_name, _ in pairs(node.options) do
+			if type(opt_name) == "string" then
+				opt_names[#opt_names + 1] = opt_name
+			end
+		end
+		table.sort(opt_names)
+		for _, opt_name in ipairs(opt_names) do
+			local sw = node.options[opt_name]
+			if type(sw) == "table" and type(sw.modList) == "table" then
+				local sw_mods = {}
+				for _, mod in ipairs(sw.modList) do
+					sw_mods[#sw_mods + 1] = encode_raw_mod(mod, "node", tostring(node_id) .. ":" .. opt_name, sw.name or node.name or "")
+				end
+				switch_parts[#switch_parts + 1] = '{"name":' .. jstr(opt_name) .. ',"mods":' .. mods_array(sw_mods) .. "}"
+			end
 		end
 	end
-	local mods = parse_stat_lines(stats, "node", tostring(node_id), true)
 	local node_type = node_type_for(node)
 	local node_x, node_y = node_position(node)
 
@@ -805,6 +877,7 @@ for ni, node_id in ipairs(node_ids) do
 		.. ',"x":' .. jnum(node_x)
 		.. ',"y":' .. jnum(node_y)
 		.. ',"neighbors":[' .. table.concat(neighbor_parts, ",") .. "]"
+		.. ',"switch_options":[' .. table.concat(switch_parts, ",") .. "]"
 		.. ',"mods":' .. mods_array(mods) .. "}")
 	counts.nodes = counts.nodes + 1
 end
@@ -872,6 +945,40 @@ for si, skill_id in ipairs(skill_ids) do
 	local skill_type_parts = {}
 	for i, value in ipairs(skill_types) do
 		skill_type_parts[i] = jnum(value)
+	end
+
+	local function encode_type_expr(list)
+		local parts = {}
+		if type(list) == "table" then
+			for _, value in ipairs(list) do
+				if type(value) == "number" then
+					parts[#parts + 1] = jnum(value)
+				end
+			end
+		end
+		return parts
+	end
+	local require_type_parts = encode_type_expr(skill.requireSkillTypes)
+	local exclude_type_parts = encode_type_expr(skill.excludeSkillTypes)
+
+	local gem_family_parts = {}
+	local gem_family_seen = {}
+	local function add_family(v)
+		if type(v) == "string" and v ~= "" and not gem_family_seen[v] then
+			gem_family_seen[v] = true
+			gem_family_parts[#gem_family_parts + 1] = jstr(v)
+		elseif type(v) == "table" then
+			for _, item in ipairs(v) do
+				if type(item) == "string" and item ~= "" and not gem_family_seen[item] then
+					gem_family_seen[item] = true
+					gem_family_parts[#gem_family_parts + 1] = jstr(item)
+				end
+			end
+		end
+	end
+	add_family(skill.gemFamily)
+	if gem then
+		add_family(gem.gemFamily)
 	end
 
 	local weapon_types = sorted_keys(skill.weaponTypes)
@@ -988,7 +1095,26 @@ for si, skill_id in ipairs(skill_ids) do
 				.. ',"mods":[]}'
 		end
 
+		local function constant_stat_val(set, name)
+			if type(set.constantStats) == "table" then
+				for _, pair in ipairs(set.constantStats) do
+					if type(pair) == "table" and pair[1] == name then
+						return tonumber(pair[2]) or 0
+					end
+				end
+			end
+			return 0
+		end
+
 		local stat_set_mods = collect_container_mods(stat_set, "skill_stat_set", skill_id)
+		local is_channel_release = stat_set.baseFlags and stat_set.baseFlags.channelRelease == true
+		local channel_end_pct = constant_stat_val(stat_set, "channel_end_duration_as_%_of_attack_time")
+		local hit_time_mult = 0
+		if is_channel_release and channel_end_pct > 0 then
+			hit_time_mult = channel_end_pct / 100
+		end
+		local min_channel_ms = constant_stat_val(stat_set, "base_minimum_channel_time_ms")
+		local min_channel_time = min_channel_ms > 0 and (min_channel_ms / 1000) or 0
 
 		stat_set_parts[#stat_set_parts + 1] = '{"label":' .. jstr(stat_set.label or skill.name or "")
 			.. ',"base_effectiveness":' .. jnum(stat_set.baseEffectiveness or 0)
@@ -997,6 +1123,9 @@ for si, skill_id in ipairs(skill_ids) do
 			.. ',"attack_speed_multiplier":' .. jnum(first_level.attackSpeedMultiplier or 0)
 			.. ',"damage_effectiveness":' .. jnum(first_level.damageEffectiveness or 0)
 			.. ',"cooldown":' .. jnum(first_level.cooldown or 0)
+			.. ',"stored_uses":' .. jnum(first_level.storedUses or 0)
+			.. ',"hit_time_multiplier":' .. jnum(hit_time_mult)
+			.. ',"min_channel_time":' .. jnum(min_channel_time)
 			.. ',"mana_cost":' .. jnum(first_cost.Mana or 0)
 			.. ',"spirit_cost":' .. jnum(first_level.spiritReservationFlat or 0)
 			.. ',"cannot_be_evaded":' .. ((has_stat(stat_set, "global_always_hit") and has_skill_data_flag(stat_set, "global_always_hit", "cannotBeEvaded")) and "true" or "false")
@@ -1009,13 +1138,21 @@ for si, skill_id in ipairs(skill_ids) do
 	local skill_mods = collect_container_mods(skill, "skill", skill_id)
 
 	emit('{"id":' .. jstr(skill_id)
-		.. ',"gem_id":' .. jstr(gem and (gem.id or gem.gameId) or "")
+		.. ',"gem_id":' .. jstr(gem and (gem.gameId or gem.id) or "")
+		.. ',"variant_id":' .. jstr(gem and gem.variantId or "")
 		.. ',"name":' .. jstr(skill.name or "")
 		.. ',"is_support":' .. (is_support and "true" or "false")
 		.. ',"support_tier":' .. jnum(support_tier)
 		.. ',"is_lineage":' .. (is_lineage and "true" or "false")
+		.. ',"cannot_be_supported":' .. (skill.cannotBeSupported == true and "true" or "false")
+		.. ',"is_trigger":' .. (skill.isTrigger == true and "true" or "false")
+		.. ',"support_gems_only":' .. (skill.supportGemsOnly == true and "true" or "false")
+		.. ',"hidden":' .. ((skill.hidden == true or skill.fromItem == true or skill.fromTree == true) and "true" or "false")
+		.. ',"gem_families":[' .. table.concat(gem_family_parts, ",") .. "]"
 		.. ',"tags":[' .. table.concat(tag_parts, ",") .. "]"
 		.. ',"skill_types":[' .. table.concat(skill_type_parts, ",") .. "]"
+		.. ',"require_skill_types":[' .. table.concat(require_type_parts, ",") .. "]"
+		.. ',"exclude_skill_types":[' .. table.concat(exclude_type_parts, ",") .. "]"
 		.. ',"weapon_types":[' .. table.concat(weapon_parts, ",") .. "]"
 		.. ',"stat_sets":[' .. table.concat(stat_set_parts, ",") .. "]"
 		.. ',"mods":' .. mods_array(skill_mods) .. "}")

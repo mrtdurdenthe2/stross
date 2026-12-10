@@ -130,6 +130,13 @@ local function number_or_zero(value)
 	return 0
 end
 
+local function max_hit_or_zero(value)
+	if value == math.huge then
+		return 1000000000
+	end
+	return number_or_zero(value)
+end
+
 local function clean_string(value)
 	if type(value) ~= "string" or value == "" then
 		return nil
@@ -210,11 +217,11 @@ local function extract_metrics()
 		lightning_res = number_or_zero(output.LightningResist),
 		chaos_res = number_or_zero(output.ChaosResist),
 		total_ehp = number_or_zero(output.TotalEHP),
-		phys_max_hit = number_or_zero(output.PhysicalMaximumHitTaken),
-		fire_max_hit = number_or_zero(output.FireMaximumHitTaken),
-		cold_max_hit = number_or_zero(output.ColdMaximumHitTaken),
-		lightning_max_hit = number_or_zero(output.LightningMaximumHitTaken),
-		chaos_max_hit = number_or_zero(output.ChaosMaximumHitTaken),
+		phys_max_hit = max_hit_or_zero(output.PhysicalMaximumHitTaken),
+		fire_max_hit = max_hit_or_zero(output.FireMaximumHitTaken),
+		cold_max_hit = max_hit_or_zero(output.ColdMaximumHitTaken),
+		lightning_max_hit = max_hit_or_zero(output.LightningMaximumHitTaken),
+		chaos_max_hit = max_hit_or_zero(output.ChaosMaximumHitTaken),
 		hit_chance = number_or_zero(output.HitChance),
 		crit_chance = number_or_zero(output.CritChance),
 		crit_multiplier = number_or_zero(output.CritMultiplier),

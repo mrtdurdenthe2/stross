@@ -84,6 +84,19 @@ pub struct PassiveNode {
     pub y: f32,
 }
 
+/// A class- or ascendancy-specific replacement mod range on a switchable passive node.
+#[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct PassiveSwitchOption {
+    /// Target PoB2 node id.
+    pub node_id: u32,
+    /// Class or ascendancy name that activates this variant.
+    pub option_name: String,
+    /// Start index in `GameIr::mods`.
+    pub mod_offset: u32,
+    /// Number of mods in `GameIr::mods`.
+    pub mod_len: u16,
+}
+
 /// The attribute assigned to a flexible `+5 to any Attribute` highway node.
 #[repr(u8)]
 #[derive(
@@ -319,7 +332,7 @@ pub enum GraphError {
 }
 
 /// A zero-copy-friendly passive tree.
-#[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct PassiveGraph {
     /// Nodes in raw extraction order.
     pub nodes: Vec<PassiveNode>,
@@ -331,6 +344,8 @@ pub struct PassiveGraph {
     pub classes: Vec<ClassInfo>,
     /// Flexible `+5 to any Attribute` highway node pool.
     pub attribute_pool: HighwayAttributePool,
+    /// Class/ascendancy switch variants for `isSwitchable` nodes, sorted by `node_id`.
+    pub switch_options: Vec<PassiveSwitchOption>,
 }
 
 impl PassiveGraph {
@@ -355,6 +370,56 @@ impl PassiveGraph {
     pub fn node(&self, node_id: u32) -> Option<&PassiveNode> {
         self.node_index(node_id)
             .and_then(|index| self.nodes.get(index))
+    }
+
+    /// Resolve a passive node's `(mod_offset, mod_len)` accounting for PoB2
+    /// `isSwitchable` class/ascendancy node replacements (`PassiveSpec.lua:1547`).
+    #[must_use]
+    pub fn node_mod_range(
+        &self,
+        node_id: u32,
+        class_id: u32,
+        ascendancy_id: u32,
+    ) -> Option<(u32, u16)> {
+        let node = self.node(node_id)?;
+        Some(self.node_mod_range_for_node(node, class_id, ascendancy_id))
+    }
+
+    /// Resolve a node's effective `(mod_offset, mod_len)` given an already-located [`PassiveNode`].
+    #[must_use]
+    pub fn node_mod_range_for_node(
+        &self,
+        node: &PassiveNode,
+        class_id: u32,
+        ascendancy_id: u32,
+    ) -> (u32, u16) {
+        let node_id = node.id;
+        if !self.switch_options.is_empty() {
+            let start = self
+                .switch_options
+                .partition_point(|opt| opt.node_id < node_id);
+            if start < self.switch_options.len() && self.switch_options[start].node_id == node_id {
+                let class = self.classes.iter().find(|c| c.class_id == class_id);
+                let class_name = class.map(|c| c.name.as_str());
+                let asc_name = class.and_then(|c| {
+                    c.ascendancies
+                        .iter()
+                        .find(|a| u32::from(a.ascend_id) == ascendancy_id)
+                        .map(|a| a.name.as_str())
+                });
+                let mut i = start;
+                while i < self.switch_options.len() && self.switch_options[i].node_id == node_id {
+                    let opt = &self.switch_options[i];
+                    if class_name.is_some_and(|n| n == opt.option_name)
+                        || asc_name.is_some_and(|n| n == opt.option_name)
+                    {
+                        return (opt.mod_offset, opt.mod_len);
+                    }
+                    i += 1;
+                }
+            }
+        }
+        (node.mod_offset, node.mod_len)
     }
 
     /// Return a node's neighbours.
@@ -1018,6 +1083,7 @@ mod tests {
             dense_index,
             classes: Vec::new(),
             attribute_pool: HighwayAttributePool::default(),
+            switch_options: Vec::new(),
         }
     }
 

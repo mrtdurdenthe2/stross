@@ -646,6 +646,7 @@ fn gate3_from_calc_output_bridge_runs_simulation() {
             conditions: ConditionTable::new(0),
             multipliers: MultiplierTable::new(0),
         },
+        enemy_conditions: ConditionTable::new(0),
         ctx: EvalContext::default(),
         enemy: EnemyConfig::default(),
         weapons: [
