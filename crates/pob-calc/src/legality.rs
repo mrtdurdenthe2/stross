@@ -10,7 +10,7 @@ pub const MAX_VIOLATIONS: usize = 32;
 pub const MAX_SUPPORT_TIER: u16 = 5;
 
 /// A build legality violation.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub enum LegalityViolation {
     /// No violation.
     #[default]
@@ -117,7 +117,7 @@ pub enum LegalityViolation {
 }
 
 /// Keystone downsides surfaced as legality / build warnings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum KeystoneDownside {
     /// Unwavering Stance disables dodge roll.
     #[default]
@@ -137,7 +137,7 @@ pub enum KeystoneDownside {
 }
 
 /// Allocation-free legality report.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LegalityReport {
     violations: [LegalityViolation; MAX_VIOLATIONS],
     len: u8,
@@ -203,7 +203,7 @@ impl LegalityReport {
 }
 
 /// Computed keystone state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct KeystoneState {
     /// Unwavering Stance: dodge roll disabled.
     pub dodge_roll_disabled: bool,

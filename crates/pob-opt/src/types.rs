@@ -1,0 +1,309 @@
+//! Shared types for `pob-opt`: search-space reduction, MAP-Elites archive,
+//! Block Coordinate Descent, Graph-SA, and coupled Early/Mid/Late solving.
+
+use pob_calc::{CalcBuildInput, CalcOutput};
+use pob_ir::{DisconnectedAllocations, HighwayAttributePool};
+use pob_sim::{ClearProxyReport, EarnedSources, ShadowOverlayConfig, SimReport};
+use serde::{Deserialize, Serialize};
+
+/// Character progression stage solved jointly by the multi-stage optimizer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ProgressionStage {
+    /// Act 1–4 / Lv 28 SSF floor.
+    Early,
+    /// T1–T15 Waystones / Lv 80 mid-game budget.
+    Mid,
+    /// Pinnacle BiS / Lv 95 endgame budget.
+    Late,
+}
+
+impl ProgressionStage {
+    #[must_use]
+    pub const fn level(self) -> u32 {
+        match self {
+            Self::Early => 28,
+            Self::Mid => 80,
+            Self::Late => 95,
+        }
+    }
+
+    #[must_use]
+    pub const fn max_passive_points(self) -> usize {
+        match self {
+            Self::Early => 30,
+            Self::Mid => 86,
+            Self::Late => 112,
+        }
+    }
+
+    #[must_use]
+    pub const fn max_weapon_set_points(self) -> usize {
+        match self {
+            Self::Early => 8,
+            Self::Mid => 20,
+            Self::Late => 24,
+        }
+    }
+
+    #[must_use]
+    pub const fn gem_level(self) -> u16 {
+        match self {
+            Self::Early => 8,
+            Self::Mid => 17,
+            Self::Late => 20,
+        }
+    }
+
+    #[must_use]
+    pub const fn max_support_count(self) -> usize {
+        match self {
+            Self::Early => 3,
+            Self::Mid => 4,
+            Self::Late => 5,
+        }
+    }
+
+    #[must_use]
+    pub const fn all() -> [Self; 3] {
+        [Self::Early, Self::Mid, Self::Late]
+    }
+}
+
+/// Stage-specific item budget and hard feasibility floors.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StageBudget {
+    pub stage: ProgressionStage,
+    pub max_affix_ilvl: u32,
+    pub max_uniques: usize,
+    pub min_ele_res: f64,
+    pub min_chaos_res: f64,
+    pub min_phys_max_hit: f64,
+    pub min_ele_max_hit: f64,
+    pub min_recovery_per_s: f64,
+    pub min_mana_sustain_s: f64,
+    pub catalyst_quality_cap: u16,
+    pub allow_anoint: bool,
+    pub allow_jewel_radius: bool,
+}
+
+impl StageBudget {
+    #[must_use]
+    pub fn for_stage(stage: ProgressionStage) -> Self {
+        match stage {
+            ProgressionStage::Early => Self {
+                stage,
+                max_affix_ilvl: 35,
+                max_uniques: 1,
+                min_ele_res: 45.0,
+                min_chaos_res: -10.0,
+                min_phys_max_hit: 700.0,
+                min_ele_max_hit: 900.0,
+                min_recovery_per_s: 20.0,
+                min_mana_sustain_s: 30.0,
+                catalyst_quality_cap: 0,
+                allow_anoint: false,
+                allow_jewel_radius: false,
+            },
+            ProgressionStage::Mid => Self {
+                stage,
+                max_affix_ilvl: 78,
+                max_uniques: 2,
+                min_ele_res: 75.0,
+                min_chaos_res: 20.0,
+                min_phys_max_hit: 3_000.0,
+                min_ele_max_hit: 6_500.0,
+                min_recovery_per_s: 120.0,
+                min_mana_sustain_s: 30.0,
+                catalyst_quality_cap: 20,
+                allow_anoint: true,
+                allow_jewel_radius: true,
+            },
+            ProgressionStage::Late => Self {
+                stage,
+                max_affix_ilvl: 100,
+                max_uniques: 4,
+                min_ele_res: 75.0,
+                min_chaos_res: 50.0,
+                min_phys_max_hit: 6_000.0,
+                min_ele_max_hit: 14_000.0,
+                min_recovery_per_s: 300.0,
+                min_mana_sustain_s: 30.0,
+                catalyst_quality_cap: 40,
+                allow_anoint: true,
+                allow_jewel_radius: true,
+            },
+        }
+    }
+}
+
+/// Primary offensive axis for MAP-Elites niche partitioning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum OffenseAxis {
+    HitCrit,
+    Poison,
+    Trap,
+}
+
+/// Primary defensive axis for MAP-Elites niche partitioning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum DefenseAxis {
+    EvasionEs,
+    LifeEvasion,
+    Ci,
+}
+
+/// MAP-Elites archive cell key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct NicheKey {
+    pub main_skill: String,
+    pub ascendancy_id: u32,
+    pub offense: OffenseAxis,
+    pub defense: DefenseAxis,
+}
+
+/// A discrete jewel socket radius modifier (`Time-Lost`, `Against the Darkness`, Timeless).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JewelRadiusMod {
+    pub socket_node_id: u32,
+    pub radius: f32,
+    pub label: String,
+    pub small_node_bonus_pct: f64,
+    pub notable_bonus_pct: f64,
+}
+
+/// A compact defensive suffix-pool accounting summary.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SuffixPoolTax {
+    pub ele_res_suffixes_needed: u8,
+    pub chaos_res_suffixes_needed: u8,
+    pub attribute_suffixes_needed: u8,
+    pub total_defensive_suffix_slots: u8,
+    pub remaining_offensive_suffix_slots: u8,
+    pub highway_str_assigned: u16,
+    pub highway_dex_assigned: u16,
+    pub highway_int_assigned: u16,
+}
+
+/// A candidate build genotype manipulated by Graph-SA, BCD, and MAP-Elites.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CandidateBuild {
+    pub id: String,
+    pub stage: ProgressionStage,
+    pub niche: NicheKey,
+    pub class_id: u32,
+    pub ascendancy_id: u32,
+    pub level: u32,
+    pub main_skill_id: String,
+    pub main_skill_name: String,
+    pub support_names: Vec<String>,
+    pub shared_nodes: Vec<u32>,
+    pub weapon_set1_nodes: Vec<u32>,
+    pub weapon_set2_nodes: Vec<u32>,
+    pub disconnected: DisconnectedAllocations,
+    pub highway_pool: HighwayAttributePool,
+    pub jewel_radii: Vec<JewelRadiusMod>,
+    pub unique_names: Vec<String>,
+    pub weapon_base: String,
+    pub suffix_tax: SuffixPoolTax,
+    pub earned_sources: EarnedSources,
+    #[serde(skip)]
+    pub calc_input: CalcBuildInput,
+}
+
+/// Objective evaluation bundle for a candidate build (smooth survivability + sim + clear).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalSummary {
+    pub calc: CalcOutput,
+    pub sim: SimReport,
+    pub clear: ClearProxyReport,
+    /// Continuous analytical survivability (no PoB2 integer-hit-step cliffs).
+    pub smooth_ehp: f64,
+    pub continuous_min_max_hit: f64,
+    pub recovery_per_sec: f64,
+    pub feasible: bool,
+    pub feasibility_violations: Vec<String>,
+    pub feasibility_penalty: f64,
+    pub scalar_score: f64,
+    /// `[effective_dps, smooth_ehp, clear_score]` for Pareto dominance checks.
+    pub pareto_objectives: [f64; 3],
+}
+
+/// Candidate paired with its evaluation metrics.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvaluatedCandidate {
+    pub candidate: CandidateBuild,
+    pub eval: EvalSummary,
+}
+
+/// Superadditive 2-piece unique/keystone synergy discovered by the pre-search screener.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SynergyPair {
+    pub piece_a: String,
+    pub piece_b: String,
+    pub score_a: f64,
+    pub score_b: f64,
+    pub score_combined: f64,
+    pub superadditivity_ratio: f64,
+}
+
+/// Single occupied MAP-Elites cell.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EliteCell {
+    pub niche: NicheKey,
+    pub winner: EvaluatedCandidate,
+}
+
+/// Coupled Early -> Mid -> Late progression roadmap with transition costs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProgressionPlan {
+    pub early: EvaluatedCandidate,
+    pub mid: EvaluatedCandidate,
+    pub late: EvaluatedCandidate,
+    pub respec_early_to_mid: usize,
+    pub respec_mid_to_late: usize,
+    pub support_overlap_early_to_mid: f64,
+    pub support_overlap_mid_to_late: f64,
+    pub coupled_score: f64,
+}
+
+/// Configuration for the multi-stage optimizer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OptimizerConfig {
+    pub seed: u64,
+    pub bcd_cycles: usize,
+    pub sa_iterations_per_cycle: usize,
+    pub max_terminals: usize,
+    pub top_support_candidates: usize,
+    pub respec_gold_penalty_per_node: f64,
+    pub support_discontinuity_penalty: f64,
+    pub shadow_overlay: ShadowOverlayConfig,
+    pub threads: usize,
+}
+
+impl Default for OptimizerConfig {
+    fn default() -> Self {
+        Self {
+            seed: 42,
+            bcd_cycles: 3,
+            sa_iterations_per_cycle: 180,
+            max_terminals: 80,
+            top_support_candidates: 24,
+            respec_gold_penalty_per_node: 0.004,
+            support_discontinuity_penalty: 0.03,
+            shadow_overlay: ShadowOverlayConfig::default(),
+            threads: 4,
+        }
+    }
+}
+
+/// Complete output emitted by `pob-opt` and `pob-cli optimize`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OptimizationResult {
+    pub seed: u64,
+    pub elapsed_ms: u64,
+    pub evaluations_performed: u64,
+    pub pareto_frontier: Vec<EvaluatedCandidate>,
+    pub map_elites: Vec<EliteCell>,
+    pub synergy_pairs: Vec<SynergyPair>,
+    pub progression_plan: ProgressionPlan,
+}

@@ -127,6 +127,7 @@ impl AttributeChoice {
 /// of baking a fixed attribute into the tree.
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+    serde::Serialize, serde::Deserialize,
 )]
 pub struct HighwayAttributePool {
     /// Node ids that may receive an attribute assignment.
@@ -202,6 +203,7 @@ impl HighwayAttributePool {
 /// Passive nodes that are legal without a path back to the class start.
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+    serde::Serialize, serde::Deserialize,
 )]
 pub struct DisconnectedAllocations {
     /// Anointed nodes.

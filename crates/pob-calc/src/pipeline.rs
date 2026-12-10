@@ -148,7 +148,7 @@ pub struct CalcSnapshot {
 ///
 /// Field names match `pob_oracle::OracleOutput`; `legality` and `keystones`
 /// carry the Phase 2A build-validation data.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct CalcOutput {
     /// Maximum life.
     pub life: f64,

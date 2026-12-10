@@ -71,8 +71,30 @@ enum CommandKind {
         #[arg(long, default_value = "vendor/PathOfBuilding-PoE2")]
         pob_dir: PathBuf,
     },
-    /// Run the optimizer (Phase 3).
-    Optimize,
+    /// Run the optimizer (Phase 4).
+    Optimize {
+        /// Compiled IR archive.
+        #[arg(long, default_value = "data/ir.rkyv")]
+        ir: PathBuf,
+        /// Deterministic master seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Number of worker threads (clamped to 1..=6).
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+        /// Number of Block Coordinate Descent cycles per stage/niche.
+        #[arg(long, default_value_t = 3)]
+        bcd_cycles: usize,
+        /// Simulated Annealing iterations per BCD cycle.
+        #[arg(long, default_value_t = 180)]
+        sa_iters: usize,
+        /// Enable the modular Day-0 1.0.0 Shadow mechanics overlay.
+        #[arg(long)]
+        shadow_overlay: bool,
+        /// Optional output JSON file path (prints to stdout when omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Audit a build for common problems.
     Audit,
     /// Export a build back to Path of Building.
@@ -107,10 +129,79 @@ fn main() -> Result<()> {
             ir,
             pob_dir,
         } => verify(count, seed, workers, max_drift, &ir, &pob_dir),
-        CommandKind::Optimize => stub("optimize", "Phase 3 optimization"),
+        CommandKind::Optimize {
+            ir,
+            seed,
+            threads,
+            bcd_cycles,
+            sa_iters,
+            shadow_overlay,
+            out,
+        } => optimize(
+            &ir,
+            seed,
+            threads,
+            bcd_cycles,
+            sa_iters,
+            shadow_overlay,
+            out.as_deref(),
+        ),
         CommandKind::Audit => stub("audit", "build auditing"),
         CommandKind::ExportPob => stub("export-pob", "PoB2 export"),
     }
+}
+
+fn optimize(
+    ir_path: &Path,
+    seed: u64,
+    threads: usize,
+    bcd_cycles: usize,
+    sa_iters: usize,
+    shadow_overlay_enabled: bool,
+    out_path: Option<&Path>,
+) -> Result<()> {
+    let ir = pob_ir::deserialize_ir(ir_path)
+        .with_context(|| format!("failed to load IR from {}", ir_path.display()))?;
+    let shadow_overlay = pob_sim::ShadowOverlayConfig {
+        enabled: shadow_overlay_enabled,
+        ..Default::default()
+    };
+    let config = pob_opt::OptimizerConfig {
+        seed,
+        bcd_cycles: bcd_cycles.max(1),
+        sa_iterations_per_cycle: sa_iters.max(1),
+        threads: threads.clamp(1, 6),
+        shadow_overlay,
+        ..pob_opt::OptimizerConfig::default()
+    };
+    let result = pob_opt::optimize_shadow_builds(&ir, &config);
+    let rendered = serde_json::to_string_pretty(&result)?;
+    if let Some(path) = out_path {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, &rendered)
+            .with_context(|| format!("failed to write optimization output to {}", path.display()))?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "out": path,
+                "seed": result.seed,
+                "elapsed_ms": result.elapsed_ms,
+                "evaluations_performed": result.evaluations_performed,
+                "pareto_frontier_len": result.pareto_frontier.len(),
+                "map_elites_len": result.map_elites.len(),
+                "synergy_pairs_len": result.synergy_pairs.len(),
+                "coupled_score": result.progression_plan.coupled_score,
+            }))?
+        );
+    } else {
+        println!("{rendered}");
+    }
+    Ok(())
 }
 
 fn verify(

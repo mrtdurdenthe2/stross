@@ -5,7 +5,7 @@ use pob_ir::{CompiledMod, GameIr, ModFlags, ModType};
 use crate::mod_db::lua_round;
 
 /// Item slots tracked by the calculator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
 pub enum ItemSlot {
     /// Main hand weapon.
     #[default]
