@@ -2,7 +2,7 @@
 
 use pob_ir::{CompiledMod, GameIr, ModFlags, ModType};
 
-use crate::mod_db::{lua_round, lua_round_dec};
+use crate::mod_db::lua_round;
 
 /// Item slots tracked by the calculator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -69,9 +69,9 @@ pub struct WeaponBaseStats {
     /// Maximum physical damage.
     pub phys_max: f32,
     /// Base critical strike chance.
-    pub crit: f32,
+    pub crit: f64,
     /// Base attacks per second.
-    pub aps: f32,
+    pub aps: f64,
     /// Weapon range.
     pub range: f32,
 }
@@ -138,6 +138,12 @@ pub struct ParsedItem {
     pub base_weapon: Option<WeaponBaseStats>,
     /// Optional armour base override.
     pub base_armour: Option<ArmourBaseStats>,
+    /// Whether base implicit modifiers should be resolved automatically.
+    ///
+    /// PoB2 only applies base implicits that are present as explicit implicit
+    /// lines in the item text. The fuzzer emits raw items without implicit
+    /// lines, so it sets this to `true` to mirror PoB2 exactly.
+    pub skip_base_implicits: bool,
 }
 
 impl ParsedItem {
@@ -279,9 +285,9 @@ pub struct ResolvedWeapon {
     /// Maximum damage per type.
     pub max: [f32; 5],
     /// Critical strike chance.
-    pub crit: f32,
+    pub crit: f64,
     /// Attacks per second.
-    pub aps: f32,
+    pub aps: f64,
     /// Weapon range.
     pub range: f32,
     /// Weapon flags.
@@ -397,10 +403,14 @@ fn find_unique<'a>(ir: &'a GameIr, name: &str) -> Option<&'a pob_ir::schema::Uni
         .find(|unique| unique.name.eq_ignore_ascii_case(name))
 }
 
-fn find_rune<'a>(ir: &'a GameIr, name: &str) -> Option<&'a pob_ir::schema::RuneIr> {
-    ir.runes
-        .iter()
-        .find(|rune| rune.name.eq_ignore_ascii_case(name))
+fn find_rune<'a>(
+    ir: &'a GameIr,
+    name: &str,
+    slot_type: &str,
+) -> Option<&'a pob_ir::schema::RuneIr> {
+    ir.runes.iter().find(|rune| {
+        rune.name.eq_ignore_ascii_case(name) && rune.slot_type.eq_ignore_ascii_case(slot_type)
+    })
 }
 
 fn mods_in(ir: &GameIr, offset: u32, len: u16) -> &[CompiledMod] {
@@ -541,15 +551,48 @@ fn base_name_for<'a>(ir: &'a GameIr, item: &'a ParsedItem) -> String {
 }
 
 fn collect_rune_mods<'a>(ir: &'a GameIr, item: &'a ParsedItem, out: &mut Vec<(CompiledMod, bool)>) {
+    let is_weapon = item_base_is_weapon(ir, item);
+    let is_armour = item_base_is_armour(ir, item);
+    let item_type = item_type_for(ir, item).to_ascii_lowercase();
+    let sub_type = find_base(ir, &base_name_for(ir, item))
+        .map(|base| base.sub_type.to_ascii_lowercase())
+        .unwrap_or_default();
+    let base_slot = if is_weapon {
+        Some("weapon".to_string())
+    } else if is_armour {
+        Some("armour".to_string())
+    } else if matches!(item_type.as_str(), "wand" | "staff" | "sceptre") {
+        Some("caster".to_string())
+    } else {
+        None
+    };
+    let specific_slot = if sub_type == "warstaff" {
+        "quarterstaff".to_string()
+    } else if item_type == "shield" && sub_type == "evasion" {
+        "buckler".to_string()
+    } else {
+        item_type.clone()
+    };
+    let mut slots: Vec<String> = Vec::new();
+    if let Some(base_slot) = base_slot {
+        slots.push(base_slot);
+    }
+    if !slots.iter().any(|slot| slot == &specific_slot) {
+        slots.push(specific_slot);
+    }
     for socket in &item.runes {
-        if let Some(rune) = find_rune(ir, &socket.rune_name) {
-            for compiled in mods_in(ir, rune.mod_offset, rune.mod_len) {
-                let local = if item_base_is_weapon(ir, item) {
-                    is_local_weapon_stat(stat_name(ir, compiled))
-                } else {
-                    is_local_armour_stat(stat_name(ir, compiled))
-                };
-                out.push((*compiled, local));
+        for slot_type in &slots {
+            if let Some(rune) = find_rune(ir, &socket.rune_name, slot_type) {
+                for compiled in mods_in(ir, rune.mod_offset, rune.mod_len) {
+                    let name = stat_name(ir, compiled);
+                    let local = if is_weapon {
+                        is_local_weapon_stat(name)
+                            && !(name == "Speed" && compiled.flags & ModFlags::Attack.bits() == 0)
+                    } else {
+                        is_local_armour_stat(name)
+                    };
+                    out.push((*compiled, local));
+                }
             }
         }
     }
@@ -622,7 +665,9 @@ pub fn resolve_weapon(ir: &GameIr, item: Option<&ParsedItem>, _off_hand: bool) -
     });
 
     let mut local_mods: Vec<CompiledMod> = item.local_mods.clone();
-    if let Some(base) = base {
+    if !item.skip_base_implicits
+        && let Some(base) = base
+    {
         for compiled in mods_in(ir, base.implicit_mod_offset, base.implicit_mod_len) {
             if is_local_weapon_stat(stat_name(ir, compiled)) {
                 local_mods.push(*compiled);
@@ -661,25 +706,37 @@ pub fn resolve_weapon(ir: &GameIr, item: Option<&ParsedItem>, _off_hand: bool) -
         let prefix = damage_type.stat_prefix();
         let min_stat = format!("{prefix}Min");
         let max_stat = format!("{prefix}Max");
+        let base_min = match damage_type {
+            DamageType::Physical => base_weapon.phys_min,
+            DamageType::Lightning => base.map_or(0.0, |base| base.lightning_min),
+            DamageType::Cold => base.map_or(0.0, |base| base.cold_min),
+            DamageType::Fire => base.map_or(0.0, |base| base.fire_min),
+            DamageType::Chaos => base.map_or(0.0, |base| base.chaos_min),
+        };
+        let base_max = match damage_type {
+            DamageType::Physical => base_weapon.phys_max,
+            DamageType::Lightning => base.map_or(0.0, |base| base.lightning_max),
+            DamageType::Cold => base.map_or(0.0, |base| base.cold_max),
+            DamageType::Fire => base.map_or(0.0, |base| base.fire_max),
+            DamageType::Chaos => base.map_or(0.0, |base| base.chaos_max),
+        };
         let mut stat_min =
-            if damage_type == DamageType::Physical {
-                base_weapon.phys_min
-            } else {
-                0.0
-            } + local_sum(ir, &local_mods, &min_stat, ModType::Base, ModFlags::empty());
+            base_min + local_sum(ir, &local_mods, &min_stat, ModType::Base, ModFlags::empty());
         let mut stat_max =
-            if damage_type == DamageType::Physical {
-                base_weapon.phys_max
-            } else {
-                0.0
-            } + local_sum(ir, &local_mods, &max_stat, ModType::Base, ModFlags::empty());
+            base_max + local_sum(ir, &local_mods, &max_stat, ModType::Base, ModFlags::empty());
 
         match damage_type {
             DamageType::Physical => {
-                stat_min =
-                    lua_round(stat_min * (1.0 + phys_inc / 100.0) * (1.0 + quality_scalar / 100.0));
-                stat_max =
-                    lua_round(stat_max * (1.0 + phys_inc / 100.0) * (1.0 + quality_scalar / 100.0));
+                stat_min = round_f64(
+                    f64::from(stat_min)
+                        * (1.0 + f64::from(phys_inc) / 100.0)
+                        * (1.0 + f64::from(quality_scalar) / 100.0),
+                ) as f32;
+                stat_max = round_f64(
+                    f64::from(stat_max)
+                        * (1.0 + f64::from(phys_inc) / 100.0)
+                        * (1.0 + f64::from(quality_scalar) / 100.0),
+                ) as f32;
             }
             DamageType::Chaos => {}
             _ => {
@@ -696,8 +753,10 @@ pub fn resolve_weapon(ir: &GameIr, item: Option<&ParsedItem>, _off_hand: bool) -
                     ModType::Inc,
                     ModFlags::empty(),
                 );
-                stat_min = lua_round(stat_min * (1.0 + local_inc / 100.0));
-                stat_max = lua_round(stat_max * (1.0 + local_inc / 100.0));
+                stat_min =
+                    round_f64(f64::from(stat_min) * (1.0 + f64::from(local_inc) / 100.0)) as f32;
+                stat_max =
+                    round_f64(f64::from(stat_max) * (1.0 + f64::from(local_inc) / 100.0)) as f32;
             }
         }
         if stat_min > 0.0 && stat_max > 0.0 {
@@ -713,24 +772,25 @@ pub fn resolve_weapon(ir: &GameIr, item: Option<&ParsedItem>, _off_hand: bool) -
         ModType::Inc,
         ModFlags::empty(),
     );
-    let crit = lua_round_dec(
+    let crit = round_dec_f64(
         (base_weapon.crit
-            + local_sum(
+            + f64::from(local_sum(
                 ir,
                 &local_mods,
                 "CritChance",
                 ModType::Base,
                 ModFlags::empty(),
-            ))
+            )))
             * (1.0
-                + (local_sum(
-                    ir,
-                    &local_mods,
-                    "CritChance",
-                    ModType::Inc,
-                    ModFlags::empty(),
-                ) + (quality / 4.0).floor() * alt_crit)
-                    / 100.0),
+                + f64::from(
+                    local_sum(
+                        ir,
+                        &local_mods,
+                        "CritChance",
+                        ModType::Inc,
+                        ModFlags::empty(),
+                    ) + (quality / 4.0).floor() * alt_crit,
+                ) / 100.0),
         2,
     );
 
@@ -743,7 +803,10 @@ pub fn resolve_weapon(ir: &GameIr, item: Option<&ParsedItem>, _off_hand: bool) -
     );
     let attack_speed_inc = local_sum(ir, &local_mods, "Speed", ModType::Inc, ModFlags::Attack)
         + (quality / 8.0).floor() * alt_speed;
-    let aps = lua_round_dec(base_weapon.aps * (1.0 + attack_speed_inc / 100.0), 2);
+    let aps = round_dec_f64(
+        base_weapon.aps * (1.0 + f64::from(attack_speed_inc) / 100.0),
+        2,
+    );
 
     let range = base_weapon.range
         + local_sum(
@@ -810,6 +873,15 @@ pub fn resolve_weapon_set(
 
 /// Resolve an armour item into its local defence values.
 #[must_use]
+fn round_f64(value: f64) -> f64 {
+    (value + 0.5).floor()
+}
+
+fn round_dec_f64(value: f64, decimals: i32) -> f64 {
+    let power = 10.0_f64.powi(decimals);
+    (value * power + 0.5).floor() / power
+}
+
 pub fn resolve_armour(ir: &GameIr, item: Option<&ParsedItem>) -> GearDefences {
     let Some(item) = item else {
         return GearDefences::default();
@@ -830,7 +902,9 @@ pub fn resolve_armour(ir: &GameIr, item: Option<&ParsedItem>) -> GearDefences {
     });
 
     let mut local_mods: Vec<CompiledMod> = item.local_mods.clone();
-    if let Some(base) = base {
+    if !item.skip_base_implicits
+        && let Some(base) = base
+    {
         for compiled in mods_in(ir, base.implicit_mod_offset, base.implicit_mod_len) {
             if is_local_armour_stat(stat_name(ir, compiled)) {
                 local_mods.push(*compiled);
@@ -923,39 +997,43 @@ pub fn resolve_armour(ir: &GameIr, item: Option<&ParsedItem>) -> GearDefences {
     );
     let defences_inc = local_sum(ir, &local_mods, "Defences", ModType::Inc, ModFlags::empty());
 
-    let quality_mult = 1.0 + quality_scalar / 100.0;
-    let armour = lua_round(
-        (armour_base + armour_evasion_base + armour_energy_shield_base)
+    let quality_mult = 1.0 + f64::from(quality_scalar) / 100.0;
+    let armour = round_f64(
+        f64::from(armour_base + armour_evasion_base + armour_energy_shield_base)
             * (1.0
-                + (armour_inc + armour_evasion_inc + armour_energy_shield_inc + defences_inc)
-                    / 100.0)
+                + f64::from(
+                    armour_inc + armour_evasion_inc + armour_energy_shield_inc + defences_inc,
+                ) / 100.0)
             * quality_mult,
-    );
-    let evasion = lua_round(
-        (evasion_base + armour_evasion_base + evasion_energy_shield_base)
+    ) as f32;
+    let evasion = round_f64(
+        f64::from(evasion_base + armour_evasion_base + evasion_energy_shield_base)
             * (1.0
-                + (evasion_inc + armour_evasion_inc + evasion_energy_shield_inc + defences_inc)
-                    / 100.0)
+                + f64::from(
+                    evasion_inc + armour_evasion_inc + evasion_energy_shield_inc + defences_inc,
+                ) / 100.0)
             * quality_mult,
-    );
-    let energy_shield = lua_round(
-        (energy_shield_base + evasion_energy_shield_base + armour_energy_shield_base)
+    ) as f32;
+    let energy_shield = round_f64(
+        f64::from(energy_shield_base + evasion_energy_shield_base + armour_energy_shield_base)
             * (1.0
-                + (energy_shield_inc
-                    + armour_energy_shield_inc
-                    + evasion_energy_shield_inc
-                    + defences_inc)
-                    / 100.0)
+                + f64::from(
+                    energy_shield_inc
+                        + armour_energy_shield_inc
+                        + evasion_energy_shield_inc
+                        + defences_inc,
+                ) / 100.0)
             * quality_mult,
-    );
-    let ward = lua_round(
-        (ward_base)
+    ) as f32;
+    let ward = round_f64(
+        f64::from(ward_base)
             * (1.0
-                + (local_sum(ir, &local_mods, "Ward", ModType::Inc, ModFlags::empty())
-                    + defences_inc)
-                    / 100.0)
+                + f64::from(
+                    local_sum(ir, &local_mods, "Ward", ModType::Inc, ModFlags::empty())
+                        + defences_inc,
+                ) / 100.0)
             * quality_mult,
-    );
+    ) as f32;
 
     let block_chance = if base_armour.block_chance > 0.0 {
         ((base_armour.block_chance
@@ -994,9 +1072,22 @@ pub fn resolve_armour(ir: &GameIr, item: Option<&ParsedItem>) -> GearDefences {
     }
 }
 
-/// Resolve all equipment, including global modifier collection.
+/// Resolve all equipment for the primary (first) weapon set.
 #[must_use]
 pub fn resolve_equipment(ir: &GameIr, equipment: &EquipmentSet) -> EquipmentResolution {
+    resolve_equipment_for_set(ir, equipment, 1)
+}
+
+/// Resolve all equipment for a specific active weapon set.
+///
+/// Only the active set's weapons, shields and their global modifiers apply;
+/// the inactive set is still resolved so the calculator can switch sets.
+#[must_use]
+pub fn resolve_equipment_for_set(
+    ir: &GameIr,
+    equipment: &EquipmentSet,
+    active_set: u8,
+) -> EquipmentResolution {
     let set1 = resolve_weapon_set(ir, equipment.weapon1.as_ref(), equipment.weapon2.as_ref());
     let set2 = resolve_weapon_set(
         ir,
@@ -1008,6 +1099,12 @@ pub fn resolve_equipment(ir: &GameIr, equipment: &EquipmentSet) -> EquipmentReso
     let mut global_mods = Vec::new();
 
     for (slot, item) in equipment.iter() {
+        let inactive_weapon_set = (active_set == 2
+            && matches!(slot, ItemSlot::Weapon1 | ItemSlot::Weapon2))
+            || (active_set != 2 && matches!(slot, ItemSlot::Weapon1Swap | ItemSlot::Weapon2Swap));
+        if inactive_weapon_set {
+            continue;
+        }
         let mut local_weapon = item_base_is_weapon(ir, item);
         let mut local_armour = item_base_is_armour(ir, item);
         if !slot.is_weapon_set() {
@@ -1038,7 +1135,9 @@ pub fn resolve_equipment(ir: &GameIr, equipment: &EquipmentSet) -> EquipmentReso
         let base = find_base(ir, &item.base_name).or_else(|| {
             find_unique(ir, &item.unique_name).and_then(|unique| find_base(ir, &unique.base_name))
         });
-        if let Some(base) = base {
+        if !item.skip_base_implicits
+            && let Some(base) = base
+        {
             for compiled in mods_in(ir, base.implicit_mod_offset, base.implicit_mod_len) {
                 let name = stat_name(ir, compiled);
                 let local = (local_weapon && is_local_weapon_stat(name))

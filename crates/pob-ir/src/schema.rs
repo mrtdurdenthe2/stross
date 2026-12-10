@@ -86,6 +86,12 @@ pub struct StatSetIr {
     pub mana_cost: f32,
     /// Base spirit cost.
     pub spirit_cost: f32,
+    /// Whether the skill always hits (`global_always_hit`).
+    pub cannot_be_evaded: bool,
+    /// Whether the skill can cull enemies (`kill_enemy_on_hit_if_under_10%_life`).
+    pub can_cull: bool,
+    /// Whether the skill displays average damage instead of DPS.
+    pub show_average: bool,
     /// Start index in `GameIr::mods`.
     pub mod_offset: u32,
     /// Number of mods in `GameIr::mods`.
@@ -102,11 +108,13 @@ pub struct SkillLevelIr {
     /// Required character level.
     pub req_level: u16,
     /// Damage multiplier.
-    pub damage_multiplier: f32,
+    pub damage_multiplier: f64,
     /// Mana cost at this level.
     pub mana_cost: f32,
     /// Critical strike chance at this level.
     pub crit_chance: f32,
+    /// Support mana-cost multiplier at this level (100 = no change).
+    pub mana_multiplier: f32,
     /// Minimum physical damage.
     pub flat_phys_min: f32,
     /// Maximum physical damage.
@@ -154,10 +162,26 @@ pub struct BaseItemIr {
     pub phys_min: f32,
     /// Maximum physical damage.
     pub phys_max: f32,
+    /// Minimum lightning damage.
+    pub lightning_min: f32,
+    /// Maximum lightning damage.
+    pub lightning_max: f32,
+    /// Minimum cold damage.
+    pub cold_min: f32,
+    /// Maximum cold damage.
+    pub cold_max: f32,
+    /// Minimum fire damage.
+    pub fire_min: f32,
+    /// Maximum fire damage.
+    pub fire_max: f32,
+    /// Minimum chaos damage.
+    pub chaos_min: f32,
+    /// Maximum chaos damage.
+    pub chaos_max: f32,
     /// Base critical strike chance.
-    pub crit_base: f32,
+    pub crit_base: f64,
     /// Base attacks per second.
-    pub aps_base: f32,
+    pub aps_base: f64,
     /// Weapon range.
     pub range: f32,
     /// Base armour.
@@ -438,6 +462,10 @@ fn sanitize_float(value: f32) -> f32 {
     if value.is_finite() { value } else { 0.0 }
 }
 
+fn sanitize_float64(value: f64) -> f64 {
+    if value.is_finite() { value } else { 0.0 }
+}
+
 fn compile_mods(
     raw_mods: &[RawMod],
     stat_lookup: &FxHashMap<String, u16>,
@@ -642,9 +670,10 @@ fn compile_skills(
                             SkillLevelIr {
                                 level: level.level,
                                 req_level: level.req_level,
-                                damage_multiplier: sanitize_float(level.damage_multiplier),
+                                damage_multiplier: sanitize_float64(level.damage_multiplier),
                                 mana_cost: sanitize_float(level.mana_cost),
                                 crit_chance: sanitize_float(level.crit_chance),
+                                mana_multiplier: sanitize_float(level.mana_multiplier),
                                 flat_phys_min: sanitize_float(level.flat_phys_min),
                                 flat_phys_max: sanitize_float(level.flat_phys_max),
                                 flat_chaos_min: sanitize_float(level.flat_chaos_min),
@@ -670,6 +699,9 @@ fn compile_skills(
                         cooldown: sanitize_float(stat_set.cooldown),
                         mana_cost: sanitize_float(stat_set.mana_cost),
                         spirit_cost: sanitize_float(stat_set.spirit_cost),
+                        cannot_be_evaded: stat_set.cannot_be_evaded,
+                        can_cull: stat_set.can_cull,
+                        show_average: stat_set.show_average,
                         mod_offset: set_mod_offset,
                         mod_len: set_mod_len,
                         levels,
@@ -716,8 +748,16 @@ fn compile_bases(
                 req_int: base.req_int,
                 phys_min: sanitize_float(base.phys_min),
                 phys_max: sanitize_float(base.phys_max),
-                crit_base: sanitize_float(base.crit_base),
-                aps_base: sanitize_float(base.aps_base),
+                lightning_min: sanitize_float(base.lightning_min),
+                lightning_max: sanitize_float(base.lightning_max),
+                cold_min: sanitize_float(base.cold_min),
+                cold_max: sanitize_float(base.cold_max),
+                fire_min: sanitize_float(base.fire_min),
+                fire_max: sanitize_float(base.fire_max),
+                chaos_min: sanitize_float(base.chaos_min),
+                chaos_max: sanitize_float(base.chaos_max),
+                crit_base: sanitize_float64(base.crit_base),
+                aps_base: sanitize_float64(base.aps_base),
                 range: sanitize_float(base.range),
                 armour: sanitize_float(base.armour),
                 evasion: sanitize_float(base.evasion),
@@ -979,6 +1019,12 @@ pub struct RawStatSet {
     pub mana_cost: f32,
     /// Spirit cost.
     pub spirit_cost: f32,
+    /// Whether the skill always hits.
+    pub cannot_be_evaded: bool,
+    /// Whether the skill can cull enemies.
+    pub can_cull: bool,
+    /// Whether the skill displays average damage.
+    pub show_average: bool,
     /// Per-level rows.
     pub levels: Vec<RawSkillLevel>,
     /// Stat set mods.
@@ -994,11 +1040,13 @@ pub struct RawSkillLevel {
     /// Required character level.
     pub req_level: u16,
     /// Damage multiplier.
-    pub damage_multiplier: f32,
+    pub damage_multiplier: f64,
     /// Mana cost.
     pub mana_cost: f32,
     /// Critical strike chance.
     pub crit_chance: f32,
+    /// Support mana-cost multiplier at this level (100 = no change).
+    pub mana_multiplier: f32,
     /// Minimum physical damage.
     pub flat_phys_min: f32,
     /// Maximum physical damage.
@@ -1045,10 +1093,26 @@ pub struct RawBase {
     pub phys_min: f32,
     /// Maximum physical damage.
     pub phys_max: f32,
+    /// Minimum lightning damage.
+    pub lightning_min: f32,
+    /// Maximum lightning damage.
+    pub lightning_max: f32,
+    /// Minimum cold damage.
+    pub cold_min: f32,
+    /// Maximum cold damage.
+    pub cold_max: f32,
+    /// Minimum fire damage.
+    pub fire_min: f32,
+    /// Maximum fire damage.
+    pub fire_max: f32,
+    /// Minimum chaos damage.
+    pub chaos_min: f32,
+    /// Maximum chaos damage.
+    pub chaos_max: f32,
     /// Base critical strike chance.
-    pub crit_base: f32,
+    pub crit_base: f64,
     /// Base attacks per second.
-    pub aps_base: f32,
+    pub aps_base: f64,
     /// Weapon range.
     pub range: f32,
     /// Base armour.

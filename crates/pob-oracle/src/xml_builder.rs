@@ -30,6 +30,9 @@ pub struct BuildSpec {
     pub target_version: String,
     #[serde(default = "default_main_socket_group")]
     pub main_socket_group: u32,
+    /// Whether the item set uses the second (swap) weapon set.
+    #[serde(default)]
+    pub use_second_weapon_set: bool,
     #[serde(default)]
     pub passive_nodes: Vec<u64>,
     #[serde(default)]
@@ -258,7 +261,11 @@ pub fn generate_pob2_xml(spec: &BuildSpec) -> String {
         }
         xml.push_str("</Item>\n");
     }
-    xml.push_str("    <ItemSet id=\"1\" title=\"Default\">\n");
+    xml.push_str("    <ItemSet id=\"1\" title=\"Default\"");
+    if spec.use_second_weapon_set {
+        xml.push_str(" useSecondWeaponSet=\"true\"");
+    }
+    xml.push_str(">\n");
     for item in &spec.items {
         if let Some(slot) = &item.slot {
             let _ = writeln!(
@@ -339,6 +346,7 @@ pub fn parse_pob2_xml(xml: &str) -> Result<BuildSpec> {
         tree_version: default_tree_version(),
         target_version: default_target_version(),
         main_socket_group: default_main_socket_group(),
+        use_second_weapon_set: false,
         passive_nodes: Vec::new(),
         items: Vec::new(),
         skill_groups: Vec::new(),
@@ -421,6 +429,11 @@ pub fn parse_pob2_xml(xml: &str) -> Result<BuildSpec> {
                         (attr_value(&element, b"name"), attr_u32(&element, b"itemId"))
                     {
                         slot_assignments.insert(item_id, name);
+                    }
+                }
+                b"ItemSet" => {
+                    if let Some(use_second) = attr_bool(&element, b"useSecondWeaponSet") {
+                        spec.use_second_weapon_set = use_second;
                     }
                 }
                 b"Input" => {
@@ -601,6 +614,7 @@ fn base_spec(
         tree_version: default_tree_version(),
         target_version: default_target_version(),
         main_socket_group: 1,
+        use_second_weapon_set: false,
         passive_nodes,
         items,
         skill_groups,
@@ -1767,6 +1781,7 @@ mod tests {
             tree_version: "0_5".to_string(),
             target_version: "0_1".to_string(),
             main_socket_group: 1,
+            use_second_weapon_set: false,
             passive_nodes: Vec::new(),
             items: Vec::new(),
             skill_groups: Vec::new(),

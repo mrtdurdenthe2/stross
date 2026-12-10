@@ -319,7 +319,8 @@ end
 
 -- override / has_override are used by skill statMap resolution where PoB stores
 -- `value = nil` and expects the stat's value to be supplied from the level table.
-local function encode_raw_mod(mod, source_kind, source_id, line, override, has_override)
+local function encode_raw_mod(mod, source_kind, source_id, line, override, has_override, div)
+	div = div or 1
 	local mod_type = mod.type or "BASE"
 	if not ALLOWED_MOD_TYPES[mod_type] then
 		add_unparsed(source_kind, source_id, line, "unsupported_mod_type:" .. tostring(mod_type))
@@ -331,6 +332,9 @@ local function encode_raw_mod(mod, source_kind, source_id, line, override, has_o
 		value = norm(override)
 	else
 		value = raw_mod_value(mod)
+	end
+	if div ~= 1 then
+		value = value / div
 	end
 
 	local tags = {}
@@ -476,7 +480,7 @@ local function constant_stat_map(container)
 	return map
 end
 
-local function add_mod_entry(mods, entry, stat_name, values, constants, source_kind, source_id)
+local function add_mod_entry(mods, entry, stat_name, values, constants, source_kind, source_id, div)
 	if type(entry) ~= "table" then
 		return
 	end
@@ -492,10 +496,10 @@ local function add_mod_entry(mods, entry, stat_name, values, constants, source_k
 				has_override = true
 			end
 		end
-		mods[#mods + 1] = encode_raw_mod(entry, source_kind, source_id, stat_name, override, has_override)
+		mods[#mods + 1] = encode_raw_mod(entry, source_kind, source_id, stat_name, override, has_override, div)
 	else
 		for _, nested in ipairs(entry) do
-			add_mod_entry(mods, nested, stat_name, values, constants, source_kind, source_id)
+			add_mod_entry(mods, nested, stat_name, values, constants, source_kind, source_id, div)
 		end
 	end
 end
@@ -526,7 +530,7 @@ local function collect_container_mods(container, source_kind, source_id)
 		local map = container.statMap and container.statMap[stat_name]
 		if map then
 			for _, entry in ipairs(map) do
-				add_mod_entry(mods, entry, stat_name, values, constants, source_kind, source_id)
+				add_mod_entry(mods, entry, stat_name, values, constants, source_kind, source_id, map.div)
 			end
 		elseif constants[stat_name] ~= nil then
 			mods[#mods + 1] = encode_literal_mod(stat_name, "BASE", constants[stat_name], source_kind, source_id, stat_name)
@@ -883,6 +887,39 @@ for si, skill_id in ipairs(skill_ids) do
 		local first_cost = first_level.cost or {}
 		local ss_stats = stat_set.stats or {}
 
+		local function has_skill_data_flag(set, stat_name, key)
+			local entries = set.statMap and set.statMap[stat_name]
+			if type(entries) ~= "table" then
+				return false
+			end
+			for _, entry in ipairs(entries) do
+				if type(entry) == "table"
+					and entry.name == "SkillData"
+					and type(entry.value) == "table"
+					and entry.value.key == key
+					and entry.value.value == true then
+					return true
+				end
+			end
+			return false
+		end
+
+		local function has_stat(set, name)
+			for _, entry in ipairs(set.stats or {}) do
+				if entry == name then
+					return true
+				end
+			end
+			if type(set.constantStats) == "table" then
+				for _, pair in ipairs(set.constantStats) do
+					if type(pair) == "table" and pair[1] == name then
+						return true
+					end
+				end
+			end
+			return false
+		end
+
 		local flat_indices = {
 			phys_min = find_damage_stat(ss_stats, "minimum", "physical"),
 			phys_max = find_damage_stat(ss_stats, "maximum", "physical"),
@@ -910,6 +947,7 @@ for si, skill_id in ipairs(skill_ids) do
 				.. ',"damage_multiplier":' .. jnum(level.baseMultiplier or 0)
 				.. ',"mana_cost":' .. jnum(cost.Mana or 0)
 				.. ',"crit_chance":' .. jnum(level.critChance or 0)
+				.. ',"mana_multiplier":' .. jnum(level.manaMultiplier or 0)
 				.. ',"flat_phys_min":' .. jnum(read_level_stat(stat_level, flat_indices.phys_min))
 				.. ',"flat_phys_max":' .. jnum(read_level_stat(stat_level, flat_indices.phys_max))
 				.. ',"flat_chaos_min":' .. jnum(read_level_stat(stat_level, flat_indices.chaos_min))
@@ -929,11 +967,14 @@ for si, skill_id in ipairs(skill_ids) do
 			.. ',"base_effectiveness":' .. jnum(stat_set.baseEffectiveness or 0)
 			.. ',"crit_chance":' .. jnum(first_level.critChance or 0)
 			.. ',"cast_time":' .. jnum(skill.castTime or 0)
-			.. ',"attack_speed_multiplier":' .. jnum(first_level.attackSpeedMultiplier or 1)
+			.. ',"attack_speed_multiplier":' .. jnum(first_level.attackSpeedMultiplier or 0)
 			.. ',"damage_effectiveness":' .. jnum(first_level.damageEffectiveness or 0)
 			.. ',"cooldown":' .. jnum(first_level.cooldown or 0)
 			.. ',"mana_cost":' .. jnum(first_cost.Mana or 0)
 			.. ',"spirit_cost":' .. jnum(first_level.spiritReservationFlat or 0)
+			.. ',"cannot_be_evaded":' .. ((has_stat(stat_set, "global_always_hit") and has_skill_data_flag(stat_set, "global_always_hit", "cannotBeEvaded")) and "true" or "false")
+			.. ',"can_cull":false'
+			.. ',"show_average":' .. ((has_stat(stat_set, "base_skill_show_average_damage_instead_of_dps") and has_skill_data_flag(stat_set, "base_skill_show_average_damage_instead_of_dps", "showAverage")) and "true" or "false")
 			.. ',"levels":[' .. table.concat(level_parts, ",") .. "]"
 			.. ',"mods":' .. mods_array(stat_set_mods) .. "}"
 	end
@@ -986,6 +1027,14 @@ for bi, base_id in ipairs(base_ids) do
 		.. ',"req_int":' .. jnum(req.int or 0)
 		.. ',"phys_min":' .. jnum(weapon.PhysicalMin or 0)
 		.. ',"phys_max":' .. jnum(weapon.PhysicalMax or 0)
+		.. ',"lightning_min":' .. jnum(weapon.LightningMin or 0)
+		.. ',"lightning_max":' .. jnum(weapon.LightningMax or 0)
+		.. ',"cold_min":' .. jnum(weapon.ColdMin or 0)
+		.. ',"cold_max":' .. jnum(weapon.ColdMax or 0)
+		.. ',"fire_min":' .. jnum(weapon.FireMin or 0)
+		.. ',"fire_max":' .. jnum(weapon.FireMax or 0)
+		.. ',"chaos_min":' .. jnum(weapon.ChaosMin or 0)
+		.. ',"chaos_max":' .. jnum(weapon.ChaosMax or 0)
 		.. ',"crit_base":' .. jnum(weapon.CritChanceBase or 0)
 		.. ',"aps_base":' .. jnum(weapon.AttackRateBase or 0)
 		.. ',"range":' .. jnum(weapon.Range or 0)
@@ -1240,11 +1289,9 @@ for _, rune_name in ipairs(rune_names) do
 				for _, value in ipairs(slot) do
 					add_rune_line(value)
 				end
-				if type(slot.bonded) == "table" then
-					for _, value in ipairs(slot.bonded) do
-						add_rune_line(value)
-					end
-				end
+				-- `slot.bonded` lines only apply once the rune-bonding unlock is
+				-- enabled. The fuzz/build model never enables that condition, so
+				-- they must not be compiled into the unconditional rune mods.
 				if #lines > 0 then
 					if not rune_first then
 						emit(",")

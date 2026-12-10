@@ -38,6 +38,7 @@ fn bare_monk_spec() -> BuildSpec {
         tree_version: "0_5".to_string(),
         target_version: "0_1".to_string(),
         main_socket_group: 1,
+        use_second_weapon_set: false,
         passive_nodes: Vec::new(),
         items: Vec::new(),
         skill_groups: Vec::new(),

@@ -33,7 +33,7 @@ pub use pob_ir::{CompiledMod, KeywordFlags, ModFlags, ModType, StatId, Tag};
 pub use weapon::{
     ArmourBaseStats, DamageType, DualWieldMode, EquipmentResolution, EquipmentSet, GearDefences,
     ItemSlot, ParsedItem, ResolvedWeapon, RuneSocket, WeaponBaseStats, WeaponSetResolution,
-    resolve_equipment, resolve_weapon, resolve_weapon_set,
+    resolve_equipment, resolve_equipment_for_set, resolve_weapon, resolve_weapon_set,
 };
 
 /// Return the crate name. Kept for Phase 0 compatibility.

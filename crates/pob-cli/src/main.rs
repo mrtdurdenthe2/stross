@@ -51,7 +51,26 @@ enum CommandKind {
         skip_lua: bool,
     },
     /// Verify native calculations against the oracle (Phase 2).
-    Verify,
+    Verify {
+        /// Number of randomized builds to evaluate.
+        #[arg(long, default_value_t = 1_000)]
+        count: usize,
+        /// Deterministic master seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Number of parallel Headless PoB2 workers.
+        #[arg(long, default_value_t = 8)]
+        workers: usize,
+        /// Maximum allowed relative drift per metric.
+        #[arg(long, default_value_t = 0.0001)]
+        max_drift: f64,
+        /// Compiled IR archive.
+        #[arg(long, default_value = "data/ir.rkyv")]
+        ir: PathBuf,
+        /// Vendored PathOfBuilding-PoE2 checkout.
+        #[arg(long, default_value = "vendor/PathOfBuilding-PoE2")]
+        pob_dir: PathBuf,
+    },
     /// Run the optimizer (Phase 3).
     Optimize,
     /// Audit a build for common problems.
@@ -80,11 +99,47 @@ fn main() -> Result<()> {
             raw_json,
             skip_lua,
         ),
-        CommandKind::Verify => stub("verify", "Phase 2 oracle verification"),
+        CommandKind::Verify {
+            count,
+            seed,
+            workers,
+            max_drift,
+            ir,
+            pob_dir,
+        } => verify(count, seed, workers, max_drift, &ir, &pob_dir),
         CommandKind::Optimize => stub("optimize", "Phase 3 optimization"),
         CommandKind::Audit => stub("audit", "build auditing"),
         CommandKind::ExportPob => stub("export-pob", "PoB2 export"),
     }
+}
+
+fn verify(
+    count: usize,
+    seed: u64,
+    workers: usize,
+    max_drift: f64,
+    ir: &Path,
+    pob_dir: &Path,
+) -> Result<()> {
+    let options = pob_oracle::fuzz::FuzzOptions {
+        count,
+        seed,
+        workers,
+        max_drift,
+        ir_path: ir.to_path_buf(),
+        pob_dir: pob_dir.to_path_buf(),
+    };
+    let report = pob_oracle::fuzz::run_fuzz(&options)?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    if !report.all_passed() {
+        bail!(
+            "{} of {} builds drifted by more than {:.6}",
+            report.failed_builds,
+            report.total_builds,
+            max_drift
+        );
+    }
+    Ok(())
 }
 
 fn run_git(args: &[&str], dir: Option<&Path>) -> Result<()> {

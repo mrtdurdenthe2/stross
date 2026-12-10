@@ -27,12 +27,18 @@ pub struct EnemyConfig {
     pub enemy_ele_dmg: f32,
     /// Enemy chaos damage per hit.
     pub enemy_chaos_dmg: f32,
+    /// Enemy elemental penetration (default 3%).
+    pub enemy_ele_pen: f32,
+    /// Enemy chaos penetration.
+    pub enemy_chaos_pen: f32,
     /// Distance to enemy in game units (10 units = 1 metre).
     pub enemy_distance: f32,
     /// Enemy critical strike chance.
     pub enemy_crit_chance: f32,
     /// Enemy critical strike damage bonus.
     pub enemy_crit_dmg: f32,
+    /// Whether the configured enemy is a unique boss.
+    pub enemy_is_unique: bool,
 }
 
 impl Default for EnemyConfig {
@@ -49,9 +55,12 @@ impl Default for EnemyConfig {
             enemy_phys_dmg: 965.0,
             enemy_ele_dmg: 965.0,
             enemy_chaos_dmg: 386.0,
+            enemy_ele_pen: 3.0,
+            enemy_chaos_pen: 0.0,
             enemy_distance: 20.0,
             enemy_crit_chance: 5.0,
             enemy_crit_dmg: 30.0,
+            enemy_is_unique: true,
         }
     }
 }
