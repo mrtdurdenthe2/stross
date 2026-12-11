@@ -403,12 +403,12 @@ end
 
 -- override / has_override are used by skill statMap resolution where PoB stores
 -- `value = nil` and expects the stat's value to be supplied from the level table.
-local function encode_raw_mod(mod, source_kind, source_id, line, override, has_override, div, mult, base)
+local function encode_raw_mod(mod, source_kind, source_id, line, override, has_override, div, mult, base, name_prefix)
 	div = div or 1
 	mult = mult or 1
 	base = base or 0
 	local mod_type = mod.type or "BASE"
-	local mod_name = mod.name or ""
+	local mod_name = (name_prefix or "") .. (mod.name or "")
 
 	if (mod_name == "GemProperty" or mod_name == "SupportedGemProperty")
 		and mod_type == "LIST"
@@ -481,6 +481,47 @@ local function encode_literal_mod(name, mod_type, value, source_kind, source_id,
 		.. ',"mod_type":' .. jstr(mod_type)
 		.. ',"value":' .. jnum(norm(value or 0))
 		.. ',"flags":0,"keyword_flags":0,"tags":[]}'
+end
+
+-- PoB stores nested modifiers inside LIST values (for example
+-- `EnemyModifier` carries a full inner mod table). The IR has no nested
+-- payload, so flatten the inner mod under a namespaced stat name
+-- (`EnemyModifier:<name>`); the calculator can then consume it like any other
+-- dense stat.
+local function encode_mod_entries(mod, source_kind, source_id, line)
+	local entries = { encode_raw_mod(mod, source_kind, source_id, line) }
+	if mod.type == "LIST" and mod.name == "EnemyModifier"
+		and type(mod.value) == "table" and type(mod.value.mod) == "table" then
+		local inner = mod.value.mod
+		-- The inner mod lives on the enemy's ModDB, so its `Condition` tags
+		-- refer to enemy conditions ("Marked", "Poisoned", ...). Re-scope them
+		-- as `ActorCondition` with actor "enemy" before flattening, and keep
+		-- the outer tags (which gate adding the modifier at all).
+		local flat = {}
+		for key, value in pairs(inner) do
+			flat[key] = value
+		end
+		for index = 1, #inner do
+			flat[index] = nil
+		end
+		local out_index = 0
+		for _, tag in ipairs(inner) do
+			out_index = out_index + 1
+			if type(tag) == "table" and tag.type == "Condition" then
+				flat[out_index] = { type = "ActorCondition", actor = "enemy", var = tag.var, neg = tag.neg, varList = tag.varList }
+			else
+				flat[out_index] = tag
+			end
+		end
+		for _, tag in ipairs(mod) do
+			if type(tag) == "table" then
+				out_index = out_index + 1
+				flat[out_index] = tag
+			end
+		end
+		entries[#entries + 1] = encode_raw_mod(flat, source_kind, source_id, line, nil, false, 1, 1, 0, "EnemyModifier:")
+	end
+	return entries
 end
 
 -- ---------------------------------------------------------------------------
@@ -802,9 +843,10 @@ local function parse_stat_lines(lines, source_kind, source_id, allow_combine, te
 			local diagnostics_before = unparsed_count
 			local encoded = {}
 			for _, mod in ipairs(list) do
-				local encoded_mod = encode_raw_mod(mod, source_kind, source_id, raw_line)
-				mods[#mods + 1] = encoded_mod
-				encoded[#encoded + 1] = encoded_mod
+				for _, encoded_mod in ipairs(encode_mod_entries(mod, source_kind, source_id, raw_line)) do
+					mods[#mods + 1] = encoded_mod
+					encoded[#encoded + 1] = encoded_mod
+				end
 			end
 			if consumed == 1 then
 				harvest_mod_template(raw_line, list, encoded, source_kind, template_is_prefix, template_sort_order)
@@ -1205,7 +1247,9 @@ for ni, node_id in ipairs(node_ids) do
 	-- multi-line combining and drops `extra` partial parses identically to PoB2).
 	local mods = {}
 	for _, mod in ipairs(node.modList or {}) do
-		mods[#mods + 1] = encode_raw_mod(mod, "node", tostring(node_id), node.name or "")
+		for _, entry in ipairs(encode_mod_entries(mod, "node", tostring(node_id), node.name or "")) do
+			mods[#mods + 1] = entry
+		end
 	end
 	local switch_parts = {}
 	if node.isSwitchable and type(node.options) == "table" then
@@ -1221,7 +1265,9 @@ for ni, node_id in ipairs(node_ids) do
 			if type(sw) == "table" and type(sw.modList) == "table" then
 				local sw_mods = {}
 				for _, mod in ipairs(sw.modList) do
-					sw_mods[#sw_mods + 1] = encode_raw_mod(mod, "node", tostring(node_id) .. ":" .. opt_name, sw.name or node.name or "")
+					for _, entry in ipairs(encode_mod_entries(mod, "node", tostring(node_id) .. ":" .. opt_name, sw.name or node.name or "")) do
+						sw_mods[#sw_mods + 1] = entry
+					end
 				end
 				switch_parts[#switch_parts + 1] = '{"name":' .. jstr(opt_name) .. ',"mods":' .. mods_array(sw_mods) .. "}"
 			end
@@ -1622,6 +1668,9 @@ for si, skill_id in ipairs(skill_ids) do
 		.. ',"require_skill_types":[' .. table.concat(require_type_parts, ",") .. "]"
 		.. ',"exclude_skill_types":[' .. table.concat(exclude_type_parts, ",") .. "]"
 		.. ',"weapon_types":[' .. table.concat(weapon_parts, ",") .. "]"
+		.. ',"req_str":' .. jnum(gem and gem.reqStr or 0)
+		.. ',"req_dex":' .. jnum(gem and gem.reqDex or 0)
+		.. ',"req_int":' .. jnum(gem and gem.reqInt or 0)
 		.. ',"stat_sets":[' .. table.concat(stat_set_parts, ",") .. "]"
 		.. ',"mods":' .. mods_array(skill_mods) .. "}")
 	counts.skills = counts.skills + 1
@@ -1688,6 +1737,7 @@ for bi, base_id in ipairs(base_ids) do
 		.. ',"armour":' .. jnum(armour.Armour or 0)
 		.. ',"evasion":' .. jnum(armour.Evasion or 0)
 		.. ',"energy_shield":' .. jnum(armour.EnergyShield or 0)
+		.. ',"ward":' .. jnum(armour.Ward or 0)
 		.. ',"block_chance":' .. jnum(armour.BlockChance or 0)
 		.. ',"spirit":' .. jnum(base.spirit or armour.Spirit or 0)
 		.. ',"consumable":' .. consumable_json

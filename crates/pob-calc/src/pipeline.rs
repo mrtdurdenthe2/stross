@@ -17,8 +17,9 @@ use crate::crit::{
 };
 use crate::input::{ActiveSkillInput, CalcBuildInput, EnemyConfig, FlaskKind, QuestRewards};
 use crate::legality::{
-    ItemRequirement, KeystoneState, LegalityReport, LegalityViolation, validate_affix_counts,
-    validate_attribute_requirements, validate_charms, validate_item_loadout, validate_skills,
+    GemAttributeReq, ItemRequirement, KeystoneState, LegalityReport, LegalityViolation,
+    get_gem_stat_requirement, validate_affix_counts, validate_attribute_requirements,
+    validate_charms, validate_gem_attribute_requirements, validate_item_loadout, validate_skills,
     validate_spirit,
 };
 use crate::mod_db::{
@@ -321,6 +322,8 @@ pub struct CalcSnapshot {
     pub mana_threshold_fraction: f64,
     /// Violations that do not depend on the final stats.
     pub static_legality: LegalityReport,
+    /// Attribute requirements of the equipped gems at their resolved levels.
+    pub gem_attribute_reqs: Vec<GemAttributeReq>,
 }
 
 /// Mana pickup and cooldown of a remnant producer that requires an afflicted target.
@@ -579,6 +582,71 @@ impl CalcEngine {
             &skill_meta,
             &mut conditions,
         );
+        // PoB2 `CalcPerform.lua` marks the enemy Cursed/Marked for each active
+        // curse/mark slot; many enemy-side modifiers gate on these.
+        for aux in &input.auxiliary_skills {
+            let Some(skill) = find_skill(ir, &aux.skill_id) else {
+                continue;
+            };
+            if skill.skill_types.contains(&SKILL_TYPE_MARK) {
+                enemy_conditions.set_name(ir, "Marked", true);
+            }
+            if skill.tags.iter().any(|tag| tag == "Curse") {
+                enemy_conditions.set_name(ir, "Cursed", true);
+            }
+        }
+        // PoB2 sets the `HollowPalm` condition when Hollow Palm Technique is
+        // allocated and both hand slots are empty (CalcSetup.lua). The
+        // keystone itself only emits `Condition:HaveHollowPalmTechnique`, so
+        // detect it from the allocated nodes' IR mods rather than by name.
+        let both_hands_empty = if set == 2 {
+            input.items.weapon1_swap.is_none() && input.items.weapon2_swap.is_none()
+        } else {
+            input.items.weapon1.is_none() && input.items.weapon2.is_none()
+        };
+        if both_hands_empty {
+            // The condition is data-driven: any allocated keystone whose
+            // modifiers scale per armour-item Energy Shield / Evasion is the
+            // Hollow Palm-style keystone PoB gates on `HollowPalm`.
+            let mut has_hollow_palm = false;
+            'nodes: for &node_id in &input.nodes_for_set(set) {
+                if !ir
+                    .passive_graph
+                    .node(node_id)
+                    .is_some_and(|node| node.node_type == pob_ir::PassiveNodeType::Keystone)
+                {
+                    continue;
+                }
+                let Some((mod_offset, mod_len)) =
+                    ir.passive_graph
+                        .node_mod_range(node_id, input.class_id, input.ascendancy_id)
+                else {
+                    continue;
+                };
+                let start = mod_offset as usize;
+                let end = start.saturating_add(mod_len as usize);
+                let Some(mods) = ir.mods.get(start..end) else {
+                    continue;
+                };
+                for compiled in mods {
+                    for tag in compiled.tags(&ir.tags) {
+                        if let pob_ir::Tag::PerStat { stat, .. } = *tag
+                            && matches!(
+                                StatId::from_u16(stat),
+                                StatId::EnergyShieldOnAllArmourItems
+                                    | StatId::EvasionOnAllArmourItems
+                            )
+                        {
+                            has_hollow_palm = true;
+                            break 'nodes;
+                        }
+                    }
+                }
+            }
+            if has_hollow_palm {
+                conditions.set_name(ir, "HollowPalm", true);
+            }
+        }
         // Ascendancy/passive nodes grant active skills (`ExtraSkill` LIST
         // mods). PoB2 adds them as skill groups; their buffs apply while the
         // skill is active. The granted skill's own condition (e.g. DemonForm)
@@ -1278,6 +1346,45 @@ impl CalcEngine {
         // gear/tree-boosted effective level.
         validate_skills(level, skill_meta.req_level, &supports, &mut static_legality);
 
+        // Gem attribute requirements at the resolved gem level (`reqLevel` is
+        // the SkillLevelIr.req_level, not the gem level).
+        let mut gem_attribute_reqs: Vec<GemAttributeReq> = Vec::new();
+        let mut collect_gem_reqs = |skill: &SkillIr, gem_level: u16| {
+            let Some(stat_set) = skill.stat_sets.first() else {
+                return;
+            };
+            let Some(gem_level_ir) = find_level(stat_set, gem_level) else {
+                return;
+            };
+            for (attribute, multi) in [
+                (0_u8, skill.req_str),
+                (1, skill.req_dex),
+                (2, skill.req_int),
+            ] {
+                let required =
+                    get_gem_stat_requirement(gem_level_ir.req_level, multi, skill.is_support);
+                if required > 0 {
+                    gem_attribute_reqs.push(GemAttributeReq {
+                        attribute,
+                        required,
+                    });
+                }
+            }
+        };
+        if let Some(skill) = find_skill(ir, &input.main_skill.skill_id) {
+            collect_gem_reqs(skill, skill_meta.level);
+        }
+        for support in &input.main_skill.supports {
+            if let Some(skill) = find_skill(ir, &support.skill_id) {
+                collect_gem_reqs(skill, support.level);
+            }
+        }
+        for aux in &input.auxiliary_skills {
+            if let Some(skill) = find_skill(ir, &aux.skill_id) {
+                collect_gem_reqs(skill, aux.level);
+            }
+        }
+
         CalcSnapshot {
             dense: DenseSnapshot {
                 id: next_snapshot_id(),
@@ -1326,6 +1433,7 @@ impl CalcEngine {
             mana_threshold_more,
             mana_threshold_fraction,
             static_legality,
+            gem_attribute_reqs,
         }
     }
 
@@ -2359,9 +2467,9 @@ fn add_auxiliary_skills(
                     .position(|l| l.level == eff_level)
                     .unwrap_or_else(|| ss.levels.len().saturating_sub(1));
                 for q_stat in &ss.quality_stats {
-                    // PoB2's buff/curse quality path keeps the fractional
-                    // product; scaling then rounds the final per-mod value.
-                    let delta = f64::from(q_stat.per_quality) * f64::from(eff_quality);
+                    // PoB2 `calcLib.buildSkillInstanceStats` truncates each
+                    // quality contribution (`math.modf(perQuality * quality)`).
+                    let delta = (f64::from(q_stat.per_quality) * f64::from(eff_quality)).trunc();
                     if delta == 0.0 {
                         continue;
                     }
@@ -4095,6 +4203,9 @@ fn compute_resource_pools(gear: &GearDefences, arrays: &ModDbArrays) -> Resource
         )
         .max(1.0),
         energy_shield,
+        armour_on_armour_items: gear.armour_on_armour_items,
+        evasion_on_armour_items: gear.evasion_on_armour_items,
+        energy_shield_on_armour_items: gear.energy_shield_on_armour_items,
     }
 }
 
@@ -4566,6 +4677,7 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
     }
     let (total_ehp, smooth_ehp, taken_hit_total) = compute_ehp_and_smooth(
         pools,
+        arrays,
         applied_armour,
         fire_res,
         cold_res,
@@ -4584,6 +4696,13 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
     // Legality.
     let life_degen = arrays.base(StatId::LifeDegen).max(0.0);
     let mut legality = snapshot.static_legality;
+    validate_gem_attribute_requirements(
+        &snapshot.gem_attribute_reqs,
+        strength,
+        dexterity,
+        intelligence,
+        &mut legality,
+    );
     validate_attribute_requirements(
         &snapshot.item_requirements,
         strength,
@@ -5531,6 +5650,7 @@ fn incoming_resistance(resist: f64, penetration: f64) -> f64 {
 #[allow(clippy::too_many_arguments)]
 fn compute_ehp_and_smooth(
     pools: HitPools,
+    arrays: &ModDbArrays,
     applied_armour: [f64; 5],
     fire_res: f64,
     cold_res: f64,
@@ -5545,10 +5665,23 @@ fn compute_ehp_and_smooth(
     physical_shift: [f64; 5],
     enemy: EnemyConfig,
 ) -> (f64, f64, f64) {
-    let enemy_crit_chance =
-        (f64::from(enemy.enemy_crit_chance) * (1.0 - evade_chance / 100.0)).clamp(0.0, 100.0);
-    let enemy_crit_effect =
-        1.0 + enemy_crit_chance / 100.0 * f64::from(enemy.enemy_crit_dmg) / 100.0;
+    // PoB2 `CalcDefence.lua`: `EnemyModifier` LIST mods can make the enemy's
+    // hits never (or always) critical.
+    let enemy_always_crit =
+        StatId::from_name("EnemyModifier:AlwaysCrit").is_some_and(|stat| arrays.flag(stat));
+    let enemy_crit_chance = if arrays.flag(StatId::EnemyModifierNeverCrit) {
+        0.0
+    } else if enemy_always_crit {
+        100.0
+    } else {
+        (f64::from(enemy.enemy_crit_chance) * (1.0 - evade_chance / 100.0)).clamp(0.0, 100.0)
+    };
+    // PoB2 `CalcDefence.lua` folds `EnemyModifier` Hit-tagged CritMultiplier
+    // INC mods (e.g. "Hits against you have 20% reduced Critical Damage
+    // Bonus") into the enemy's critical damage bonus.
+    let enemy_crit_damage = f64::from(enemy.enemy_crit_dmg)
+        * (1.0 + arrays.inc(StatId::EnemyModifierCritMultiplier) / 100.0);
+    let enemy_crit_effect = 1.0 + enemy_crit_chance / 100.0 * enemy_crit_damage / 100.0;
     // PoB2's `TakenHit` applies the rounded armour reduction to the critical
     // adjusted enemy hit, then resistance. Negative resistances ignore enemy
     // penetration.
@@ -5606,7 +5739,6 @@ fn compute_ehp_and_smooth(
     let damage = taken.map(|value| value * hit_mit_scale);
     let damage_smooth = taken_smooth.map(|value| value * hit_mit_scale);
     let taken_hit_total: f64 = damage_smooth.iter().sum();
-
     let not_hit_chance = (evade_chance / 100.0).clamp(0.0, 1.0);
     let total_ehp = if not_hit_chance >= 1.0 {
         f64::INFINITY

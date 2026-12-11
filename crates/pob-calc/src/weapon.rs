@@ -601,6 +601,13 @@ pub struct GearDefences {
     pub spirit: f64,
     /// Per-slot local defences (`[Helmet, BodyArmour, Gloves, Boots, Weapon2]`).
     pub slots: [SlotDefences; 5],
+    /// Armour-data armour summed over equipped armour items (after local item
+    /// modifiers), matching PoB2's `ArmourOnAllArmourItems` output.
+    pub armour_on_armour_items: f64,
+    /// Armour-data evasion summed over equipped armour items.
+    pub evasion_on_armour_items: f64,
+    /// Armour-data energy shield summed over equipped armour items.
+    pub energy_shield_on_armour_items: f64,
 }
 
 /// Everything resolved from equipment.
@@ -1209,7 +1216,7 @@ pub fn resolve_armour(ir: &GameIr, item: Option<&ParsedItem>) -> GearDefences {
         armour: base.map_or(0.0, |base| base.armour),
         evasion: base.map_or(0.0, |base| base.evasion),
         energy_shield: base.map_or(0.0, |base| base.energy_shield),
-        ward: 0.0,
+        ward: base.map_or(0.0, |base| base.ward),
         block_chance: base.map_or(0.0, |base| base.block_chance),
         spirit: base.map_or(0.0, |base| base.spirit),
     });
@@ -1437,6 +1444,9 @@ pub fn resolve_armour(ir: &GameIr, item: Option<&ParsedItem>) -> GearDefences {
         block_chance,
         spirit,
         slots: [SlotDefences::default(); 5],
+        armour_on_armour_items: 0.0,
+        evasion_on_armour_items: 0.0,
+        energy_shield_on_armour_items: 0.0,
     }
 }
 
@@ -1494,6 +1504,9 @@ pub fn resolve_equipment_for_set(
             defences.ward += resolved.ward;
             defences.block_chance += resolved.block_chance;
             defences.spirit += resolved.spirit;
+            defences.armour_on_armour_items += resolved.armour;
+            defences.evasion_on_armour_items += resolved.evasion;
+            defences.energy_shield_on_armour_items += resolved.energy_shield;
             let slot_idx = match slot {
                 ItemSlot::Helmet => Some(0),
                 ItemSlot::BodyArmour => Some(1),

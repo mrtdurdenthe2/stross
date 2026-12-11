@@ -47,6 +47,15 @@ pub enum LegalityViolation {
         /// Current value.
         actual: u16,
     },
+    /// A gem's attribute requirement is not met.
+    GemAttributeRequirement {
+        /// Which attribute (0 = strength, 1 = dexterity, 2 = intelligence).
+        attribute: u8,
+        /// Required value.
+        required: u16,
+        /// Current value.
+        actual: u16,
+    },
     /// The gem level requires a higher character level.
     GemLevelRequirement {
         /// Required character level.
@@ -353,6 +362,54 @@ pub fn validate_attribute_requirements(
     }
 }
 
+/// One gem attribute requirement collected from the equipped gems.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GemAttributeReq {
+    /// Which attribute (0 = strength, 1 = dexterity, 2 = intelligence).
+    pub attribute: u8,
+    /// Required value at the gem's resolved level.
+    pub required: u16,
+}
+
+/// PoB2 `calcLib.getGemStatRequirement(levelRequirement, multi, isSupport)`.
+///
+/// `levelRequirement` is the gem level's required character level (not the gem
+/// level), and `multi` is the gem's base attribute requirement (e.g. 100).
+#[must_use]
+pub fn get_gem_stat_requirement(level: u16, multi: u16, is_support: bool) -> u16 {
+    if multi == 0 || is_support {
+        return 0;
+    }
+    // Lua `round()` is `floor(x + 0.5)`.
+    let raw = (5.0 + (f64::from(level) - 3.0) * 1.7) * (f64::from(multi) / 100.0).powf(0.9);
+    let req = (raw + 0.5).floor() + 4.0;
+    if req < 8.0 { 0 } else { req as u16 }
+}
+
+/// Validate gem attribute requirements against the final attributes.
+pub fn validate_gem_attribute_requirements(
+    requirements: &[GemAttributeReq],
+    strength: f64,
+    dexterity: f64,
+    intelligence: f64,
+    report: &mut LegalityReport,
+) {
+    for requirement in requirements {
+        let actual = match requirement.attribute {
+            0 => strength,
+            1 => dexterity,
+            _ => intelligence,
+        };
+        if requirement.required > 0 && actual < f64::from(requirement.required) {
+            report.push(LegalityViolation::GemAttributeRequirement {
+                attribute: requirement.attribute,
+                required: requirement.required,
+                actual: actual.max(0.0) as u16,
+            });
+        }
+    }
+}
+
 /// Validate item level and attribute requirements against the active stats.
 pub fn validate_item_requirements(
     equipment: &EquipmentSet,
@@ -472,7 +529,8 @@ pub fn validate_uncut_gem(tier: u16, unlocked: u16, report: &mut LegalityReport)
 #[cfg(test)]
 mod tests {
     use super::{
-        KeystoneState, LegalityReport, LegalityViolation, MAX_VIOLATIONS, validate_spirit,
+        GemAttributeReq, KeystoneState, LegalityReport, LegalityViolation, MAX_VIOLATIONS,
+        get_gem_stat_requirement, validate_gem_attribute_requirements, validate_spirit,
     };
 
     #[test]
@@ -495,6 +553,57 @@ mod tests {
             report.iter().next(),
             Some(LegalityViolation::NegativeUnreservedSpirit { .. })
         ));
+    }
+
+    #[test]
+    fn gem_stat_requirement_matches_pob_formula() {
+        // Supports and gems without an attribute requirement have none.
+        assert_eq!(get_gem_stat_requirement(90, 100, true), 0);
+        assert_eq!(get_gem_stat_requirement(90, 0, false), 0);
+        // Below the floor: round(5 + (0 - 3) * 1.7) + 4 = 4 -> clamped to 0.
+        assert_eq!(get_gem_stat_requirement(0, 100, false), 0);
+        // round(5 + 7 * 1.7) + 4 = 21.
+        assert_eq!(get_gem_stat_requirement(10, 100, false), 21);
+        // round(152.9) + 4 = 157 at the level-90 requirement with a 100 gem.
+        assert_eq!(get_gem_stat_requirement(90, 100, false), 157);
+        // A 50-weight requirement scales by 0.5^0.9.
+        assert_eq!(get_gem_stat_requirement(90, 50, false), 86);
+    }
+
+    #[test]
+    fn gem_attribute_deficit_is_a_violation() {
+        let mut report = LegalityReport::new();
+        validate_gem_attribute_requirements(
+            &[GemAttributeReq {
+                attribute: 1,
+                required: 157,
+            }],
+            10.0,
+            100.0,
+            10.0,
+            &mut report,
+        );
+        assert_eq!(report.len(), 1);
+        assert!(matches!(
+            report.iter().next(),
+            Some(LegalityViolation::GemAttributeRequirement {
+                attribute: 1,
+                required: 157,
+                actual: 100,
+            })
+        ));
+        let mut ok = LegalityReport::new();
+        validate_gem_attribute_requirements(
+            &[GemAttributeReq {
+                attribute: 1,
+                required: 157,
+            }],
+            10.0,
+            157.0,
+            10.0,
+            &mut ok,
+        );
+        assert!(ok.is_legal());
     }
 
     #[test]

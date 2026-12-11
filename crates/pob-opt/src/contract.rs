@@ -194,13 +194,12 @@ impl ContractedTree {
                 continue;
             }
 
+            // Ascendancy nodes are contracted separately: they have their own
+            // point budget and are selected by `select_best_ascendancy_nodes`,
+            // so they must not consume regular passive points here.
             let is_terminal_kind = matches!(
                 node.node_type,
-                PassiveNodeType::Notable
-                    | PassiveNodeType::Keystone
-                    | PassiveNodeType::JewelSocket
-                    | PassiveNodeType::Ascendancy
-                    | PassiveNodeType::AscendancyStart
+                PassiveNodeType::Notable | PassiveNodeType::Keystone | PassiveNodeType::JewelSocket
             );
             if is_terminal_kind {
                 terminal_raw.push((node_id, dist, score));

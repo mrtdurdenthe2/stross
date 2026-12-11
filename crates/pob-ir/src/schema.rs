@@ -385,6 +385,12 @@ pub struct SkillIr {
     pub exclude_skill_types: Vec<u16>,
     /// Requiring weapon types.
     pub weapon_types: Vec<String>,
+    /// Base strength requirement of the gem.
+    pub req_str: u16,
+    /// Base dexterity requirement of the gem.
+    pub req_dex: u16,
+    /// Base intelligence requirement of the gem.
+    pub req_int: u16,
     /// Start index in `GameIr::mods`.
     pub mod_offset: u32,
     /// Number of mods in `GameIr::mods`.
@@ -628,6 +634,8 @@ pub struct BaseItemIr {
     pub evasion: f32,
     /// Base energy shield.
     pub energy_shield: f32,
+    /// Base runic ward.
+    pub ward: f32,
     /// Base block chance.
     pub block_chance: f32,
     /// Base spirit.
@@ -1576,6 +1584,9 @@ fn compile_skills(
                 require_skill_types: skill.require_skill_types.clone(),
                 exclude_skill_types: skill.exclude_skill_types.clone(),
                 weapon_types: skill.weapon_types.clone(),
+                req_str: skill.req_str,
+                req_dex: skill.req_dex,
+                req_int: skill.req_int,
                 mod_offset,
                 mod_len,
                 stat_sets,
@@ -1621,6 +1632,7 @@ fn compile_bases(
                 armour: sanitize_float(base.armour),
                 evasion: sanitize_float(base.evasion),
                 energy_shield: sanitize_float(base.energy_shield),
+                ward: sanitize_float(base.ward),
                 block_chance: sanitize_float(base.block_chance),
                 spirit: sanitize_float(base.spirit),
                 consumable: base.consumable,
@@ -1918,6 +1930,12 @@ pub struct RawSkill {
     pub exclude_skill_types: Vec<u16>,
     /// Required weapon types.
     pub weapon_types: Vec<String>,
+    /// Base strength requirement of the gem.
+    pub req_str: u16,
+    /// Base dexterity requirement of the gem.
+    pub req_dex: u16,
+    /// Base intelligence requirement of the gem.
+    pub req_int: u16,
     /// Stat sets.
     pub stat_sets: Vec<RawStatSet>,
     /// Skill mods.
@@ -2076,6 +2094,8 @@ pub struct RawBase {
     pub evasion: f32,
     /// Base energy shield.
     pub energy_shield: f32,
+    /// Base runic ward.
+    pub ward: f32,
     /// Base block chance.
     pub block_chance: f32,
     /// Base spirit.

@@ -29,13 +29,12 @@ impl ProgressionStage {
         }
     }
 
+    /// Regular (non-ascendancy) passive point cap, derived from the stage's
+    /// character level: `(level - 1) + 24` (118 at Lv 95). Ascendancy points
+    /// are budgeted separately by the optimizer and must not consume this cap.
     #[must_use]
     pub const fn max_passive_points(self) -> usize {
-        match self {
-            Self::Early => 30,
-            Self::Mid => 86,
-            Self::Late => 112,
-        }
+        (self.level() as usize - 1) + 24
     }
 
     #[must_use]

@@ -24,8 +24,9 @@ pub use input::{
     FlaskKind, MAX_CHARMS, PersistentSpiritSkill, QuestRewards, SocketedJewel, SupportGemInput,
 };
 pub use legality::{
-    ItemRequirement, KeystoneDownside, KeystoneState, LegalityReport, LegalityViolation,
-    MAX_VIOLATIONS,
+    GemAttributeReq, ItemRequirement, KeystoneDownside, KeystoneState, LegalityReport,
+    LegalityViolation, MAX_VIOLATIONS, get_gem_stat_requirement,
+    validate_gem_attribute_requirements,
 };
 pub use mod_db::{
     ConditionTable, DenseSnapshot, DynamicMod, EvalContext, ModApplier, ModDb, ModDbArrays,

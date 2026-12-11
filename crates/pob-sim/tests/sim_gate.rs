@@ -700,6 +700,7 @@ fn gate3_from_calc_output_bridge_runs_simulation() {
         mana_threshold_more: 1.0,
         mana_threshold_fraction: 0.0,
         static_legality: LegalityReport::default(),
+        gem_attribute_reqs: Vec::new(),
     };
 
     let output = CalcOutput {

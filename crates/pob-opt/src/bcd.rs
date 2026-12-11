@@ -22,7 +22,7 @@ use rustc_hash::FxHashSet;
 use crate::affix_pool::{AffixPick, pick_affixes, route_affix_mods, slot_pool};
 use crate::contract::ContractedTree;
 use crate::objective::{evaluate_candidate, fast_scalar_score_from_calc};
-use crate::prune::PrunedSearchSpace;
+use crate::prune::{PrunedSearchSpace, score_passive_node};
 use crate::suffix_pool::{
     compute_suffix_tax, materialize_legal_suffixes, solve_highway_attributes,
 };
@@ -265,6 +265,41 @@ pub fn run_bcd_with_tree(
                 }
             }
         }
+    }
+    // Spirit buffs (e.g. Archmage) are evaluated against the final support and
+    // sustain setup: the support sweep changes their marginal value, so a
+    // small bounded greedy pass re-runs after it. Buffs are only added, never
+    // toggled, so this cannot oscillate.
+    if stage != ProgressionStage::Early && !ir.skills.is_empty() {
+        let caster = find_active_skill(ir, &candidate.main_skill_id).is_some_and(|skill| {
+            skill
+                .tags
+                .iter()
+                .any(|tag| tag.eq_ignore_ascii_case("spell"))
+                && !skill
+                    .tags
+                    .iter()
+                    .any(|tag| tag.eq_ignore_ascii_case("attack"))
+        });
+        evals += optimize_spirit_reservations(
+            ir,
+            &engine,
+            &budget,
+            &mut candidate,
+            &mut scratch,
+            &mut considered_aux,
+            &sim_cfg,
+            caster,
+            3,
+            16,
+        );
+    }
+    // Final pass: clamp utility/mark/auxiliary gem levels to the highest
+    // level the character's evaluated attributes can support.
+    let attrs = engine.evaluate(ir, &candidate.calc_input, &mut scratch);
+    evals += 1;
+    if clamp_auxiliary_gem_levels(ir, &attrs, &mut candidate) {
+        sync_earned_conditions(ir, &mut candidate);
     }
     let summary = evaluate_candidate(ir, &engine, &candidate, &budget, &sim_cfg, &mut scratch);
     evals += 1;
@@ -894,6 +929,12 @@ fn optimize_tree_sa(
 
     *selected_terminals = best_terminals;
 
+    // Post-SA point fill: the contracted Steiner tree can stop short of the
+    // stage cap when its terminals are exhausted. Spend the remaining regular
+    // points on the best-scoring adjacent unallocated passives (ascendancy
+    // nodes have their own budget and are never filled here).
+    fill_remaining_passive_points(ir, &candidate.niche, &mut best_nodes, max_points);
+
     // Optional 0-cost Anoint optimization (disconnected Notable).
     if budget.allow_anoint {
         let best_set: FxHashSet<u32> = best_nodes.iter().copied().collect();
@@ -973,7 +1014,13 @@ fn optimize_tree_sa(
     );
     evals += 1;
     let avail_highway = collect_highway_nodes(ir, &shared_nodes, &ws1_nodes, &ws2_nodes);
-    let (req_str, req_dex, req_int) = max_item_attr_reqs(&candidate.calc_input.items);
+    let (item_str, item_dex, item_int) = max_item_attr_reqs(&candidate.calc_input.items);
+    let (gem_str, gem_dex, gem_int) = gem_attribute_requirements(ir, &candidate.calc_input);
+    let (req_str, req_dex, req_int) = (
+        item_str.max(gem_str),
+        item_dex.max(gem_dex),
+        item_int.max(gem_int),
+    );
     let highway_pool = solve_highway_attributes(
         &avail_highway,
         (req_str - pre_attr_calc.str).max(0.0),
@@ -994,6 +1041,63 @@ fn optimize_tree_sa(
     sync_earned_conditions(ir, candidate);
 
     evals
+}
+
+/// Greedily spend remaining regular passive points on the best-scoring
+/// adjacent unallocated node until `max_points` is reached or no adjacent
+/// positive-score node remains. Ascendancy nodes are skipped: they are
+/// budgeted and selected separately.
+fn fill_remaining_passive_points(
+    ir: &GameIr,
+    niche: &NicheKey,
+    nodes: &mut Vec<u32>,
+    max_points: usize,
+) {
+    if nodes.len() >= max_points {
+        return;
+    }
+    let mut allocated: FxHashSet<u32> = nodes.iter().copied().collect();
+    while nodes.len() < max_points {
+        let mut frontier: Vec<u32> = allocated.iter().copied().collect();
+        frontier.sort_unstable();
+        let mut best: Option<(f64, u32)> = None;
+        for node_id in frontier {
+            for &neighbour in ir.passive_graph.neighbours(node_id) {
+                if allocated.contains(&neighbour) {
+                    continue;
+                }
+                let Some(node) = ir.passive_graph.node(neighbour) else {
+                    continue;
+                };
+                if matches!(
+                    node.node_type,
+                    PassiveNodeType::Ascendancy | PassiveNodeType::AscendancyStart
+                ) || node.ascendancy_id.is_some()
+                {
+                    continue;
+                }
+                let score = score_passive_node(ir, node, niche);
+                if score <= 0.0 {
+                    continue;
+                }
+                let replace = match best {
+                    None => true,
+                    Some((best_score, best_id)) => {
+                        score > best_score + 1e-9
+                            || ((score - best_score).abs() <= 1e-9 && neighbour < best_id)
+                    }
+                };
+                if replace {
+                    best = Some((score, neighbour));
+                }
+            }
+        }
+        let Some((_, next)) = best else {
+            break;
+        };
+        allocated.insert(next);
+        nodes.push(next);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1994,7 +2098,13 @@ fn rebalance_suffix_pool(
     input.attribute_pool.int_count = 0;
 
     let pre = engine.evaluate(ir, input, scratch);
-    let (req_str, req_dex, req_int) = max_item_attr_reqs(&input.items);
+    let (item_str, item_dex, item_int) = max_item_attr_reqs(&input.items);
+    let (gem_str, gem_dex, gem_int) = gem_attribute_requirements(ir, input);
+    let (req_str, req_dex, req_int) = (
+        item_str.max(gem_str),
+        item_dex.max(gem_dex),
+        item_int.max(gem_int),
+    );
     let def_str = (req_str - pre.str).max(0.0);
     let def_dex = (req_dex - pre.dex).max(0.0);
     let def_int = (req_int - pre.int).max(0.0);
@@ -2708,6 +2818,120 @@ fn clamp_skill_level_for_char(
         .max()
         .unwrap_or(1)
         .max(1)
+}
+
+/// Highest gem level `<= target` whose attribute requirements are met.
+fn clamp_skill_level_for_attrs(
+    skill: Option<&SkillIr>,
+    target_gem_lvl: u16,
+    char_level: u32,
+    strength: f64,
+    dexterity: f64,
+    intelligence: f64,
+) -> u16 {
+    let Some(skill) = skill else {
+        return target_gem_lvl.min(char_level as u16).max(1);
+    };
+    let Some(stat_set) = skill.stat_sets.first() else {
+        return target_gem_lvl.min(char_level as u16).max(1);
+    };
+    stat_set
+        .levels
+        .iter()
+        .filter(|entry| entry.level <= target_gem_lvl && u32::from(entry.req_level) <= char_level)
+        .filter(|entry| {
+            let meets = |multi: u16, actual: f64| {
+                f64::from(pob_calc::get_gem_stat_requirement(
+                    entry.req_level,
+                    multi,
+                    skill.is_support,
+                )) <= actual
+            };
+            meets(skill.req_str, strength)
+                && meets(skill.req_dex, dexterity)
+                && meets(skill.req_int, intelligence)
+        })
+        .map(|entry| entry.level)
+        .max()
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// Attribute requirements of the main skill and its supports at their
+/// resolved gem levels (mirrors PoB2's gem stat requirement table).
+fn gem_attribute_requirements(ir: &GameIr, input: &CalcBuildInput) -> (f64, f64, f64) {
+    let mut req = (0.0_f64, 0.0_f64, 0.0_f64);
+    let mut add = |skill: &SkillIr, gem_level: u16| {
+        let Some(stat_set) = skill.stat_sets.first() else {
+            return;
+        };
+        let Some(level) = stat_set
+            .levels
+            .iter()
+            .find(|entry| entry.level == gem_level)
+            .or_else(|| stat_set.levels.last())
+        else {
+            return;
+        };
+        for (slot, multi) in [(0, skill.req_str), (1, skill.req_dex), (2, skill.req_int)] {
+            let required = f64::from(pob_calc::get_gem_stat_requirement(
+                level.req_level,
+                multi,
+                skill.is_support,
+            ));
+            let value = match slot {
+                0 => &mut req.0,
+                1 => &mut req.1,
+                _ => &mut req.2,
+            };
+            *value = value.max(required);
+        }
+    };
+    if let Some(skill) = find_active_skill(ir, &input.main_skill.skill_id) {
+        add(skill, input.main_skill.effective_level());
+    }
+    for support in &input.main_skill.supports {
+        if let Some(skill) = find_any_skill(ir, &support.skill_id) {
+            add(skill, support.level);
+        }
+    }
+    req
+}
+
+/// Clamp auxiliary (utility/mark/buff) gem levels to the highest level whose
+/// attribute requirements the evaluated character meets. Returns whether any
+/// level changed.
+fn clamp_auxiliary_gem_levels(
+    ir: &GameIr,
+    calc: &CalcOutput,
+    candidate: &mut CandidateBuild,
+) -> bool {
+    let char_level = candidate.stage.level();
+    let mut changed = false;
+    for aux in &mut candidate.calc_input.auxiliary_skills {
+        let skill = find_any_skill(ir, &aux.skill_id);
+        let clamped =
+            clamp_skill_level_for_attrs(skill, aux.level, char_level, calc.str, calc.dex, calc.int);
+        if clamped != aux.level {
+            aux.level = clamped;
+            changed = true;
+        }
+        for support in &mut aux.supports {
+            let clamped = clamp_skill_level_for_attrs(
+                find_any_skill(ir, &support.skill_id),
+                support.level,
+                char_level,
+                calc.str,
+                calc.dex,
+                calc.int,
+            );
+            if clamped != support.level {
+                support.level = clamped;
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 /// One legal (weapon, offhand) pairing derived from IR data.
@@ -3859,6 +4083,169 @@ pub(crate) fn aux_pools<'a>(
     (marks, curses, spirit)
 }
 
+/// Score an auxiliary-skill trial: full sim for caster mains (feasibility +
+/// scalar), cheap calc score otherwise. Illegal or over-reserved trials rank
+/// below every legal one.
+#[allow(clippy::too_many_arguments)]
+fn aux_trial_score(
+    ir: &GameIr,
+    engine: &CalcEngine,
+    budget: &StageBudget,
+    trial: &CandidateBuild,
+    scratch: &mut ScratchEval,
+    sim_config: &SimConfig,
+    caster: bool,
+) -> (bool, f64) {
+    if caster {
+        let summary = evaluate_candidate(ir, engine, trial, budget, sim_config, scratch);
+        if summary.calc.legality.is_legal() && summary.calc.spirit_unreserved >= 0.0 {
+            (summary.feasible, summary.scalar_score)
+        } else {
+            (false, f64::NEG_INFINITY)
+        }
+    } else {
+        let calc = engine.evaluate(ir, &trial.calc_input, scratch);
+        let score = if calc.legality.is_legal() && calc.spirit_unreserved >= 0.0 {
+            fast_scalar_score_from_calc(&calc, budget)
+        } else {
+            f64::NEG_INFINITY
+        };
+        (false, score)
+    }
+}
+
+/// Marginal score gain of `trial` over `incumbent`, handling feasibility
+/// flips and the non-finite sentinels returned by [`aux_trial_score`].
+fn marginal_score_gain(trial: (bool, f64), incumbent: (bool, f64)) -> f64 {
+    match (trial.0, incumbent.0) {
+        (true, false) => f64::INFINITY,
+        (false, true) => f64::NEG_INFINITY,
+        _ if trial.1.is_finite() && incumbent.1.is_finite() => trial.1 - incumbent.1,
+        _ => f64::NEG_INFINITY,
+    }
+}
+
+fn aux_spirit_cost(skill: &SkillIr) -> f64 {
+    skill
+        .stat_sets
+        .iter()
+        .map(|ss| f64::from(ss.spirit_cost))
+        .fold(f64::INFINITY, f64::min)
+        .max(1.0)
+}
+
+fn eligible_aux_skill(
+    ir: &GameIr,
+    skill: &SkillIr,
+    weapon: Option<&ParsedItem>,
+    stage: ProgressionStage,
+) -> Option<ActiveSkillInput> {
+    if !skill_compatible_with_weapon(skill, weapon) {
+        return None;
+    }
+    let has_legal_level = skill.stat_sets.first().is_some_and(|ss| {
+        ss.levels
+            .iter()
+            .any(|entry| u32::from(entry.req_level) <= stage.level())
+    });
+    if !has_legal_level {
+        return None;
+    }
+    make_aux_skill_input(ir, &skill.id, stage)
+}
+
+/// Greedily add Spirit-reserving buffs while unreserved Spirit stays
+/// non-negative. Each step picks the candidate with the best measured
+/// marginal score per Spirit spent. Bounded by `max_adds` steps and
+/// `candidate_cap` ranked candidates; buffs are only ever added, never
+/// toggled, so the pass cannot oscillate (the final guard only trims back to
+/// a legal reservation total).
+#[allow(clippy::too_many_arguments)]
+fn optimize_spirit_reservations(
+    ir: &GameIr,
+    engine: &CalcEngine,
+    budget: &StageBudget,
+    candidate: &mut CandidateBuild,
+    scratch: &mut ScratchEval,
+    considered_aux: &mut Vec<String>,
+    sim_config: &SimConfig,
+    caster: bool,
+    max_adds: usize,
+    candidate_cap: usize,
+) -> u64 {
+    if max_adds == 0 {
+        return 0;
+    }
+    let stage = budget.stage;
+    let weapon = candidate.calc_input.items.weapon1.clone();
+    let main_skill = find_active_skill(ir, &candidate.main_skill_id).cloned();
+    let (_, _, spirit_pool) = aux_pools(ir, main_skill.as_ref());
+    let spirit_candidates: Vec<&SkillIr> = spirit_pool
+        .iter()
+        .filter(|s| eligible_aux_skill(ir, s, weapon.as_ref(), stage).is_some())
+        .take(candidate_cap)
+        .copied()
+        .collect();
+    let mut evals = 0_u64;
+    let mut incumbent = aux_trial_score(ir, engine, budget, candidate, scratch, sim_config, caster);
+    evals += 1;
+    for _ in 0..max_adds {
+        let cur_calc = engine.evaluate(ir, &candidate.calc_input, scratch);
+        evals += 1;
+        if cur_calc.spirit_unreserved < 25.0 {
+            break;
+        }
+        let mut best_step: Option<(f64, CandidateBuild, (bool, f64))> = None;
+        for skill in &spirit_candidates {
+            if candidate
+                .calc_input
+                .auxiliary_skills
+                .iter()
+                .any(|s| s.skill_id == skill.id)
+            {
+                continue;
+            }
+            let Some(input) = eligible_aux_skill(ir, skill, weapon.as_ref(), stage) else {
+                continue;
+            };
+            considered_aux.push(skill.id.clone());
+            let mut trial = candidate.clone();
+            trial.calc_input.auxiliary_skills.push(input);
+            sync_earned_conditions(ir, &mut trial);
+            let score = aux_trial_score(ir, engine, budget, &trial, scratch, sim_config, caster);
+            evals += 1;
+            let gain = marginal_score_gain(score, incumbent);
+            if gain <= 0.0 {
+                continue;
+            }
+            let ratio = gain / aux_spirit_cost(skill);
+            let replace = match &best_step {
+                None => true,
+                Some((best_ratio, _, _)) => ratio > best_ratio + 1e-9,
+            };
+            if replace {
+                best_step = Some((ratio, trial, score));
+            }
+        }
+        let Some((_, next_cand, next_score)) = best_step else {
+            break;
+        };
+        *candidate = next_cand;
+        incumbent = next_score;
+    }
+    // Safety guard: never leave negative unreserved Spirit if gear/ascendancy changed.
+    loop {
+        let check = engine.evaluate(ir, &candidate.calc_input, scratch);
+        evals += 1;
+        if check.spirit_unreserved >= 0.0 || candidate.calc_input.auxiliary_skills.is_empty() {
+            break;
+        }
+        candidate.calc_input.auxiliary_skills.pop();
+        sync_earned_conditions(ir, candidate);
+    }
+    evals
+}
+
 fn optimize_auxiliary_skills(
     ir: &GameIr,
     engine: &CalcEngine,
@@ -3883,36 +4270,10 @@ fn optimize_auxiliary_skills(
                 .any(|tag| tag.eq_ignore_ascii_case("attack"))
     });
     let score_trial = |trial: &CandidateBuild, scratch: &mut ScratchEval| {
-        if caster {
-            let summary = evaluate_candidate(ir, engine, trial, budget, sim_config, scratch);
-            if summary.calc.legality.is_legal() && summary.calc.spirit_unreserved >= 0.0 {
-                (summary.feasible, summary.scalar_score)
-            } else {
-                (false, f64::NEG_INFINITY)
-            }
-        } else {
-            let calc = engine.evaluate(ir, &trial.calc_input, scratch);
-            let score = if calc.legality.is_legal() && calc.spirit_unreserved >= 0.0 {
-                fast_scalar_score_from_calc(&calc, budget)
-            } else {
-                f64::NEG_INFINITY
-            };
-            (false, score)
-        }
+        aux_trial_score(ir, engine, budget, trial, scratch, sim_config, caster)
     };
     let eligible = |skill: &SkillIr| -> Option<ActiveSkillInput> {
-        if !skill_compatible_with_weapon(skill, weapon.as_ref()) {
-            return None;
-        }
-        let has_legal_level = skill.stat_sets.first().is_some_and(|ss| {
-            ss.levels
-                .iter()
-                .any(|entry| u32::from(entry.req_level) <= stage.level())
-        });
-        if !has_legal_level {
-            return None;
-        }
-        make_aux_skill_input(ir, &skill.id, stage)
+        eligible_aux_skill(ir, skill, weapon.as_ref(), stage)
     };
 
     // Start fresh from legally eligible auxiliary skills so every choice is
@@ -3924,7 +4285,7 @@ fn optimize_auxiliary_skills(
     let mut best_score = score_trial(candidate, scratch);
     evals += 1;
 
-    let (marks, curses, spirit_pool) = aux_pools(ir, main_ref);
+    let (marks, curses, _) = aux_pools(ir, main_ref);
 
     // Each mark trial starts from the same baseline to respect the mark cap.
     let mut best_mark = None;
@@ -4007,61 +4368,18 @@ fn optimize_auxiliary_skills(
     }
 
     // 3. Greedily add Spirit-reserving buffs within `spirit_unreserved >= 0.0`.
-    // Candidates are single skills ranked by main-skill tag overlap; the
-    // Combat Frenzy + Charge Regulation pairing emerges naturally because
-    // each is trialled on its own merits after the other is attached.
-    let spirit_candidates: Vec<&SkillIr> = spirit_pool
-        .iter()
-        .filter(|s| eligible(s).is_some())
-        .take(40)
-        .copied()
-        .collect();
-    for _ in 0..6 {
-        let cur_calc = engine.evaluate(ir, &candidate.calc_input, scratch);
-        evals += 1;
-        if cur_calc.spirit_unreserved < 25.0 {
-            break;
-        }
-        let mut best_step = None;
-        for skill in &spirit_candidates {
-            if candidate
-                .calc_input
-                .auxiliary_skills
-                .iter()
-                .any(|s| s.skill_id == skill.id)
-            {
-                continue;
-            }
-            let Some(input) = eligible(skill) else {
-                continue;
-            };
-            considered_aux.push(skill.id.clone());
-            let mut trial = candidate.clone();
-            trial.calc_input.auxiliary_skills.push(input);
-            sync_earned_conditions(ir, &mut trial);
-            let score = score_trial(&trial, scratch);
-            evals += 1;
-            if score > best_score {
-                best_step = Some(trial);
-                best_score = score;
-            }
-        }
-        let Some(next_cand) = best_step else {
-            break;
-        };
-        *candidate = next_cand;
-    }
-
-    // Safety guard: never leave negative unreserved Spirit if gear/ascendancy changed.
-    loop {
-        let check = engine.evaluate(ir, &candidate.calc_input, scratch);
-        evals += 1;
-        if check.spirit_unreserved >= 0.0 || candidate.calc_input.auxiliary_skills.is_empty() {
-            break;
-        }
-        candidate.calc_input.auxiliary_skills.pop();
-        sync_earned_conditions(ir, candidate);
-    }
+    evals += optimize_spirit_reservations(
+        ir,
+        engine,
+        budget,
+        candidate,
+        scratch,
+        considered_aux,
+        sim_config,
+        caster,
+        6,
+        40,
+    );
 
     evals
 }
@@ -4238,6 +4556,23 @@ mod tests {
             earned_sources: EarnedSources::default(),
             calc_input,
         }
+    }
+
+    #[test]
+    fn marginal_score_gain_handles_feasibility_and_sentinels() {
+        assert_eq!(
+            marginal_score_gain((true, 1.0), (false, f64::NEG_INFINITY)),
+            f64::INFINITY
+        );
+        assert_eq!(
+            marginal_score_gain((false, 1.0), (true, 0.5)),
+            f64::NEG_INFINITY
+        );
+        assert!((marginal_score_gain((true, 2.0), (true, 0.5)) - 1.5).abs() < 1e-12);
+        assert_eq!(
+            marginal_score_gain((false, f64::NEG_INFINITY), (false, f64::NEG_INFINITY)),
+            f64::NEG_INFINITY
+        );
     }
 
     #[test]

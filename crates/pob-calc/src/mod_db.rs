@@ -26,6 +26,12 @@ pub struct ResourcePools {
     pub mana: f64,
     /// Final maximum energy shield.
     pub energy_shield: f64,
+    /// Armour-data armour on equipped armour items (after local item mods).
+    pub armour_on_armour_items: f64,
+    /// Armour-data evasion on equipped armour items (after local item mods).
+    pub evasion_on_armour_items: f64,
+    /// Armour-data energy shield on equipped armour items (after local item mods).
+    pub energy_shield_on_armour_items: f64,
 }
 
 /// Lua's `round()` helper: `floor(value + 0.5)`.
@@ -355,6 +361,13 @@ impl ModDbArrays {
             StatId::Life | StatId::LifeUnreserved if pools.life > 0.0 => pools.life,
             StatId::Mana if pools.mana > 0.0 => pools.mana,
             StatId::EnergyShield if pools.energy_shield > 0.0 => pools.energy_shield,
+            // PoB2 publishes these as actor output in `CalcDefence.lua`
+            // (summed raw armour-data values over equipped armour items), so
+            // `PerStat` tags such as Hollow Palm Technique read them from
+            // there rather than from the dense mod arrays.
+            StatId::ArmourOnAllArmourItems => pools.armour_on_armour_items,
+            StatId::EvasionOnAllArmourItems => pools.evasion_on_armour_items,
+            StatId::EnergyShieldOnAllArmourItems => pools.energy_shield_on_armour_items,
             _ => self.total_index(index as usize),
         }
     }

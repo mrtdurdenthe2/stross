@@ -914,7 +914,7 @@ fn parse_item_text(
                 armour: base.armour,
                 evasion: base.evasion,
                 energy_shield: base.energy_shield,
-                ward: 0.0,
+                ward: base.ward,
                 block_chance: base.block_chance,
                 spirit: base.spirit,
             });
