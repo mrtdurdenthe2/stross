@@ -471,6 +471,8 @@ pub struct CalcOutput {
     pub can_inflict_electrocute: bool,
     /// Whether the main skill (after supports) can inflict Pin.
     pub can_inflict_pin: bool,
+    /// Whether the main skill (after supports) can inflict Shock.
+    pub can_inflict_shock: bool,
     /// Current Power/Frenzy/Endurance charge counts used by the calculation.
     pub power_charges: f64,
     pub frenzy_charges: f64,
@@ -4588,6 +4590,10 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
     let pin_buildup = arrays.base(StatId::AggravateBleedingOnPinChance)
         + StatId::from_name("PinChance").map_or(0.0, |s| arrays.base(s));
     let can_inflict_pin = !cannot_pin && phys_non_crit_hit > 0.0 && pin_buildup > 0.0;
+    // Elemental Focus and similar supports set CannotShock; the simulator
+    // must not grant shock uptime from marks or other earned sources.
+    let can_inflict_shock =
+        !arrays.flag(StatId::CannotShock) && !arrays.flag(StatId::LightningCannotShock);
     let power_charges = arrays.override_value(StatId::PowerCharges).unwrap_or(0.0);
     let frenzy_charges = arrays.override_value(StatId::FrenzyCharges).unwrap_or(0.0);
     let endurance_charges = arrays
@@ -4685,6 +4691,7 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
         can_inflict_freeze,
         can_inflict_electrocute,
         can_inflict_pin,
+        can_inflict_shock,
         power_charges,
         frenzy_charges,
         endurance_charges,

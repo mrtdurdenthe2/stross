@@ -1421,8 +1421,14 @@ impl SimBuildProfile {
     pub fn from_calc_output(
         snapshot: &CalcSnapshot,
         output: &CalcOutput,
-        earned_sources: EarnedSources,
+        mut earned_sources: EarnedSources,
     ) -> Self {
+        // Elemental Focus (CannotShock) removes shock uptime and effect even
+        // when a mark or other earned source would otherwise provide it.
+        if !output.can_inflict_shock {
+            earned_sources.shock_chance = 0.0;
+            earned_sources.shock_magnitude = 0.0;
+        }
         let is_trap = snapshot.skill.is_trap;
         let hit_chance = (output.hit_chance / 100.0).clamp(0.0, 1.0);
         let crit_chance = (output.crit_chance / 100.0).clamp(0.0, 1.0);
