@@ -20,6 +20,8 @@ pub struct ReferenceAuditOptions {
     pub workers: usize,
     /// Share code (`eNrt...`) or raw PoB2 XML, read from `--file`.
     pub code_or_xml: String,
+    /// Optional SVG picture of the build's allocated passive tree.
+    pub tree_image: Option<std::path::PathBuf>,
 }
 
 fn rel(calc: f64, pob: f64) -> f64 {
@@ -42,6 +44,21 @@ pub fn run_reference_audit(options: &ReferenceAuditOptions) -> Result<Value> {
     };
     let spec = parse_pob2_xml(&xml).context("failed to parse PoB2 XML")?;
     let (input, import_report) = spec_to_calc_input(&ir, &spec);
+    if let Some(path) = &options.tree_image {
+        let title = format!(
+            "{} · Lv {} {} {}",
+            input.main_skill.skill_id, spec.level, spec.ascendancy_name, spec.class_name
+        );
+        let svg = crate::tree_image::render_tree_svg_for_input(&ir, &input, &title);
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+        }
+        std::fs::write(path, svg)
+            .with_context(|| format!("failed to write tree image to {}", path.display()))?;
+    }
 
     let engine = CalcEngine::new();
     let snapshot = engine.prepare_snapshot(&ir, &input);
@@ -186,6 +203,7 @@ pub fn run_reference_audit_file(
     pob_dir: &Path,
     workers: usize,
     code_path: &Path,
+    tree_image: Option<&Path>,
 ) -> Result<Value> {
     let code_or_xml = std::fs::read_to_string(code_path)
         .with_context(|| format!("failed to read {}", code_path.display()))?;
@@ -194,5 +212,6 @@ pub fn run_reference_audit_file(
         pob_dir: pob_dir.to_path_buf(),
         workers,
         code_or_xml,
+        tree_image: tree_image.map(Path::to_path_buf),
     })
 }

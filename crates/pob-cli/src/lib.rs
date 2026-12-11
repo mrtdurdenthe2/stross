@@ -5,3 +5,4 @@
 pub mod audit;
 pub mod export;
 pub mod reference_audit;
+pub mod tree_image;

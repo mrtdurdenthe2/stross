@@ -66,6 +66,7 @@ cargo run --release -p pob-cli -j 6 -- export-pob --stage late --rank 1 --thread
 ```
 
 Pass `--raw` to `export-pob` to emit only the share code string without JSON metadata.
+Pass `--tree-image out/tree.svg` to also write an SVG picture of the selected build's allocated passive tree (nodes coloured by kind, edges between allocated nodes, and a title block with DPS/EHP).
 
 ## Verification & Audit Gates
 

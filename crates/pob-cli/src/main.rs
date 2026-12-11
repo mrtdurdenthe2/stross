@@ -148,6 +148,9 @@ enum CommandKind {
         /// Number of Headless PoB2 workers (clamped to 1..=4).
         #[arg(long, default_value_t = 2)]
         workers: usize,
+        /// Optional SVG picture of the build's allocated passive tree.
+        #[arg(long)]
+        tree_image: Option<PathBuf>,
         /// Optional output JSON file path (prints to stdout when omitted).
         #[arg(long)]
         out: Option<PathBuf>,
@@ -179,6 +182,9 @@ enum CommandKind {
         /// to the requested stage (mirrors `optimize --main-skill --stage`).
         #[arg(long)]
         main_skill: Option<String>,
+        /// Optional SVG picture of the selected build's passive tree.
+        #[arg(long)]
+        tree_image: Option<PathBuf>,
         /// Optional output file path (prints to stdout when omitted).
         #[arg(long)]
         out: Option<PathBuf>,
@@ -260,8 +266,16 @@ fn main() -> Result<()> {
             ir,
             pob_dir,
             workers,
+            tree_image,
             out,
-        } => audit_build(&ir, &pob_dir, workers, &file, out.as_deref()),
+        } => audit_build(
+            &ir,
+            &pob_dir,
+            workers,
+            &file,
+            tree_image.as_deref(),
+            out.as_deref(),
+        ),
         CommandKind::ExportPob {
             ir,
             seed,
@@ -271,6 +285,7 @@ fn main() -> Result<()> {
             raw,
             shadow_overlay,
             main_skill,
+            tree_image,
             out,
         } => export_pob(
             &ir,
@@ -281,6 +296,7 @@ fn main() -> Result<()> {
             raw,
             shadow_overlay,
             main_skill.as_deref(),
+            tree_image.as_deref(),
             out.as_deref(),
         ),
     }
@@ -551,6 +567,7 @@ fn audit_build(
     pob_dir: &Path,
     workers: usize,
     file: &Path,
+    tree_image: Option<&Path>,
     out_path: Option<&Path>,
 ) -> Result<()> {
     let report = pob_cli::reference_audit::run_reference_audit_file(
@@ -558,6 +575,7 @@ fn audit_build(
         pob_dir,
         workers.clamp(1, 4),
         file,
+        tree_image,
     )?;
     let rendered = serde_json::to_string_pretty(&report)?;
     if let Some(path) = out_path {
@@ -583,6 +601,7 @@ fn export_pob(
     raw: bool,
     shadow_overlay_enabled: bool,
     main_skill_filter: Option<&str>,
+    tree_image_path: Option<&Path>,
     out_path: Option<&Path>,
 ) -> Result<()> {
     let stage = match stage_str.to_ascii_lowercase().as_str() {
@@ -647,6 +666,19 @@ fn export_pob(
         let idx = rank.saturating_sub(1).min(pool.len() - 1);
         &pool[idx]
     };
+
+    if let Some(path) = tree_image_path {
+        let svg =
+            pob_cli::tree_image::render_tree_svg(&ir, &selected.candidate, Some(&selected.eval));
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+        }
+        std::fs::write(path, svg)
+            .with_context(|| format!("failed to write tree image to {}", path.display()))?;
+    }
 
     let exported = export_candidate_to_pob(&ir, &selected.candidate, None)?;
     let output_text = if raw {
