@@ -93,6 +93,8 @@ struct PendingHit {
     land_s: f64,
     /// Fraction of the cast interval that lies inside the fight horizon.
     credit: f64,
+    /// Damage multiplier from threshold supports evaluated at cast time.
+    damage_mult: f64,
 }
 
 /// One stored Impale application.
@@ -137,6 +139,8 @@ pub struct BossSimulator {
     impale_stacks: Vec<ImpaleStack>,
     mana: f64,
     min_mana: f64,
+    mana_flask_until_s: f64,
+    mana_flask_rate: f64,
     life: f64,
     min_life: f64,
     flask_charges: f64,
@@ -217,6 +221,8 @@ impl BossSimulator {
             impale_stacks: Vec::new(),
             mana,
             min_mana: mana,
+            mana_flask_until_s: 0.0,
+            mana_flask_rate: 0.0,
             life,
             min_life: life,
             flask_charges,
@@ -297,6 +303,12 @@ impl BossSimulator {
         }
         if self.profile.meta_energy_per_s > 0.0 {
             self.meta_energy += self.profile.meta_energy_per_s.max(0.0) * dt_s;
+        }
+        // Mana flask recovery is a buff over its duration, not an instant
+        // refill: only the instant fraction lands on use.
+        if now_s < self.mana_flask_until_s && self.mana_flask_rate > 0.0 {
+            self.mana =
+                (self.mana + self.mana_flask_rate * dt_s).min(self.profile.max_mana.max(0.0));
         }
         if self.profile.max_life > 0.0 {
             self.life = (self.life + self.profile.life_recovery_per_s * dt_s)
@@ -391,6 +403,7 @@ impl BossSimulator {
                 skill_index: index,
                 land_s: now_s + setup_delay,
                 credit: 1.0,
+                damage_mult: 1.0,
             });
             if self.meta_energy + TIME_EPS < META_ENERGY_TRIGGER_THRESHOLD {
                 break;
@@ -420,8 +433,22 @@ impl BossSimulator {
             && self.flask_charges + TIME_EPS >= charges_needed
         {
             self.flask_charges = (self.flask_charges - charges_needed).max(0.0);
-            self.mana =
-                (self.mana + self.profile.mana_flask_recovery).min(self.profile.max_mana.max(0.0));
+            self.report.flask_charges_consumed += charges_needed;
+            self.report.min_flask_charges_observed = self
+                .report
+                .min_flask_charges_observed
+                .min(self.flask_charges);
+            let instant = self.profile.mana_flask_recovery
+                * self.profile.mana_flask_instant_fraction.clamp(0.0, 1.0);
+            let over_time = (self.profile.mana_flask_recovery - instant).max(0.0);
+            self.mana = (self.mana + instant).min(self.profile.max_mana.max(0.0));
+            if over_time > 0.0 {
+                // Reusing the flask refreshes the single effect; recovery
+                // never stacks, so the delivered rate is one flask's rate.
+                let duration = self.profile.mana_flask_duration_s.max(0.1);
+                self.mana_flask_until_s = now_s + duration;
+                self.mana_flask_rate = over_time / duration;
+            }
             self.report.flask_uses = self.report.flask_uses.saturating_add(1);
         }
         self.mana + TIME_EPS >= cost
@@ -557,6 +584,8 @@ impl BossSimulator {
             return false;
         }
 
+        // Threshold supports evaluate the live pool at cast time, before cost.
+        let mana_at_cast = self.mana;
         self.mana -= cost;
         self.min_mana = self.min_mana.min(self.mana);
 
@@ -628,10 +657,21 @@ impl BossSimulator {
         // only the fraction inside the window counts. Without this the
         // start-inclusive schedule grants a free extra cast over short windows.
         let credit = ((self.config.duration_s - now_s) / interval).clamp(0.0, 1.0);
+        // Threshold supports (e.g. Zenith II) are checked at cast time from
+        // the live pool, before the cost is paid.
+        let damage_mult = if spec.mana_threshold_fraction > 0.0
+            && spec.mana_threshold_more > 1.0
+            && mana_at_cast + TIME_EPS >= spec.mana_threshold_fraction * self.profile.max_mana
+        {
+            spec.mana_threshold_more
+        } else {
+            1.0
+        };
         self.pending_hits.push(PendingHit {
             skill_index: index,
             land_s: now_s + swap_delay + spec.setup_delay_s.max(0.0),
             credit,
+            damage_mult,
         });
         true
     }
@@ -643,7 +683,7 @@ impl BossSimulator {
                 // Hits that would land during a phase pause are lost; DoTs and
                 // cooldowns still tick, but the player cannot deal hit damage.
                 if !is_downtime {
-                    self.apply_hit(hit.skill_index, now_s, hit.credit);
+                    self.apply_hit(hit.skill_index, now_s, hit.credit, hit.damage_mult);
                 }
             } else {
                 self.pending_hits.push(hit);
@@ -651,7 +691,7 @@ impl BossSimulator {
         }
     }
 
-    fn apply_hit(&mut self, index: usize, now_s: f64, credit: f64) {
+    fn apply_hit(&mut self, index: usize, now_s: f64, credit: f64, damage_mult: f64) {
         let spec = self.skills[index].spec.clone();
         let produces = self.skills[index].produces.clone();
         let consumes = self.skills[index].consumes.clone();
@@ -677,7 +717,7 @@ impl BossSimulator {
 
         let overlap = self.effective_overlap(&spec);
         for _ in 0..overlap {
-            self.apply_single_hit(&spec, &produces, &consumes, now_s, credit);
+            self.apply_single_hit(&spec, &produces, &consumes, now_s, credit, damage_mult);
         }
     }
 
@@ -688,6 +728,7 @@ impl BossSimulator {
         consumes: &[CombatResource],
         now_s: f64,
         credit: f64,
+        damage_mult: f64,
     ) {
         if self.next_unit() >= spec.hit_chance.clamp(0.0, 1.0) {
             return;
@@ -826,7 +867,7 @@ impl BossSimulator {
             (phys_pre_aim, 0.0)
         };
 
-        hit_damage *= expected_crit_mult;
+        hit_damage *= expected_crit_mult * damage_mult;
 
         // Impale extraction happens on this hit, before the hit can add a new
         // stack. Stored damage never receives the crit multiplier again.
@@ -1352,6 +1393,8 @@ pub fn profile_from_calc_output(
         }
         .max(0.0),
         mana_cost: output.mana_cost.max(0.0),
+        mana_threshold_more: output.mana_threshold_more,
+        mana_threshold_fraction: output.mana_threshold_fraction,
         flask_charge_cost: output.flask_charge_cost_per_cast.max(0.0),
         cooldown_s: 0.0,
         setup_delay_s: if is_trap { 0.4 } else { 0.0 },
@@ -1397,6 +1440,8 @@ pub fn profile_from_calc_output(
         mana_flask_charges_per_use: output.mana_flask_charges_per_use.max(0.0),
         mana_flask_recovery: output.mana_flask_recovery.max(0.0),
         flask_charges_per_s: output.flask_charges_per_s.max(0.0),
+        mana_flask_duration_s: output.mana_flask_duration,
+        mana_flask_instant_fraction: output.mana_flask_instant_fraction,
         ..SimBuildProfile::default()
     }
 }
@@ -1496,6 +1541,8 @@ impl SimBuildProfile {
             }
             .max(0.0),
             mana_cost: output.mana_cost.max(0.0),
+            mana_threshold_more: output.mana_threshold_more,
+            mana_threshold_fraction: output.mana_threshold_fraction,
             flask_charge_cost: output.flask_charge_cost_per_cast.max(0.0),
             cooldown_s: 0.0,
             setup_delay_s: if is_trap {
@@ -1546,6 +1593,8 @@ impl SimBuildProfile {
             mana_flask_charges_per_use: output.mana_flask_charges_per_use.max(0.0),
             mana_flask_recovery: output.mana_flask_recovery.max(0.0),
             flask_charges_per_s: output.flask_charges_per_s.max(0.0),
+            mana_flask_duration_s: output.mana_flask_duration,
+            mana_flask_instant_fraction: output.mana_flask_instant_fraction,
             ..Self::default()
         }
     }

@@ -156,6 +156,12 @@ pub struct SkillActionSpec {
     pub mana_cost: f64,
     /// Mana Flask charges consumed per cast (Concoction throws; 0 otherwise).
     pub flask_charge_cost: f64,
+    /// Damage `more` multiplier while a mana threshold is met (1.0 = none).
+    #[serde(default)]
+    pub mana_threshold_more: f64,
+    /// Fraction of maximum mana required for the threshold multiplier.
+    #[serde(default)]
+    pub mana_threshold_fraction: f64,
     pub cooldown_s: f64,
     pub setup_delay_s: f64,
     pub overlap_count: u32,
@@ -234,6 +240,8 @@ impl Default for SkillActionSpec {
             is_engulf_trigger: false,
             attacks_per_second: 1.5,
             mana_cost: 10.0,
+            mana_threshold_more: 1.0,
+            mana_threshold_fraction: 0.0,
             flask_charge_cost: 0.0,
             cooldown_s: 0.0,
             setup_delay_s: 0.0,
@@ -294,6 +302,12 @@ pub struct SimBuildProfile {
     pub charm_mana_recovery: f64,
     /// Passive Meta Skill energy accumulated per second.
     pub meta_energy_per_s: f64,
+    /// Duration of the mana flask effect, in seconds.
+    #[serde(default)]
+    pub mana_flask_duration_s: f64,
+    /// Fraction of mana-flask recovery applied instantly.
+    #[serde(default)]
+    pub mana_flask_instant_fraction: f64,
     /// Maximum life (0 disables life simulation).
     #[serde(default)]
     pub max_life: f64,
@@ -329,6 +343,8 @@ impl Default for SimBuildProfile {
             charm_cooldown_s: 0.0,
             charm_mana_recovery: 0.0,
             meta_energy_per_s: 0.0,
+            mana_flask_duration_s: 0.0,
+            mana_flask_instant_fraction: 0.0,
             max_life: 0.0,
             life_cost_per_cast: 0.0,
             life_recovery_per_s: 0.0,

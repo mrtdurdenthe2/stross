@@ -300,6 +300,10 @@ pub struct CalcSnapshot {
     pub mana_flask_max_charges: f64,
     pub mana_flask_charges_per_use: f64,
     pub mana_flask_recovery: f64,
+    /// Duration of the equipped mana flask effect, in seconds.
+    pub mana_flask_duration: f64,
+    /// Fraction of mana-flask recovery applied instantly.
+    pub mana_flask_instant_fraction: f64,
     pub flask_charges_per_s_base: f64,
     /// Active enemy curse/mark debuffs resolved from `auxiliary_skills`.
     pub enemy_debuffs: EnemyDebuffs,
@@ -311,6 +315,10 @@ pub struct CalcSnapshot {
     pub mult_ids: ChargeMultiplierIds,
     /// `(StatId::as_u16(), tag_strings_id)` pairs linking `Multiplier:<Name>` stats into `MultiplierTable`.
     pub multiplier_stat_links: Vec<(u16, u32)>,
+    /// Product of damage `more` multipliers gated on full mana.
+    pub mana_threshold_more: f64,
+    /// Fraction of maximum mana the gate requires (0 = no gate).
+    pub mana_threshold_fraction: f64,
     /// Violations that do not depend on the final stats.
     pub static_legality: LegalityReport,
 }
@@ -463,6 +471,10 @@ pub struct CalcOutput {
     pub life_cost: f64,
     /// Net life recovery per second after degens (no ES regeneration).
     pub life_recovery: f64,
+    /// Product of damage `more` multipliers gated on mana.
+    pub mana_threshold_more: f64,
+    /// Fraction of maximum mana required by the threshold gate (0 = none).
+    pub mana_threshold_fraction: f64,
     /// Mana regeneration per second.
     pub mana_regen: f64,
     /// Whether the main skill (after supports) can inflict Freeze.
@@ -485,6 +497,10 @@ pub struct CalcOutput {
     pub mana_flask_charges_per_use: f64,
     /// Mana restored per Mana Flask use.
     pub mana_flask_recovery: f64,
+    /// Duration of the mana flask effect, in seconds.
+    pub mana_flask_duration: f64,
+    /// Fraction of mana-flask recovery applied instantly.
+    pub mana_flask_instant_fraction: f64,
     /// Passive Mana Flask charge generation per second (scaled by build mods).
     pub flask_charges_per_s: f64,
     /// Legality report.
@@ -1108,6 +1124,18 @@ impl CalcEngine {
             .filter(|flask| flask.kind == FlaskKind::Mana && flask.active)
             .map(|flask| flask.recovery_amount.max(0.0))
             .sum();
+        let mana_flask_duration: f64 = input
+            .flasks
+            .iter()
+            .filter(|flask| flask.kind == FlaskKind::Mana && flask.active)
+            .map(|flask| flask.duration_s.max(0.0))
+            .fold(0.0_f64, f64::max);
+        let mana_flask_instant_fraction: f64 = input
+            .flasks
+            .iter()
+            .filter(|flask| flask.kind == FlaskKind::Mana && flask.active)
+            .map(|flask| flask.instant_fraction.clamp(0.0, 1.0))
+            .fold(0.0_f64, f64::max);
         let flask_charges_per_s_base: f64 = input
             .flasks
             .iter()
@@ -1155,6 +1183,53 @@ impl CalcEngine {
             }
         }
 
+        // Threshold-gated support multipliers (e.g. Zenith II's 30% more
+        // while above 90% maximum mana). PoB models FullMana as a config
+        // condition; the simulator evaluates it per cast from live mana.
+        let full_mana_id = tag_string_id(ir, "FullMana");
+        let mut mana_threshold_more = 1.0_f64;
+        if full_mana_id.is_some_and(|id| !conditions.get(id)) {
+            let mut scan_threshold = |mods: &[CompiledMod]| {
+                for compiled in mods {
+                    if compiled.mod_type != ModType::More {
+                        continue;
+                    }
+                    if compiled.tags(&ir.tags).iter().any(|tag| {
+                        matches!(tag, pob_ir::Tag::Condition { var_id, .. } if Some(*var_id) == full_mana_id)
+                    }) {
+                        mana_threshold_more *= 1.0 + f64::from(compiled.value) / 100.0;
+                    }
+                }
+            };
+            if let Some(main) = find_skill(ir, &input.main_skill.skill_id) {
+                let start = main.mod_offset as usize;
+                let end = start.saturating_add(main.mod_len as usize);
+                scan_threshold(ir.mods.get(start..end).unwrap_or(&[]));
+            }
+            for support in &input.main_skill.supports {
+                let Some(sup) = find_skill(ir, &support.skill_id) else {
+                    continue;
+                };
+                let start = sup.mod_offset as usize;
+                let end = start.saturating_add(sup.mod_len as usize);
+                scan_threshold(ir.mods.get(start..end).unwrap_or(&[]));
+                if let Some(ss) = sup.stat_sets.first() {
+                    let ss_start = ss.mod_offset as usize;
+                    let ss_end = ss_start.saturating_add(ss.mod_len as usize);
+                    scan_threshold(ir.mods.get(ss_start..ss_end).unwrap_or(&[]));
+                    if let Some(lvl) = find_level(ss, support.level) {
+                        let lv_start = lvl.mod_offset as usize;
+                        let lv_end = lv_start.saturating_add(lvl.mod_len as usize);
+                        scan_threshold(ir.mods.get(lv_start..lv_end).unwrap_or(&[]));
+                    }
+                }
+            }
+        }
+        let (mana_threshold_more, mana_threshold_fraction) = if mana_threshold_more > 1.0 {
+            (mana_threshold_more, 0.9)
+        } else {
+            (1.0, 0.0)
+        };
         let item_requirements = collect_item_requirements(ir, &input.items, set);
         let supports: Vec<(u16, bool)> = input
             .main_skill
@@ -1240,12 +1315,16 @@ impl CalcEngine {
             mana_flask_max_charges,
             mana_flask_charges_per_use,
             mana_flask_recovery,
+            mana_flask_duration,
+            mana_flask_instant_fraction,
             flask_charges_per_s_base,
             enemy_debuffs,
             ignore_non_neg_ele_res_on_crit,
             earned_charges,
             mult_ids,
             multiplier_stat_links,
+            mana_threshold_more,
+            mana_threshold_fraction,
             static_legality,
         }
     }
@@ -4686,6 +4765,8 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
         duration_mult,
         mana_cost,
         life_cost,
+        mana_threshold_more: snapshot.mana_threshold_more,
+        mana_threshold_fraction: snapshot.mana_threshold_fraction,
         life_recovery: life_recovery_per_sec,
         mana_regen,
         can_inflict_freeze,
@@ -4699,6 +4780,8 @@ fn evaluate_all(snapshot: &CalcSnapshot, scratch: &ScratchEval) -> CalcOutput {
         mana_flask_max_charges,
         mana_flask_charges_per_use: snapshot.mana_flask_charges_per_use,
         mana_flask_recovery: snapshot.mana_flask_recovery,
+        mana_flask_duration: snapshot.mana_flask_duration,
+        mana_flask_instant_fraction: snapshot.mana_flask_instant_fraction,
         flask_charges_per_s,
         legality,
         keystones,

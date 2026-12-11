@@ -40,6 +40,8 @@ fn base_skill(name: &str, tags: &[&str]) -> SkillActionSpec {
         is_engulf_trigger: false,
         attacks_per_second: 4.0,
         mana_cost: 10.0,
+        mana_threshold_more: 1.0,
+        mana_threshold_fraction: 0.0,
         cooldown_s: 0.0,
         setup_delay_s: 0.0,
         overlap_count: 1,
@@ -687,12 +689,16 @@ fn gate3_from_calc_output_bridge_runs_simulation() {
         mana_flask_max_charges: 0.0,
         mana_flask_charges_per_use: 0.0,
         mana_flask_recovery: 0.0,
+        mana_flask_duration: 0.0,
+        mana_flask_instant_fraction: 0.0,
         flask_charges_per_s_base: 0.0,
         enemy_debuffs: Default::default(),
         ignore_non_neg_ele_res_on_crit: false,
         earned_charges: Default::default(),
         mult_ids: Default::default(),
         multiplier_stat_links: Vec::new(),
+        mana_threshold_more: 1.0,
+        mana_threshold_fraction: 0.0,
         static_legality: LegalityReport::default(),
     };
 
@@ -859,5 +865,34 @@ fn gate3_flask_charge_cost_gates_concoction_casts() {
         sustained_rep.casts_completed > 40,
         "expected near-full cadence, got {}",
         sustained_rep.casts_completed
+    );
+}
+
+#[test]
+fn mana_threshold_more_applies_per_cast_from_live_mana() {
+    let config = SimConfig {
+        duration_s: 2.0,
+        ..SimConfig::default()
+    };
+    let run = |more: f64, fraction: f64| {
+        let mut skill = base_skill("Threshold", &[]);
+        skill.attacks_per_second = 1.0;
+        skill.mana_cost = 20.0;
+        skill.crit_chance = 0.0;
+        skill.mana_threshold_more = more;
+        skill.mana_threshold_fraction = fraction;
+        let mut profile = base_profile(skill, EarnedSources::default());
+        profile.max_mana = 100.0;
+        profile.mana_regen_per_s = 0.0;
+        simulate(&config, &profile).hit_damage_total
+    };
+    let plain = run(1.0, 0.0);
+    let gated = run(2.0, 0.9);
+    // First cast at 100 mana is doubled; after paying 20 the pool is 80,
+    // below 90%, so the second cast is not.
+    assert!(plain > 0.0);
+    assert!(
+        (gated / plain - 1.5).abs() < 1e-6,
+        "gated={gated} plain={plain}"
     );
 }
